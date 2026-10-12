@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.13.12] - 2026-10-11
+
+Toolchain pin **6.7.5 → 6.7.9**, and `hash_file_into`'s read buffer made a per-call stack local, so
+a program that includes sigil compiles with no warning (cyrius issue
+`2026-10-11-sigil-static-read-buffer-warns-on-every-build.md`; cyrius 6.7.10 refolds this release
+as `lib/sigil.cyr`). **Public API unchanged:** no signature or contract changed, and the functions
+cyrius's own `lib/` calls from the fold are untouched. Audit:
+[`docs/audit/2026-10-11-3.13.12-hash-file-read-buffer-audit.md`](docs/audit/2026-10-11-3.13.12-hash-file-read-buffer-audit.md).
+
+### Changed
+
+- **Toolchain pin 6.7.5 → 6.7.9** (`cyrius.cyml [package].cyrius`); `cyrius.lock` re-locked by
+  `cyrius deps` (41 rows, 27 hashes changed; sakshi 2.5.8, bayan 1.5.13 arrive with the snapshot).
+  The move surfaced no new error or warning: the whole suite prints the same warning set under
+  6.7.5 and 6.7.9.
+- **`dist/` regenerated — all fourteen bundles.** Only `dist/sigil.cyr` carries `src/trust.cyr`, and
+  it is the only bundle that changes beyond its `# Version:` header; every sidecar is unchanged
+  (`dist/sigil.deps` 19 leaves).
+
+### Fixed
+
+- **`hash_file_into`'s read buffer and digest are per-call stack locals (LOW — build hygiene).**
+  Since 3.6 both were banked across `cbank()` lanes: `var buf[262144]` (4096 × 64 lanes) and
+  `var digest[2048]`. The read buffer is over cyrius's per-fn frame budget (15,360 slots, 122,880 B),
+  so the compiler gave it STATIC storage — correct only because of the banking — and said so on
+  every build that parsed the function, called or not, so on every program that included sigil
+  (every cyrius `lib/tls.cyr` program): `array local over the per-fn frame budget gets STATIC
+  storage` and `large static data (367664 bytes)`. Now `var buf[4096]` and `var digest[32]`, inside
+  the budget and so per call and per thread, as the function's own comment had long said the read
+  buffer was; the function takes no lane. Under cycc 6.7.9, `include "dist/sigil.cyr"` alone and
+  cyrius's `include "lib/tls.cyr"` with this bundle as `lib/sigil.cyr` compile with **no warning
+  (2 each before)**; the bundle's static data falls **367,664 → 105,520 B**, under the compiler's 131,072 B
+  advisory (`lib/tls.cyr`: 111,232 B), and 256 KB leaves every consumer's `.bss`. No other function
+  in `src/`, `tests/`, `fuzz/`, `programs/` or `tests/bcyr/` has an array local the compiler makes
+  static. `sv_verify_batch` (its only concurrent caller) at 1 / 4 / 16 / 64 artifacts, interleaved
+  A/B against 3.13.11 at the same pin: within run-to-run noise (rows in `benches/history.csv`,
+  `v3.13.12-pin-6.7.9`, `v3.13.12-baseline-3.13.11-pin-6.7.9`).
+- **`scripts/state-sync.sh` reads sakshi's version again.** It looked for the header line
+  `# Bundled distribution of sakshi vX`, which sakshi 2.5.7 (cyrius 6.6.19) replaced with the
+  distlib form `# Version: X`, so `state.md`'s sakshi field was neither written nor checked, and
+  said 2.5.6 through 3.13.11. It takes either form now.
+
+### Tests
+
+Suite **3307 / 0 across 88 files** (3303 across 87 at 3.13.11; `scripts/state-sync.sh --write
+--count`); fuzz 25 / 0.
+
+- New `hash_file_concurrent.tcyr`: eight threads hash eight files of distinct content, 1 to 9 reads
+  long, sixteen times each through `hash_file_into`, every digest checked against SHA-256 of the
+  same bytes in memory. Red with a shared read buffer (built with `CYRIUS_STACK_ARRAYS=0`, which
+  makes every array local static: ~1000 of 1024 digests wrong); `batch_parallel.tcyr`'s files are
+  each one read long, which leaves a shared buffer a much narrower window. Passes on aarch64 under
+  qemu, as do `batch_parallel.tcyr` and `trust_hardening.tcyr`.
+
+### Docs
+
+- Roadmap and `state.md`: the 3.14.0 `cbank()` retirement's `trust` consumer is done (its one
+  site was `hash_file_into`). `state.md` and `doc-health.md` refreshed.
+- **Left for the maintainer:** some of sigil's own builds still print the `large static data`
+  advisory (the smoke build and `sigil_raw_include.tcyr` at 174,880 B; seven of the 88 tests in
+  all): `lib/sakshi.cyr` brings 69,216 B of static data (two 4096-element ring buffers), and it
+  reaches every build in this tree — the manifest's `[deps].stdlib` prepends it to each
+  `cyrius build` / `cyrius test`, and 83 of the 88 tests include it themselves. No `src/` file
+  uses sakshi (only `x509_offdiag.tcyr` calls it), and it is not in `dist/sigil.deps`, so no
+  consumer of the bundle gets it.
+
 ## [3.13.11] - 2026-10-08
 
 Toolchain pin **6.6.18 → 6.7.5** for the cyrius W2 stdlib wave (cyrius 6.7.6 refolds this release

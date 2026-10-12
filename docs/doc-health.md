@@ -6,7 +6,14 @@ type: state
 
 # Documentation Health — sigil
 
-> **Last refresh**: 2026-10-08 (**3.13.11 — the cyrius W2 pin to 6.7.5**: the
+> **Last refresh**: 2026-10-11 (**3.13.12 — the pin to 6.7.9, and
+> `hash_file_into`'s read buffer on the stack**: the banked 256 KB buffer the
+> compiler made static, warning on every build that included sigil, is a
+> per-call 4 KB stack local. Rows refreshed: `CHANGELOG.md`, `VERSION`,
+> `roadmap.md`, `state.md`, and the new audit. The rest of the per-file Tier
+> tables were **not** re-inventoried.)
+>
+> **Prior refresh**: 2026-10-08 (**3.13.11 — the cyrius W2 pin to 6.7.5**: the
 > decoded private-key DER wiped in `pem_decode_privkey`, the PEM scratch
 > allocations checked, quirk #10 lifted with a proving test, the cyrius
 > `CVE-NN` citations rewritten to the cyrius ledger's 2026-10-08 ids. Rows
@@ -234,13 +241,13 @@ citation index for every crypto primitive.
 | File | Last touched | Status | Notes |
 |---|---|---|---|
 | `README.md` | 2026-10-06 | ✅ Fresh | **Usage section (3.13.10):** the five opt-in stdlib includes are optional — every bundle carries a compile-verified `# Requires` block from the 6.6.18 `distlib`; the pre-3.13.10 requirement is kept, marked as such. **Tests section (3.13.9):** no longer repeats a count — it said "1661 assertions across 64 test files, 0 failures (3.12.2)" through 3.13.8, a whole minor stale; it now points at `state.md`, whose counts `scripts/state-sync.sh --write --count` rewrites from a measured run, and names the per-run scratch directory, the cross-host runs and `scripts/cass-rooted-paths.sh`. The toolchain pin is not repeated (`cyrius.cyml` is named as its source). Only the Tests section was re-checked at 3.13.9; the module list and roadmap narrative were last inventoried 2026-07-30 (3.12.2). (Deliberately no line numbers here — they rot on every insertion into README.) |
-| `CHANGELOG.md` | 2026-10-08 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.13.11.** At 3.13.11 the cyrius `CVE-NN` citations in earlier entries were rewritten to the cyrius ledger's 2026-10-08 ids and labels (the only edit to released text). Refreshed every release. |
+| `CHANGELOG.md` | 2026-10-11 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.13.12.** At 3.13.11 the cyrius `CVE-NN` citations in earlier entries were rewritten to the cyrius ledger's 2026-10-08 ids and labels (the only edit to released text). Refreshed every release. |
 | `CLAUDE.md` | 2026-10-08 | ✅ Fresh | agnosticos `example_claude.md` template; durable rules only. 3.13.11: quirk #10 marked LIFTED (with what stays and what changed), and the "No raw syscalls" rule's one tracked exception retired. |
 | `CONTRIBUTING.md` | 2026-06-29 | ✅ Fresh | Cyrius work loop + commit/hook rules; no Rust/cargo references. |
 | `SECURITY.md` | 2026-07-30 | ✅ Fresh | Supported-versions table tops at **3.12.x** (current minor) / 3.11.x (prior), `< 3.11.0` unsupported. |
 | `CODE_OF_CONDUCT.md` | (per upstream) | 🔵 Evergreen | Standard contributor covenant. |
 | `LICENSE` | (per upstream) | 🔵 Evergreen | GPL-3.0-only. |
-| `VERSION` | 2026-10-08 | ✅ Fresh | **`3.13.11`**. Bumped every release. |
+| `VERSION` | 2026-10-11 | ✅ Fresh | **`3.13.12`**. Bumped every release. |
 | `cyrius.cyml` | 2026-07-30 | ✅ Fresh | `[lib].modules` now lists **65** modules — every file in `src/` except the `src/lib.cyr` umbrella, so the module-list drift gate below is currently clean; `mul64.cyr` added this cycle to `[lib]` and to the `ed25519` / `ecdsa` / `mldsa` / `x509` / `authenticode` profiles. Toolchain pin **`6.5.3`** (6.0.87 @3.7.8 → 6.2.x → 6.3.5 @3.9.6 → 6.4.65 @3.12.1 → **6.5.3** @3.12.2). Deps: **sakshi 2.4.7 ONLY — agnosys DROPPED @3.8.1**; `bayan` is in the `[deps].stdlib` list (1.3.0 with the toolchain), not a pinned `[deps.*]` entry; `json` / `bigint` were dropped at the 6.2.1 pin (bigint → bayan). |
 | `dist/sigil.deps` + `cyrius distlib` | 2026-07-30 | ✅ Fresh | **@3.9.5+**: the bash `scripts/regen-dist.sh` retired — the sovereign `cyrius distlib` (≥6.2.48) folds `dist/sigil.cyr` AND emits the `dist/sigil.deps` sidecar (stdlib leaves, captured from the modules + the `src/lib.cyr` umbrella). `dist/` now holds **14 `.cyr` bundles + 14 `.deps` sidecars**: the full `sigil.cyr` plus the 13 `[lib.*]` profile cuts (`argon2`, `sha`, `hmac`, `hkdf`, `aes`, `chacha`, `ed25519`, `ecdsa`, `mldsa`, `x509`, `authenticode`, `secureboot`, `tpm`). Re-run `cyrius distlib` after a `[lib].modules` or VERSION change. |
 | `dist/sigil.cyr` | 2026-07-30 | ✅ Fresh | Regenerated every release (last, after the VERSION bump — CI has a stale-dist gate). Header reads **`# Version: 3.12.2`**; carries the 3.7.8 NI `param_load` migration, the 3.7.15 `src/random.cyr` entropy boundary, the agnosys-drop internalized trust modules, the 3.9.x full concurrent-crypto banking, and the 3.10–3.12 `authenticode` / `efi_sigdb` / `blake2b` / `argon2` / `mul64` surfaces incl. the `authenticode_pe_sign` pad-in-hash security fix. |
@@ -329,6 +336,7 @@ finding closes).
 | `2026-10-02-3.13.8-ct-ecdh-ecdsa-sign-audit.md` | 2026-10-02 | 🔵 Dated artifact (3.13.8 — constant-time ECDH; **HIGH** ECDSA-signing timing side channel found by the premise check and fixed; **MEDIUM** signing-nonce residue in dead stack and xmm1 found by the review of the first draft and fixed — §F4 was rewritten from "no finding"; branch counts of the compiled engine on x86_64 and aarch64) |
 | `2026-10-03-3.13.9-pin-bump-windows-rooted-paths-audit.md` | 2026-10-03 | 🔵 Dated artifact (3.13.9 — everything after the 3.13.8 tag: **MEDIUM** §F8, the trust cores' rooted POSIX paths on Windows, found at the pin bump to cyrius 6.6.14 and fixed; the 3.13.8 branch counts of the compiled engine re-checked on cycc 6.6.14 (§R1, unchanged) and the suite and timing smoke checks re-run on every host. F8 was first written into the 3.13.8 audit after its tag, and moved here) |
 | `2026-10-08-3.13.11-w2-pin-privkey-residue-audit.md` | 2026-10-08 | 🔵 Dated artifact (3.13.11 — the cyrius W2 pin to 6.7.5: F1 MEDIUM the decoded private key left in the heap, F2–F4 LOW, R1 the zeroisation tests' register spill; all fixed. Not a full pass.) |
+| `2026-10-11-3.13.12-hash-file-read-buffer-audit.md` | 2026-10-11 | 🔵 Dated artifact (3.13.12 — the pin to 6.7.9; F1 LOW, `hash_file_into`'s banked read buffer made static by the compiler, which warned on every build that included sigil; fixed. Not a full pass.) |
 
 > **Table complete through 3.12.2** — all **38** dated audit artifacts under
 > `docs/audit/` are itemised above. **Gap, tracked not buried: there is no
@@ -365,8 +373,8 @@ reserved for the first cycle of a day.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `roadmap.md` | 2026-10-08 | ✅ Fresh | **Through 3.13.11**: a W2 block at the top of "Outstanding work" places every item the cyrius W2 survey found and 3.13.11 did not fix; the residue item's (a) and (c) closed; the mabda / yukti re-vendor row closed; the cyrius 6.6.17 / 6.6.19 notes marked adopted. "Closed cycles" still ends at 3.12. |
-| `state.md` | 2026-10-08 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh` (`--check` in CI) owns the derivable fields. **Through 3.13.11**: pin 6.7.5, 87 `.tcyr` files, 3303 / 0 assertions, fuzz 25 / 0. |
+| `roadmap.md` | 2026-10-11 | ✅ Fresh | **Through 3.13.12**: the 3.14.0 `cbank()` plan notes `trust` done, and the sakshi static-data item (found at 3.13.12) is placed in the W2 block. **3.13.11**: a W2 block at the top of "Outstanding work" places every item the cyrius W2 survey found and 3.13.11 did not fix; the residue item's (a) and (c) closed; the mabda / yukti re-vendor row closed; the cyrius 6.6.17 / 6.6.19 notes marked adopted. "Closed cycles" still ends at 3.12. |
+| `state.md` | 2026-10-11 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh` (`--check` in CI) owns the derivable fields. **Through 3.13.12**: pin 6.7.9, 88 `.tcyr` files, 3307 / 0 assertions, fuzz 25 / 0; the sakshi row is read again (it said 2.5.6 from sakshi 2.5.7's header change until 3.13.12). |
 | `3.0-handoff-2026-04-22.md` | 2026-04-22 | 📦 Archive | Frozen by design — closed-cycle handoff doc. |
 | `3.0-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |
 | `3.2-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |

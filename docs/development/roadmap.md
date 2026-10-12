@@ -18,6 +18,13 @@ below gates the 6.7.6 refold). Each item is the maintainer's to place:
       new `privkey` / `pem` groups ran on x86_64 and under qemu-aarch64 only; run them on the pi,
       ecb, ach and cass with the three cass checks of "After the 6.6.6 pin" below.
 - [ ] **IMA `policy_loaded`** — the open LOW below; needs a host with IMA enabled.
+- [ ] **sakshi's static data in sigil's own builds (found at 3.13.12).** 3.13.12 took the bundle
+      under the compiler's 131,072 B `large static data` advisory (105,520 B), but the smoke build
+      and seven of the 88 tests still print it (174,880 B for the smoke build): `lib/sakshi.cyr`
+      brings 69,216 B (two 4096-element ring buffers), `[deps].stdlib` prepends it to every
+      `cyrius build` / `cyrius test` here, and 83 tests include it themselves, while no `src/`
+      file uses it (only `x509_offdiag.tcyr` calls it). Consumers of `dist/sigil.cyr` never get it.
+      Options: drop it from `[deps].stdlib` and the tests that do not use it, or leave it.
 - [ ] **Cyrius-side, tracked here:** `cyrfmt` refuses `dist/sigil.cyr` for size (cyrius
       `programs/cyrfmt.cyr` `_MAX_FILE`; proposed as a cyrius 6.7.6 stretch item), and `#derive(Serialize)`
       cstring fields (the hand-rolled serializer item below).
@@ -90,7 +97,8 @@ this cycle moved one minor later, scope and method unchanged.
 bignum engine — so no signature path uses a lane any more. This cycle finishes
 the job on the **symmetric and EC** scratch and then deletes the mechanism.
 
-**Scope: 188 `cbank()` sites across 28 files.**
+**Scope: 188 `cbank()` sites across 28 files** (as scheduled; `trust`'s one site,
+`hash_file_into`, was localised at 3.13.12).
 
 | Group | Modules |
 |---|---|
@@ -98,7 +106,7 @@ the job on the **symmetric and EC** scratch and then deletes the mechanism.
 | MAC / KDF | `hmac`, `hmac_sha384`, `hkdf`, `hkdf_sha384`, `tls12_prf`, `argon2` |
 | AEAD | `aes_gcm`, `chacha20`, `poly1305`, `chacha20poly1305` |
 | EC | `ecdsa_p256`, `ecdsa_p384`, `ecdsa_sign`, `ed25519`, `x25519`, `bigint_ext` |
-| Consumers | `authenticode`, `trust`, `verify` |
+| Consumers | `authenticode`, `verify` (`trust` done at 3.13.12) |
 | Mechanism | `crypto_scratch` (deleted last) |
 
 **Why it is worth a minor bump**

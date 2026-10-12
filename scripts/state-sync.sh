@@ -56,7 +56,11 @@ date=$(grep -m1 "^## \[$vre\]" "$ROOT/CHANGELOG.md" | grep -oE '[0-9]{4}-[0-9]{2
 sakshi=""
 bayan=""
 if [ -f "$ROOT/lib/sakshi.cyr" ]; then
-    sakshi=$(sed -n 's/^# Bundled distribution of sakshi v\([0-9][0-9.]*\).*/\1/p' "$ROOT/lib/sakshi.cyr" | head -1)
+    # Since sakshi 2.5.7 (cyrius 6.6.19) the fold's header is `# Version: X`, the distlib form;
+    # the old `# Bundled distribution of sakshi vX` line matched nothing after that, so the row
+    # was neither written nor checked and said 2.5.6 through 3.13.11 (found at 3.13.12).
+    sakshi=$(sed -n -e 's/^# Bundled distribution of sakshi v\([0-9][0-9.]*\).*/\1/p' \
+        -e 's/^# Version: \([0-9][0-9.]*\).*/\1/p' "$ROOT/lib/sakshi.cyr" | head -1)
 fi
 if [ -f "$ROOT/lib/bayan.cyr" ]; then
     bayan=$(sed -n 's/^# Version: \([0-9][0-9.]*\).*/\1/p' "$ROOT/lib/bayan.cyr" | head -1)

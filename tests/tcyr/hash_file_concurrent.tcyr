@@ -1,0 +1,152 @@
+# hash_file_concurrent.tcyr — hash_file_into from eight threads at once (3.13.12).
+#
+# hash_file_into is the file-hash step of sv_verify_batch's workers. Its 4 KB read buffer and
+# 32-byte digest are per-call stack locals since 3.13.12 (they were banked across cbank() lanes,
+# and the banked 256 KB read buffer was over cyrius's per-fn frame budget, so the compiler made
+# it static and warned on every build that included sigil). A read buffer shared between
+# threads interleaves one worker's bytes into another's hash, so this runs eight workers over
+# eight files of distinct content, 1 to 9 reads long, each worker starting on a different file,
+# and checks every digest against SHA-256 of the same bytes in memory. batch_parallel.tcyr's
+# files are under 4 KB (one read each), which leaves a shared buffer a much narrower window.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "tests/scratch.cyr"
+
+var HC_FILES = 8;
+var HC_WORKERS = 8;
+var HC_REPS = 16;
+
+var _hc_paths = 0;    # HC_FILES x 8: C-string paths
+var _hc_expect = 0;   # HC_FILES x 8: expected lowercase hex digests
+
+# File f's length: 1000 B for f = 0 (one short read), up to 9 reads of 4096 for f = 7.
+fn _hc_size(f): i64 { return f * 4096 + 1000 + f * 517; }
+
+# One worker: hash every file HC_REPS times, starting at file `idx`, into its own hex / ctx
+# slots. Writes its good and bad counts back into its argument block.
+fn _hc_worker(arg): i64 {
+    var idx = load64(arg);
+    var hex_out = load64(arg + 8);
+    var ctx = load64(arg + 16);
+    var ok = 0;
+    var bad = 0;
+    var rep = 0;
+    while (rep < HC_REPS) {
+        var k = 0;
+        while (k < HC_FILES) {
+            var f = idx + k;
+            if (f >= HC_FILES) { f = f - HC_FILES; }
+            if (hash_file_into(load64(_hc_paths + f * 8), hex_out, ctx) == 1) {
+                if (streq(hex_out, load64(_hc_expect + f * 8)) == 1) { ok = ok + 1; }
+                else { bad = bad + 1; }
+            } else {
+                bad = bad + 1;
+            }
+            k = k + 1;
+        }
+        rep = rep + 1;
+    }
+    store64(arg + 24, ok);
+    store64(arg + 32, bad);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (scratch_init("hash_file_concurrent") == 0) {
+        assert(0, "scratch directory created");
+        return assert_summary();
+    }
+
+    # Eight files of distinct content; the reference digest is SHA-256 of the bytes in memory,
+    # so it shares no file I/O with what is tested.
+    test_group("hash_file_into — serial, multi-block files");
+    _hc_paths = alloc(HC_FILES * 8);
+    _hc_expect = alloc(HC_FILES * 8);
+    var hex_out = alloc(80);
+    var ctx_buf = alloc(160);
+    var serial_bad = 0;
+    var f = 0;
+    while (f < HC_FILES) {
+        var size = _hc_size(f);
+        var body = alloc(size);
+        var j = 0;
+        while (j < size) {
+            store8(body + j, (j * 131 + (j >> 9) + f * 37 + 11) & 0xFF);
+            j = j + 1;
+        }
+        var name = alloc(16);
+        memcpy(name, "hc-file-0.bin", 14);
+        store8(name + 8, 48 + f);
+        var path = scratch_path(name);
+        var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);
+        var wrote = file_write(fd, body, size);
+        file_close(fd);
+        if (wrote != size) { serial_bad = serial_bad + 1; }
+        store64(_hc_paths + f * 8, path);
+        store64(_hc_expect + f * 8, sha256_hex(body, size));
+        if (hash_file_into(path, hex_out, ctx_buf) != 1) { serial_bad = serial_bad + 1; }
+        elif (streq(hex_out, load64(_hc_expect + f * 8)) != 1) { serial_bad = serial_bad + 1; }
+        f = f + 1;
+    }
+    assert_eq(serial_bad, 0, "8 files written and hashed serially, each equal to SHA-256 in memory");
+
+    test_group("hash_file_into — 8 concurrent workers");
+    var args = alloc(HC_WORKERS * 40);
+    var ths = alloc(HC_WORKERS * 8);
+    var i = 0;
+    while (i < HC_WORKERS) {
+        var a = args + i * 40;
+        store64(a, i);
+        store64(a + 8, alloc(80));
+        store64(a + 16, alloc(160));
+        store64(a + 24, 0);
+        store64(a + 32, 0);
+        store64(ths + i * 8, thread_create(&_hc_worker, a));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < HC_WORKERS) { thread_join(load64(ths + i * 8)); i = i + 1; }
+    var ok = 0;
+    var bad = 0;
+    i = 0;
+    while (i < HC_WORKERS) {
+        ok = ok + load64(args + i * 40 + 24);
+        bad = bad + load64(args + i * 40 + 32);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "no concurrent digest differs from SHA-256 of the file's bytes");
+    assert_eq(ok, HC_WORKERS * HC_REPS * HC_FILES, "every one of the 1024 concurrent hashes is right");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
