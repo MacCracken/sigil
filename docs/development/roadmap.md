@@ -47,7 +47,7 @@ below gates the 6.7.6 refold). Each item is the maintainer's to place:
       operands — `bn_add_assign`'s `c1` / `c2` and `_bn_mont_mul`'s `c1` / `c2` / `c3`, `d0`,
       `e1` / `e2`, `f`. Unverified.
 - [ ] **The maintainer's-call lists** below ("Named at 3.13.6", "Named at 3.13.8", the
-      gated / parked backlog) are unchanged by 3.13.11.
+      gated / parked backlog) are unchanged by 3.13.11 through 3.13.13.
 
 **The cyrius 6.6.13 follow-ups and the pin and `/tmp` items the 3.13.8 review named shipped in
 3.13.9** (pin 6.6.14; the fork-per-trial threading tests restored on macOS; tests and fuzz harnesses
@@ -67,7 +67,8 @@ pass):** two tests still do not compile for agnos — `lazy_init_race` / `cbank_
 fork-per-trial reaper calls a three-argument `sys_waitpid` with `WNOHANG`, which agnos lacks;
 since 3.13.6). `errno_peer`, the third through 3.13.10, compiles since 3.13.11 moved it off the
 raw `SYS_FCNTL` pair onto the stdlib's `fd_set_nonblocking` (checked with `cyrius build --agnos`
-over every `.tcyr` under the 6.7.5 pin: these two fail, the other 85 compile). No CI step compiles the
+over every `.tcyr` under the 6.7.5 pin: these two fail, the other 85 compile; 3.13.13's
+`subprocess_closed_std_fds` compiles too, its rows replaced there by the verbs' refusal). No CI step compiles the
 tests for agnos — the 3.13.9 scan greps the file-syscall class only — so an agnos ABI slip
 outside that class stays invisible until someone builds for agnos. Options: guard the two
 reapers with a named agnos SKIP (agnos runs thread bodies inline, so `lazy_init_race` already

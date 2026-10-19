@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.13.13] - 2026-10-19
+
+A subprocess redirect never closes the std fd it just made: `agnosys_run_capture` /
+`agnosys_run_capture_timeout` and `agnosys_run_checked` / `agnosys_run_checked_timeout` (cyrius
+issue `2026-10-18-sigil-agnosys-run-capture-and-run-checked-close-their-own-redirect.md`; the
+cyrius 6.7.16 fold wave refolds this release as `lib/sigil.cyr`). Toolchain pin unchanged
+(**6.7.9**). **Public API unchanged:** no signature or contract changed, and the functions
+cyrius's own `lib/` calls from the fold are untouched. Audit:
+[`docs/audit/2026-10-19-3.13.13-subprocess-redirect-audit.md`](docs/audit/2026-10-19-3.13.13-subprocess-redirect-audit.md).
+
+### Fixed
+
+- **A caller started with a std fd closed got an Err, or a child with that fd closed, from both
+  subprocess verbs (LOW — a fold defect: the caller's own fd state drives it, no boundary is
+  crossed).** Each child redirect ran `sys_dup2(fd, N); sys_close(fd)` with no same-fd guard, and a
+  process started with a std fd closed hands that number to its next pipe or open: fds 0 + 1
+  closed make the capture pipe (0, 1), so the write end IS 1; fd 1 (or 2) closed opens the child's
+  `/dev/null` AT 1 (or 2). `dup2(fd, fd)` is a no-op, so the close then closed the redirect it had
+  just made. Measured with the filed repros (x86_64 Linux, exit codes, 100 = Err; the controls
+  give 3 / 5 / 0):
+  - capturing `/bin/echo hi` with fds 0 + 1 closed: Err (echo's stdout closed, it exits 1) → 3;
+  - capturing a `sh -c` probe of the child's fd 2 with fd 2 (or fds 1 + 2) closed: `"closed\n"`
+    (7) → `"open\n"` (5), and with fds 0 + 1 closed Err → 5;
+  - a checked run of a `sh -c` that needs the child's fds 1 and 2, with fd 1, fd 2 or both closed:
+    Err → Ok.
+
+  Now, as cyrius 6.7.15's `lib/process.cyr` `_proc_redirect` does: no close when the source fd
+  already IS the target (the capture's pipe end → 1 and `/dev/null` → 2), and no `dup2` either —
+  `dup2(fd, fd)` changes nothing, and under this pin aarch64 Linux's `sys_dup2(fd, fd)` is
+  `dup3(fd, fd, 0)`, which answers -EINVAL (cyrius 6.7.15 LF-1). The checked run feeds one
+  `/dev/null` to two targets: it is `dup2`ed onto each it is not, and closed only when it is
+  neither 1 nor 2. agnos and Windows refuse both verbs before any fork, unchanged.
+- **`dist/` regenerated — all fourteen bundles.** `src/sys_util.cyr` is in `dist/sigil.cyr`,
+  `dist/sigil-secureboot.cyr` and `dist/sigil-tpm.cyr`; those three change by the fix, the other
+  eleven by their `# Version:` header only. Every sidecar is unchanged.
+
+### Tests
+
+Suite **3357 / 0 across 89 files** (3307 across 88 at 3.13.12; `scripts/state-sync.sh --write
+--count`); fuzz 25 / 0.
+
+- New `subprocess_closed_std_fds.tcyr`: each row runs in a forked copy of the test that closes the
+  named std fds first and answers through its exit code. All eight masks of closed fds × the four
+  verbs — a capture of `echo hi` (3 bytes), a capture of a probe of the child's fd 2 (`"open\n"`)
+  and a checked run of a probe that needs the child's fds 1 and 2 (Ok), through both the plain
+  verb and its `_timeout` twin — plus two anti-vacuous rows (the probes do report a closed fd 9):
+  50 / 50. With `src/sys_util.cyr` at 3.13.12, **18 of the 50 rows are RED** — the filed table's
+  cells, and the same shapes under the masks it did not list. The same 50 / 50 and 18 RED on ecb
+  (macOS arm64) and ach (macOS x86_64), where the probes name the shell's fds `/dev/fd/N` (built
+  by cycc 6.7.15 against the 6.7.9 stdlib — on ecb by its own, for ach cross-built on Linux —
+  since neither Mac has a 6.7.9 slot); 50 / 50 on pi
+  (aarch64, built by this pin's `cyrius build --aarch64`) and under qemu-aarch64. The Windows
+  build reports the refusal (2 / 2 under wine) and the agnos build compiles.
+
+### Docs
+
+- `state.md`, `doc-health.md` and the roadmap refreshed; the new audit.
+
 ## [3.13.12] - 2026-10-11
 
 Toolchain pin **6.7.5 → 6.7.9**, and `hash_file_into`'s read buffer made a per-call stack local, so
