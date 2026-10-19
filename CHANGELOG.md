@@ -33,9 +33,9 @@ cyrius's own `lib/` calls from the fold are untouched. Audit:
   - a checked run of a `sh -c` that needs the child's fds 1 and 2, with fd 1, fd 2 or both closed:
     Err → Ok.
 
-  Now, as cyrius 6.7.15's `lib/process.cyr` `_proc_redirect` does: no close when the source fd
-  already IS the target (the capture's pipe end → 1 and `/dev/null` → 2), and no `dup2` either —
-  `dup2(fd, fd)` changes nothing, and under this pin aarch64 Linux's `sys_dup2(fd, fd)` is
+  Now no close when the source fd already IS the target (the capture's pipe end → 1 and
+  `/dev/null` → 2; the guard cyrius 6.7.15's `lib/process.cyr` `_proc_redirect` added), and,
+  beyond it, no `dup2` either — `dup2(fd, fd)` changes nothing, and under this pin aarch64 Linux's `sys_dup2(fd, fd)` is
   `dup3(fd, fd, 0)`, which answers -EINVAL (cyrius 6.7.15 LF-1). The checked run feeds one
   `/dev/null` to two targets: it is `dup2`ed onto each it is not, and closed only when it is
   neither 1 nor 2. agnos and Windows refuse both verbs before any fork, unchanged.
