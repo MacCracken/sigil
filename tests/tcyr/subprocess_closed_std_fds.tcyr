@@ -1,0 +1,244 @@
+# subprocess_closed_std_fds.tcyr — a caller started with std fd 0, 1 or 2 CLOSED still gets the
+# child's real output from both subprocess verbs, and the child still starts with stdout and
+# stderr open: agnosys_run_capture / agnosys_run_capture_timeout and agnosys_run_checked /
+# agnosys_run_checked_timeout, under every mask of closed std fds.
+#
+# 3.13.13. Each child redirect ran `sys_dup2(fd, N); sys_close(fd)` with no same-fd guard. A
+# caller with a std fd closed hands that number to its next pipe or open — fds 0 + 1 closed: the
+# capture pipe is (0, 1); fd 1 (or 2) closed: the child's /dev/null opens AT 1 (or 2) — and
+# `dup2(fd, fd)` is a no-op, so the close then closed the redirect just made. Before the fix
+# (cyrius issue 2026-10-18-sigil-agnosys-run-capture-and-run-checked-close-their-own-redirect):
+#   capture `echo hi`, fds 0 + 1 closed     -> Err (echo's stdout closed), not 3 bytes
+#   capture an fd-2 probe, fd 2 closed      -> "closed\n" (7), not "open\n" (5)
+#   checked fds-1-and-2 probe, fd 1 closed  -> Err, not Ok
+#   checked fds-1-and-2 probe, fd 2 closed  -> Err, not Ok
+#
+# THE MECHANISM. Each row runs in a FORKED copy of this test that closes the named fds first and
+# answers its result as its exit code (100 = Err), so the test's own stdout stays open.
+# POSIX only (Linux, macOS): agnos and Windows refuse both verbs, and the file reports that.
+# MUTATION (run): src/sys_util.cyr at 3.13.12 (the unguarded closes) -> 18 of 50 rows RED.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/certpin_core.cyr"
+include "src/tpm_core.cyr"
+include "src/ima_core.cyr"
+include "src/secureboot_core.cyr"
+include "src/luks.cyr"
+include "src/dmverity.cyr"
+
+fn argv_n(a0, a1, a2): i64 {
+    var v = vec_new();
+    vec_push(v, a0);
+    if (a1 != 0) { vec_push(v, a1); }
+    if (a2 != 0) { vec_push(v, a2); }
+    return v;
+}
+
+#ifndef CYRIUS_TARGET_AGNOS
+#ifndef CYRIUS_TARGET_WIN
+# The shell's own fd N: Linux names it /proc/self/fd/N (the filed repro's spelling), Darwin
+# /dev/fd/N. `probe` answers "open\n" or "closed\n" for fd 2; `check` succeeds only when fds 1
+# and 2 are both open. fd 9 is never open in the child: the anti-vacuous rows.
+fn probe_fd2(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "if [ -e /dev/fd/2 ]; then echo open; else echo closed; fi";
+    #endif
+    return "if [ -e /proc/self/fd/2 ]; then echo open; else echo closed; fi";
+}
+
+fn probe_fd9(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "if [ -e /dev/fd/9 ]; then echo open; else echo closed; fi";
+    #endif
+    return "if [ -e /proc/self/fd/9 ]; then echo open; else echo closed; fi";
+}
+
+fn check_fd12(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "[ -e /dev/fd/1 ] && [ -e /dev/fd/2 ]";
+    #endif
+    return "[ -e /proc/self/fd/1 ] && [ -e /proc/self/fd/2 ]";
+}
+
+fn check_fd9(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "[ -e /dev/fd/9 ]";
+    #endif
+    return "[ -e /proc/self/fd/9 ]";
+}
+
+# A capture's answer as an exit code: its byte count, or 100 for Err.
+fn cap_code(tag, n): i64 {
+    if (is_err_result(tag) == 1) { return 100; }
+    return n;
+}
+
+# A checked run's answer as an exit code: 0 for Ok, 100 for Err.
+fn chk_code(tag): i64 {
+    if (is_err_result(tag) == 1) { return 100; }
+    return 0;
+}
+
+# Row `row`, run in the forked copy after its fds are closed; the answer is its exit code.
+fn run_row(row): i64 {
+    var buf = alloc(64);
+    if (row == 1) {   # the filed probe 1
+        var t1, n1 = agnosys_run_capture_timeout(argv_n("/bin/echo", "hi", 0), buf, 64, 5000, "e");
+        return cap_code(t1, n1);
+    }
+    if (row == 2) {
+        var t2, n2 = agnosys_run_capture(argv_n("/bin/echo", "hi", 0), buf, 64, "e");
+        return cap_code(t2, n2);
+    }
+    if (row == 3) {   # the filed probe 2, mode 0
+        var t3, n3 = agnosys_run_capture_timeout(argv_n("/bin/sh", "-c", probe_fd2()), buf, 64, 5000,
+          "e");
+        return cap_code(t3, n3);
+    }
+    if (row == 4) {
+        var t4, n4 = agnosys_run_capture(argv_n("/bin/sh", "-c", probe_fd2()), buf, 64, "e");
+        return cap_code(t4, n4);
+    }
+    if (row == 5) {   # the filed probe 2, mode 1
+        var t5, v5 = agnosys_run_checked_timeout(argv_n("/bin/sh", "-c", check_fd12()), 5000, "e");
+        return chk_code(t5);
+    }
+    if (row == 6) {
+        var t6, v6 = agnosys_run_checked(argv_n("/bin/sh", "-c", check_fd12()), "e");
+        return chk_code(t6);
+    }
+    if (row == 7) {   # anti-vacuous: the probe does say "closed\n" for a closed fd
+        var t7, n7 = agnosys_run_capture_timeout(argv_n("/bin/sh", "-c", probe_fd9()), buf, 64, 5000,
+          "e");
+        return cap_code(t7, n7);
+    }
+    if (row == 8) {   # anti-vacuous: the checked run does answer Err when the probe fails
+        var t8, v8 = agnosys_run_checked_timeout(argv_n("/bin/sh", "-c", check_fd9()), 5000, "e");
+        return chk_code(t8);
+    }
+    return 97;
+}
+
+# Fork a copy of this test, close the fds in `mask` (bit 0 / 1 / 2 = fd 0 / 1 / 2) there, run
+# `row`, and answer its exit code (-1 when no copy ran or it did not exit normally).
+fn closed_row(mask, row): i64 {
+    var pid = sys_fork();
+    if (pid < 0) { return 0 - 1; }
+    if (pid == 0) {
+        if ((mask & 1) != 0) { sys_close(0); }
+        if ((mask & 2) != 0) { sys_close(1); }
+        if ((mask & 4) != 0) { sys_close(2); }
+        sys_exit(run_row(row));
+    }
+    var st[8];
+    store64(&st, 0);
+    if (sys_waitpid(pid, &st, 0) != pid) { return 0 - 1; }
+    var status = load32(&st);
+    if (WIFEXITED(status) == 0) { return 0 - 1; }
+    return WEXITSTATUS(status);
+}
+
+fn mask_name(mask): i64 {
+    if (mask == 0) { return "none closed (control)"; }
+    if (mask == 1) { return "fd 0 closed"; }
+    if (mask == 2) { return "fd 1 closed"; }
+    if (mask == 4) { return "fd 2 closed"; }
+    if (mask == 3) { return "fds 0 + 1 closed"; }
+    if (mask == 5) { return "fds 0 + 2 closed"; }
+    if (mask == 6) { return "fds 1 + 2 closed"; }
+    return "fds 0 + 1 + 2 closed";
+}
+
+# `row` under every mask of closed std fds answers `want`.
+fn every_mask(row, want, what): i64 {
+    var mask = 0;
+    while (mask < 8) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, what);
+        str_builder_add_cstr(sb, ", ");
+        str_builder_add_cstr(sb, mask_name(mask));
+        assert_eq(closed_row(mask, row), want, str_data(str_builder_build(sb)));
+        mask = mask + 1;
+    }
+    return 0;
+}
+#endif
+#endif
+
+fn main() {
+    alloc_init();
+
+    #ifdef CYRIUS_TARGET_AGNOS
+    test_group("agnos: both subprocess verbs are refused");
+    var a1_t, a1_v = agnosys_run_capture(argv_n("/bin/echo", "hi", 0), alloc(64), 64, "e");
+    assert_eq(syserr_kind(a1_v), SIGIL_ERR_NOT_SUPPORTED, "agnosys_run_capture: not_supported");
+    var a2_t, a2_v = agnosys_run_checked(argv_n("/bin/echo", "hi", 0), "e");
+    assert_eq(syserr_kind(a2_v), SIGIL_ERR_NOT_SUPPORTED, "agnosys_run_checked: not_supported");
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    test_group("Windows: both subprocess verbs are refused");
+    var w1_t, w1_v = agnosys_run_capture(argv_n("/bin/echo", "hi", 0), alloc(64), 64, "e");
+    assert_eq(syserr_kind(w1_v), SIGIL_ERR_NOT_SUPPORTED, "agnosys_run_capture: not_supported");
+    var w2_t, w2_v = agnosys_run_checked(argv_n("/bin/echo", "hi", 0), "e");
+    assert_eq(syserr_kind(w2_v), SIGIL_ERR_NOT_SUPPORTED, "agnosys_run_checked: not_supported");
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    test_group("the probes can fail (anti-vacuous)");
+    assert_eq(closed_row(0, 7), 7, "capture of an fd-9 probe: \"closed\\n\"");
+    assert_eq(closed_row(0, 8), 100, "checked run of an fd-9 probe: Err");
+
+    test_group("capture: the child's stdout reaches the caller (echo hi = 3 bytes)");
+    every_mask(1, 3, "agnosys_run_capture_timeout echo hi");
+    every_mask(2, 3, "agnosys_run_capture echo hi");
+
+    test_group("capture: the child starts with stderr open (\"open\\n\" = 5 bytes)");
+    every_mask(3, 5, "agnosys_run_capture_timeout fd-2 probe");
+    every_mask(4, 5, "agnosys_run_capture fd-2 probe");
+
+    test_group("checked: the child starts with stdout and stderr open (Ok)");
+    every_mask(5, 0, "agnosys_run_checked_timeout fds-1-and-2 probe");
+    every_mask(6, 0, "agnosys_run_checked fds-1-and-2 probe");
+    #endif
+    #endif
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
