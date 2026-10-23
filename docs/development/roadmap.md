@@ -105,7 +105,7 @@ the job on the **symmetric and EC** scratch and then deletes the mechanism.
 |---|---|
 | Hashing | `sha256`, `sha512`, `sha384`, `sha_ni`, `blake2b` |
 | MAC / KDF | `hmac`, `hmac_sha384`, `hkdf`, `hkdf_sha384`, `tls12_prf`, `argon2` |
-| AEAD | `aes_gcm`, `chacha20`, `poly1305`, `chacha20poly1305` |
+| AEAD | `aes_gcm`, `chacha20`, `poly1305` (3.13.14: one-shot + `_into` stack-local; the handle-less trio still banks), `chacha20poly1305` (lane-free since 3.13.14) |
 | EC | `ecdsa_p256`, `ecdsa_p384`, `ecdsa_sign`, `ed25519`, `x25519`, `bigint_ext` |
 | Consumers | `authenticode`, `verify` (`trust` done at 3.13.12) |
 | Mechanism | `crypto_scratch` (deleted last) |
@@ -157,10 +157,18 @@ as the **last 3.13.x patch** — full suite, benchmark baseline vs
 `benches/history.csv`, dead-code audit, stale-comment sweep, security re-scan,
 downstream check, docs sync, clean build. **Ran at 3.13.2** — see CHANGELOG `[3.13.2]`.
 
-**Not a vulnerability.** Exposure is materially lower than RSA's was: a lane
-collision in symmetric/EC scratch yields a corrupted digest or a failed
-handshake — fail-closed noise, not a forged accept. This is correctness,
-footprint and API-surface work, and it is scheduled rather than urgent.
+**Exposure (corrected at 3.13.14).** This paragraph said a lane collision in
+symmetric/EC scratch "yields a corrupted digest or a failed handshake — fail-closed
+noise, not a forged accept". It did not hold: the streaming Poly1305 state was a
+module-global lane, and on a shared lane ChaCha20-Poly1305 accepted forged records
+with an all-zero tag (cyrius's CYRIUS-2026-0040, fixed at 3.13.14 by moving the
+AEAD's Poly1305 state onto its own frame). A banked FUNCTION-SCOPE array is per call
+since cyrius 6.3.15 (CLAUDE.md quirk #1) and cannot alias; what still keeps
+module-global lane state is the ECDSA P-256 / P-384 verify scratch (measured failing
+closed: valid signatures rejected, no forgery accepted) and the handle-less
+`poly1305_init` / `_update` / `_finalize` trio (which holds its lane for the whole
+stream since 3.13.14). The rest of this cycle is correctness, footprint and
+API-surface work.
 
 **Verification follow-up**
 

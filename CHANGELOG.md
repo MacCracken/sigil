@@ -7,6 +7,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.13.14] - 2026-10-23
+
+The sigil findings of cyrius's 2026-10-22 full security audit (cyrius 6.7.18,
+`docs/audit/2026-10-22-security-audit.md` there): **CYRIUS-2026-0040** (ChaCha20-Poly1305 accepted
+forged records on a shared crypto lane), **CYRIUS-2026-0042** (X.509 nameConstraints never read),
+Finding 20 (a one-byte over-read on an empty TBSCertificate), and the user's 6.7.18 decision D1 for
+sigil's network-fed parsers (they read through fn-local slices). Two more over-read / decode
+defects met on the way are fixed too. Toolchain pin unchanged (**6.7.9**). The cyrius 6.7.18 fold
+wave refolds this release as `lib/sigil.cyr`.
+
+⛔ **For the refold:** cyrius's native TLS verifier (`_tn_verify_chain`) walks its own path. This
+release makes a CRITICAL nameConstraints parse (3.13.13 refused the whole certificate), and
+`_x509_verify_link` now enforces the DIRECT issuer's constraints, but a CA's constraints bind
+every certificate below it: the verifier must also call `x509_name_constraints_check(ca, cert)`
+for each CA it selects (and the anchor) against every certificate under it, in the same cyrius
+change as the refold.
+
+### Security
+
+- **CYRIUS-2026-0040 — ChaCha20-Poly1305 accepted a forged record (an all-zero tag) when two
+  threads shared a crypto lane (P2 in cyrius's ledger).** `_cp_tag` streamed the tag through
+  `poly1305_init` / `_update` / `_finalize`, whose state was one process-global array indexed by
+  `cbank()` lane, and finalize ends by zeroing the lane. Lanes are never released, so the 64th
+  lifetime crypto thread (or any `crypto_bank_set` pin) shares one, and a sibling's finalize
+  zeroed r and s under an in-flight tag: the tag came out as 16 zero bytes and
+  `chacha20poly1305_decrypt` released the attacker's chosen ciphertext flip as plaintext (cyrius's
+  audit: 14,991 of 300,000 forged records accepted). Now:
+  - **`poly1305_init_into(st, key)` / `poly1305_update_into(st, p, n)` /
+    `poly1305_finalize_into(st, out)`** run on a caller-owned `POLY1305_STATE_SIZE` (168) byte
+    state; `_cp_tag` keeps it on its own frame, wiped by finalize.
+  - The handle-less **`poly1305_init` / `_update` / `_finalize` trio is kept** and holds its lane
+    from init to finalize: a per-lane owner, named by a process-unique id in the thread's own
+    thread-local slot, makes a second thread's `poly1305_init` wait until the owner's finalize;
+    `poly1305_update` / `poly1305_finalize` from a thread with no open stream touch nothing and
+    return -1 (finalize zeroes `out`).
+  - `poly1305_mac` / `poly1305_verify`, the one-time key, the expected tag and the keystream block
+    are plain per-call stack locals (a function-scope array is per call since cyrius 6.3.15; the
+    lane multiplier on them bought nothing).
+  - `crypto_banks_exhausted`'s comment called lane aliasing "fail-closed noise rather than a forged
+    acceptance". It was not; the comment now names what still keeps module-global lane state (the
+    ECDSA P-256 / P-384 verify scratch, which fails closed — valid signatures rejected — and the
+    handle-less Poly1305 trio), and 3.14.0 still retires the lanes.
+- **CYRIUS-2026-0042 — X.509 nameConstraints were never read, so a name-constrained intermediate
+  could vouch for any host (P2).** A CRITICAL nameConstraints (2.5.29.30) refused the certificate
+  as an unrecognised critical extension; a NON-critical one — a shape the CA/B Baseline
+  Requirements long allowed on technically constrained sub-CAs — was dropped, and
+  `x509_verify_chain` accepted a leaf for `victim.example` under a CA constrained to
+  `DNS:allowed.test` (OpenSSL: error 47, permitted subtree violation). Now (RFC 5280 §4.2.1.10 /
+  §6.1.4):
+  - the extension is validated whole at parse (the two lists in order, each non-empty, no
+    minimum / maximum, an iPAddress base of address + mask, a directoryName base of one Name) and
+    its span recorded; a second nameConstraints or subjectAltName is refused (RFC 5280 §4.2);
+  - **dNSName** subtrees (label-boundary, ASCII case-insensitive, a leading `.` for subdomains
+    only, an excluded subtree counted against every host a wildcard SAN names) and **iPAddress**
+    subtrees (address / mask, one family) are enforced, permitted and excluded; **directoryName**
+    permitted subtrees by RDN prefix, byte for byte; every other constrained form (rfc822Name,
+    URI, otherName, x400Address, ediPartyName, registeredID) and an excluded directoryName refuse
+    a subordinate that carries such a name (RFC 5280 §6.1: process the constraint or reject). The
+    commonName is read as a host name when the certificate has no SAN dNSName; an emailAddress
+    attribute counts as an rfc822Name;
+  - `x509_verify_chain` applies every CA's constraints, the anchor's included, to every
+    certificate below it (a self-issued intermediate exempt, RFC 5280 §6.1.3(b));
+    `_x509_verify_link` refuses a child outside its direct issuer's constraints;
+  - **exported** for cyrius's verifier and any other path builder:
+    `x509_name_constraints_check(ca, cert)`, `x509_cert_has_name_constraints(c)`,
+    `x509_nc_subtree_count(c)`, `x509_nc_subtree(c, i, out)` and the `X509_GN_*` forms.
+
+  Two verdicts are deliberately stricter than OpenSSL 3.6.5: `DNS:*.allowed.test` under an
+  excluded `secret.allowed.test` (the wildcard names the excluded host) and an rfc822Name under an
+  rfc822Name constraint (not matched, so not trusted) are refused.
+
+### Fixed
+
+- **`x509_parse_into` read one byte past the buffer on an empty TBSCertificate (cyrius audit
+  Finding 20, LOW).** `30 02 30 00` passed both SEQUENCE walks and the version-tag read took
+  `der[der_len]`; it is refused before the read.
+- **`certpin_compute_spki_pin` read one byte past the DER of an empty Certificate SEQUENCE
+  (`30 00`)** — Finding 20's shape in certpin's own walk; refused ("TBSCertificate missing").
+- **A basicConstraints pathLen of eight `0xFF` bytes decoded to -1, the "no pathLen, unlimited"
+  sentinel** (and `0xFF`, DER for -1, to 255). pathLen must be a non-negative INTEGER of 1 to 7
+  bytes, or the certificate is refused.
+
+### Changed
+
+- **D1 — the X.509 / DER parsers read through fn-local slices** (`var s: [u8] = 0;
+  slice_set(&s, buf, len); s[i]`, checked in every build; an index past the bound aborts with
+  `slice bounds violation`, exit 134, instead of reading on): `der_walk` / `_der_len` /
+  `_oid_eq`, `x509_parse_into` and its algorithm / SPKI / extension parsers, the validity-time
+  parser, `_ecdsa_der_int_w`, the new nameConstraints / subjectAltName readers, and certpin's
+  `_cp_der_tlv` / `_cp_der_skip`. Multi-byte big-endian fields (DER lengths, pathLen) go through
+  one checked helper (`_x509_be_uint`; certpin `_cp_be_uint`). **Every inner walk is bounded by
+  its parent's end**: through 3.13.13 a child TLV could run past its parent's length (the first
+  fuzz run found one in the SPKI); such a certificate is refused.
+- **`X509Cert` grows 272 → 304 bytes** (the nameConstraints and subjectAltName spans at
+  +272 .. +296). `X509_CERT_SIZE` names it; allocate certs with `x509_cert_alloc` /
+  `x509_cert_alloc_into`, as every in-tree caller and cyrius's `lib/` already do.
+- **`dist/` regenerated — all fourteen bundles.**
+
+### Tests
+
+- New `chacha20poly1305_lane_race.tcyr` (CYRIUS-2026-0040): two threads pinned to lane 1 — forged
+  zero-tag records never accepted, genuine records always decrypted, encryptions byte-identical
+  to the serial reference, the handle-less streaming API giving each thread its one-shot tag, the
+  `_into` API and its wipe. On 3.13.13: 108 of 20,000 forged records accepted (each with the
+  chosen flip), 39,737 of 40,000 streamed tags wrong. Mutation-proven both ways (the tag back on a
+  shared lane; the trio's lane lock removed).
+- New `x509_name_constraints.tcyr` (CYRIUS-2026-0042): 54 assertions over a fixture PKI in
+  `tests/data/name_constraints/` (a root, six constrained intermediates, 23 leaves; the README
+  there has the generator and OpenSSL's verdict on each chain). On 3.13.13 four out-of-subtree
+  leaves verified and every critical-constraint intermediate failed to parse.
+- New `x509_guard_page.tcyr` (Finding 20): the empty TBS and four truncated TBS shapes flush
+  against a `PROT_NONE` page — SIGSEGV on 3.13.13.
+- New `x509_pathlen_integer.tcyr`: pathLen 0 / 127 parse; `ff`, `ff`×8 and `01 00`×7 are refused
+  (all three parsed on the parent).
+- `agnosys.tcyr`: certpin on a `30 00` and a `30 02 30 00` PEM is Err (the parent aborted on the
+  first).
+- New fuzz harness **`fuzz/fuzz_x509.fcyr`** (D1): 200,000 mutants of the fixtures and the
+  Finding-20 shapes, each in a buffer sized exactly to it, through every parser above; green plain
+  and under `cyrius fuzz --poison`. With the Finding-20 guard removed it aborts on the empty TBS
+  (the parent read past the buffer and exited 0).
+
 ## [3.13.13] - 2026-10-19
 
 A subprocess redirect never closes the std fd it just made: `agnosys_run_capture` /
