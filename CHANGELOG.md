@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.13.15] - 2026-10-23
+
+A nameConstraints follow-up to 3.13.14 (CYRIUS-2026-0042), met by the review of cyrius 6.7.18's
+refold: a CA's commonName was read as a host name, so a sub-CA named like a host outside its
+issuer's dNSName constraint refused every valid chain through it. Toolchain pin unchanged
+(**6.7.9**). The cyrius 6.7.18 fold wave refolds this release as `lib/sigil.cyr`.
+
+### Fixed
+
+- **A CA's commonName is no longer read as a dNSName.** 3.13.14 read every certificate's
+  commonName as a host name when it carried no dNSName, so under a CA permitting
+  `DNS:allowed.test` a sub-CA named `CN=ca.other.test` (no subjectAltName) failed
+  `_x509_verify_link` and `x509_verify_chain`, and every certificate it issued with it, where
+  OpenSSL 3.6.5 verifies the chain (it reads the commonName at depth 0 only). The commonName is
+  now read for the path's end-entity only: `x509_name_constraints_check(ca, cert)` checks `cert`
+  as the leaf (unchanged), the new **`x509_name_constraints_check_ca(ca, sub)`** checks a CA below
+  `ca` (every name but its commonName); `_x509_verify_link` checks a CA child as a CA and any other
+  child as the leaf, and `x509_verify_chain` checks its intermediates as CAs and its leaf as the
+  leaf — a CA-flagged leaf's commonName is still read. Row: `tests/tcyr/x509_name_constraints.tcyr`
+  group "a CA's commonName names the CA, not a host" (12; the `c_*` fixtures, their generator and
+  OpenSSL's verdicts in `tests/data/name_constraints/README.md`): 4 RED with 3.13.14's reading.
+
+### API
+
+- **Added** `x509_name_constraints_check_ca(ca, sub)`. Nothing removed.
+
 ## [3.13.14] - 2026-10-23
 
 The sigil findings of cyrius's 2026-10-22 full security audit (cyrius 6.7.18,

@@ -167,3 +167,45 @@ leaf d_pindot "CN=x"                "subjectAltName=DNS:www.allowed.test." d_ip 
 leaf d_pout   "CN=x"                "subjectAltName=DNS:victim.example." d_ip 208
 for f in *.pem; do openssl x509 -in "$f" -outform DER | xxd -p -c100000 > "${f%.pem}.hex"; done
 ```
+
+## A CA's commonName (3.13.15)
+
+`c_*`: a root, `c_int` (permitted DNS:allowed.test, non-critical) and below it `c_sub` — a CA
+named `CN=ca.other.test`, a host-shaped name outside the constraint, no subjectAltName — issuing
+`c_leaf` (www.allowed.test) and `c_leafcn` (no SAN, CN=victim.example); `c_subsan` a CA carrying
+SAN DNS:victim.example; `c_caleaf` a CA-flagged certificate with no SAN and CN=victim.example
+used as the leaf. OpenSSL 3.6.5 (`-attime 1800000000 -purpose any`): c_leaf through c_sub OK (a
+CA's commonName is read at depth 0 only), c_leafcn 47, c_caleaf 47, c_subsan 47. Through 3.13.14
+sigil read c_sub's commonName as a host name and refused c_leaf.
+
+```sh
+# 3.13.15: a CA's commonName under a dNSName constraint (P-256, ecdsa-with-SHA256).
+set -eu
+key() { openssl ecparam -name prime256v1 -genkey -noout -out "$1.key"; }
+cert() { # name, dn, ext-lines, issuer (or "self"), serial
+  key "$1"
+  printf '[req]\ndistinguished_name=dn\nprompt=no\n[dn]\n%s\n[v3]\n%s\n' "$2" "$3" > "$1.cnf"
+  if [ "$4" = self ]; then
+    openssl req -new -x509 -key "$1.key" -out "$1.pem" -days 7300 -config "$1.cnf" -extensions v3 -set_serial "$5" -sha256
+  else
+    openssl req -new -key "$1.key" -out "$1.csr" -config "$1.cnf"
+    openssl x509 -req -in "$1.csr" -CA "$4.pem" -CAkey "$4.key" -out "$1.pem" -days 7300 -extfile "$1.cnf" -extensions v3 -set_serial "$5" -sha256
+  fi
+}
+CA='basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign'
+EE='basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth'
+cert c_root   "CN=NC CN Root"     "$CA" self 1
+cert c_int    "CN=NC CN Sub-CA"   "$CA
+nameConstraints=permitted;DNS:allowed.test" c_root 2
+cert c_sub    "CN=ca.other.test"  "$CA" c_int 3
+cert c_subsan "CN=NC SAN Sub-CA"  "$CA
+subjectAltName=DNS:victim.example" c_int 4
+cert c_leaf   "CN=leaf"           "$EE
+subjectAltName=DNS:www.allowed.test" c_sub 5
+cert c_leafcn "CN=victim.example" "$EE" c_sub 6
+cert c_caleaf "CN=victim.example" "$CA" c_int 7
+for f in c_root c_int c_sub c_subsan c_leaf c_leafcn c_caleaf; do openssl x509 -in "$f.pem" -outform DER | xxd -p -c100000 > "$f.hex"; done
+```

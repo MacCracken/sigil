@@ -190,6 +190,32 @@ fn main(): i64 {
     assert_eq(_x509_verify_link(_load("l_out"), i_dns), 0, "outside: the link is refused");
     assert_eq(_x509_verify_link(i_dns, root), 1, "the unconstrained root over i_dns: verifies");
 
+    test_group("a CA's commonName names the CA, not a host (3.13.15)");
+    # Through 3.13.14 every certificate's commonName was read as a dNSName, so a sub-CA named
+    # ca.other.test under a CA permitting DNS:allowed.test refused every chain through it, where
+    # OpenSSL reads the commonName at depth 0 only (the README's c_* fixtures, its verdicts).
+    var c_root = _load("c_root");
+    var c_int = _load("c_int");       # permitted DNS:allowed.test
+    var c_sub = _load("c_sub");       # a CA, CN=ca.other.test, no SAN
+    assert(c_root != 0, "the c_* root parses");
+    assert(c_int != 0, "  ...c_int");
+    assert(c_sub != 0, "  ...c_sub");
+    var cpath[16];
+    store64(&cpath, c_int);
+    store64(&cpath + 8, c_sub);
+    assert_eq(x509_verify_chain(_load("c_leaf"), &cpath, 2, c_root, NOW), 1,
+      "www.allowed.test <- c_sub (CN=ca.other.test) <- c_int: verifies (3.13.14 refused)");
+    assert_eq(_x509_verify_link(c_sub, c_int), 1, "the link c_int -> c_sub verifies (3.13.14 refused)");
+    assert_eq(x509_name_constraints_check_ca(c_int, c_sub), 1, "x509_name_constraints_check_ca: 1");
+    assert_eq(x509_name_constraints_check(c_int, c_sub), 0, "  read as the end-entity: 0");
+    assert_eq(x509_verify_chain(_load("c_leaf"), &cpath + 8, 1, c_int, NOW), 1,
+      "anchored at c_int: verifies");
+    assert_eq(x509_verify_chain(_load("c_leafcn"), &cpath, 2, c_root, NOW), 0,
+      "the LEAF's commonName is still read: no SAN, CN=victim.example: REFUSED");
+    assert_eq(_x509_verify_link(_load("c_subsan"), c_int), 0, "a CA's SAN DNS:victim.example: REFUSED");
+    assert_eq(x509_verify_chain(_load("c_caleaf"), &cpath, 1, c_root, NOW), 0,
+      "a CA-flagged leaf, no SAN, CN=victim.example: REFUSED (the leaf is read as the leaf)");
+
     return assert_summary();
 }
 
