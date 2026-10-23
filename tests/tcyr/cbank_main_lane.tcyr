@@ -1,4 +1,4 @@
-# cbank_main_lane.tcyr — whose thread-local block sigil installs, and who gets bank 0 (3.13.6).
+# cbank_main_lane.tcyr — whose thread-local block sigil installs (3.13.6); a verify returns its lane (3.13.14).
 #
 # cbank() reads the calling thread's crypto lane from a thread-local slot. On Linux a thread reaches
 # that slot through its thread-pointer register (%fs / TPIDR_EL0). A worker made by thread_create
@@ -51,28 +51,27 @@ var CL_DEADLINE_MS = 60000;
 var _cl_pk = 0;        # RFC 6979 A.2.5 public key
 var _cl_sig = 0;       # its "sample" signature
 var _cl_w_ok = 0;      # worker's verify result
-var _cl_w_lane = 0 - 1;   # worker's cbank()
+var _cl_w_held = 0 - 1;   # lanes held once the worker's verify returned
 
 fn _cl_worker(arg): i64 {
     _cl_w_ok = ecdsa_p256_verify(_cl_pk, "sample", 6, _cl_sig);
-    _cl_w_lane = cbank();
+    _cl_w_held = crypto_banks_claimed();
     return 0;
 }
 
 # Group 1 child: a worker makes the process's first crypto call, then the main thread makes its own.
 # Exit code: bit 0 = the worker's verify failed, bit 1 = main's verify failed, bit 2 = the worker
-# got bank 0, bit 3 = main did not get bank 0. The lane bits are Linux-only: elsewhere the thread
-# pointer is not how cyrius reaches thread-local storage, and bank 0 goes to the first caller.
+# still held a lane after its verify, bit 3 = a lane was still held after main's. Since 3.13.14 a
+# verify takes a lane from the pool and gives it back (until then bits 2 / 3 checked that the
+# worker drew a lane of its own and main kept bank 0 for life).
 fn _cl_worker_first(): i64 {
     var th = thread_create(&_cl_worker, 0);
     thread_join(th);
     var code = 0;
     if (_cl_w_ok != 1) { code = code | 1; }
     if (ecdsa_p256_verify(_cl_pk, "sample", 6, _cl_sig) != 1) { code = code | 2; }
-    #ifdef CYRIUS_TARGET_LINUX
-    if (_cl_w_lane == 0) { code = code | 4; }
-    if (cbank() != 0) { code = code | 8; }
-    #endif
+    if (_cl_w_held != 0) { code = code | 4; }
+    if (crypto_banks_claimed() != 0) { code = code | 8; }
     return code;
 }
 
@@ -165,7 +164,7 @@ fn main() {
     test_group("a worker's crypto call comes first, then main's");
     #ifndef CYRIUS_TARGET_WIN
     var r1 = _cl_fork(1);
-    assert_eq(r1, 0, "both verify; the worker draws a lane of its own and main keeps bank 0, in a fresh process (1000+ = killed by that signal)");
+    assert_eq(r1, 0, "both verify and neither keeps a lane, in a fresh process (1000+ = killed by that signal)");
     #endif
     #ifdef CYRIUS_TARGET_WIN
     # No fork on Windows: the scenario runs in this process, which is still cold (nothing above

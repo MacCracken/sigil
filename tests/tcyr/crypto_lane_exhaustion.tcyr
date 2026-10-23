@@ -1,0 +1,261 @@
+# crypto_lane_exhaustion.tcyr — 3.13.14 (CYRIUS-2026-0040). When every crypto lane is in use, a
+# thread that needs one is REFUSED; it never shares a lane with a live thread.
+#
+# WHY THIS EXISTS. Through 3.13.13 `cbank()` handed lanes out from a counter that wrapped: the 64th
+# crypto thread of a process got the 1st one's lane, live or not, and two threads on one lane
+# overwrote each other's module-global crypto state (ChaCha20-Poly1305 accepted forged records;
+# ECDSA rejected genuine signatures). Since 3.13.14 a lane belongs to one thread while that thread
+# uses it and returns to the pool afterwards; when none is free the operation refuses:
+#   - a lane-scoped call (ECDSA verify, the handle-less Poly1305 stream) returns its refusal;
+#   - a direct call into the variable-time EC arithmetic outside any scope ends the process
+#     rather than share (it has no way to report an error).
+#
+# Here the main thread and 63 workers each hold a lane with an open Poly1305 stream (the stream
+# keeps its lane from init to finalize), so all 64 are taken; a 65th thread then asks for one.
+# Through 3.13.13 that thread was handed worker 1's lane and its stream waited forever on it.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/sys.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/bigint_ext.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/poly1305.cyr"
+include "tests/threads.cyr"
+
+var LX_HOLDERS = 64;           # main + 63 workers: every lane
+var LX_DEADLINE_MS = 10000;
+
+var _lx_pk = 0;                # RFC 6979 A.2.5 public key
+var _lx_sig = 0;               # its "sample" signature
+var _lx_keys = 0;              # LX_HOLDERS x 32: each holder's one-time key
+var _lx_msg = 0;               # 63 bytes, streamed in two pieces
+var _lx_ref = 0;               # LX_HOLDERS x 16: one-shot tags
+var _lx_rc = 0;                # LX_HOLDERS x 8: poly1305_init's answer
+var _lx_lane = 0;              # LX_HOLDERS x 8: the lane each holder saw while holding
+var _lx_good = 0;              # LX_HOLDERS x 8: 1 when the streamed tag equals the one-shot tag
+var _lx_ready = 0;
+var _lx_release = 0;
+
+var _lx_over_init = 0 - 7;     # the 65th thread's poly1305_init
+var _lx_over_verify = 0 - 7;   # ...and its ecdsa_p256_verify of a genuine signature
+var _lx_over_done = 0;
+
+# Open a stream (taking a lane), stream the first piece, report the lane, then wait.
+fn _lx_open(idx): i64 {
+    store64(_lx_rc + idx * 8, poly1305_init(_lx_keys + idx * 32));
+    store64(_lx_lane + idx * 8, cbank());
+    poly1305_update(_lx_msg, 40);
+    return 0;
+}
+
+# Finish the stream (releasing the lane) and check its tag.
+fn _lx_close(idx): i64 {
+    var tag[16];
+    poly1305_update(_lx_msg + 40, 23);
+    poly1305_finalize(&tag);
+    store64(_lx_good + idx * 8, memeq(&tag, _lx_ref + idx * 16, 16));
+    return 0;
+}
+
+fn _lx_holder(idx): i64 {
+    _lx_open(idx);
+    atomic_fetch_add(&_lx_ready, 1);
+    while (atomic_load(&_lx_release) == 0) { sleep_ms(2); }
+    _lx_close(idx);
+    return 0;
+}
+
+fn _lx_over(arg): i64 {
+    _lx_over_init = poly1305_init(_lx_keys);
+    _lx_over_verify = ecdsa_p256_verify(_lx_pk, "sample", 6, _lx_sig);
+    atomic_store(&_lx_over_done, 1);
+    return 0;
+}
+
+# After the pool drains: a fresh thread gets a lane again.
+var _lx_after_verify = 0 - 7;
+var _lx_after_stream = 0 - 7;
+fn _lx_after(arg): i64 {
+    _lx_after_verify = ecdsa_p256_verify(_lx_pk, "sample", 6, _lx_sig);
+    var tag[16];
+    var rc = poly1305_init(_lx_keys + 32);
+    poly1305_update(_lx_msg, 63);
+    poly1305_finalize(&tag);
+    _lx_after_stream = 0;
+    if (rc == 0) { _lx_after_stream = memeq(&tag, _lx_ref + 16, 16); }
+    return 0;
+}
+
+# Hold every lane: main opens its stream, 63 workers open theirs. Returns the workers' handles.
+fn _lx_hold_all(): i64 {
+    _lx_ready = 0;
+    _lx_release = 0;
+    _lx_open(0);
+    var ths = alloc(LX_HOLDERS * 8);
+    var i = 1;
+    while (i < LX_HOLDERS) {
+        store64(ths + i * 8, thread_create(&_lx_holder, i));
+        i = i + 1;
+    }
+    while (atomic_load(&_lx_ready) < LX_HOLDERS - 1) { sleep_ms(2); }
+    return ths;
+}
+
+fn _lx_release_all(ths): i64 {
+    atomic_store(&_lx_release, 1);
+    var i = 1;
+    while (i < LX_HOLDERS) { thread_join(load64(ths + i * 8)); i = i + 1; }
+    _lx_close(0);
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# Child: hold every lane, then call the EC field arithmetic directly from a thread that holds none.
+# The process must end with 70 (refused) rather than return (which would mean it shared a lane).
+var _lx_mul_ret = 0;
+fn _lx_unscoped(arg): i64 {
+    var a[32]; var b[32]; var r[32];
+    memset(&a, 0, 32); memset(&b, 0, 32);
+    store8(&a, 7); store8(&b, 9);
+    fp_p256_mul(&r, &a, &b);
+    _lx_mul_ret = 1;
+    return 0;
+}
+fn _lx_child(): i64 {
+    var ths = _lx_hold_all();
+    var t = thread_create(&_lx_unscoped, 0);
+    thread_join(t);
+    _lx_release_all(ths);
+    if (_lx_mul_ret == 1) { return 1; }   # it ran on somebody's lane
+    return 2;
+}
+# Fork the child and reap it within the deadline: its exit code, 1000 + signal, or 2000 if it hung.
+fn _lx_fork(): i64 {
+    var pid = sys_fork();
+    if (pid < 0) { return 3000; }
+    if (pid == 0) { sys_exit_group(_lx_child()); }
+    var st = 0;
+    var deadline = clock_now_ms() + 60000;
+    var reaped = 0;
+    while (clock_now_ms() <= deadline) {
+        var r = sys_waitpid(pid, &st, WNOHANG);
+        if (r > 0) { reaped = 1; break; }
+        if (r < 0) { break; }
+        sleep_ms(5);
+    }
+    if (reaped == 0) {
+        sys_kill(pid, SIGKILL);
+        sys_waitpid(pid, &st, 0);
+        return 2000;
+    }
+    var status = st & 0xFFFF;
+    if ((status & 0x7F) != 0) { return 1000 + (status & 0x7F); }
+    return (status >> 8) & 0xFF;
+}
+#endif
+
+fn main(): i64 {
+    alloc_init();
+    if (test_threads_concurrent() == 0) {
+        println("  SKIP: thread_create runs bodies inline on this target");
+        return 0;
+    }
+    _lx_pk = hex_decode("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", 128);
+    _lx_sig = hex_decode("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8", 128);
+    _lx_keys = alloc(LX_HOLDERS * 32);
+    _lx_ref = alloc(LX_HOLDERS * 16);
+    _lx_rc = alloc(LX_HOLDERS * 8);
+    _lx_lane = alloc(LX_HOLDERS * 8);
+    _lx_good = alloc(LX_HOLDERS * 8);
+    _lx_msg = alloc(63);
+    var i = 0;
+    while (i < 63) { store8(_lx_msg + i, (i * 11 + 5) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < LX_HOLDERS) {
+        var k = 0;
+        while (k < 32) { store8(_lx_keys + i * 32 + k, (i * 31 + k * 7 + 1) & 0xFF); k = k + 1; }
+        poly1305_mac(_lx_keys + i * 32, _lx_msg, 63, _lx_ref + i * 16);
+        i = i + 1;
+    }
+    assert_eq(ecdsa_p256_verify(_lx_pk, "sample", 6, _lx_sig), 1, "serial: the genuine signature verifies");
+
+    test_group("every lane held: a 65th thread is refused, not handed a live thread's lane");
+    var ths = _lx_hold_all();
+    var opened = 0;
+    var distinct = 1;
+    i = 0;
+    while (i < LX_HOLDERS) {
+        if (load64(_lx_rc + i * 8) == 0) { opened = opened + 1; }
+        var j = 0;
+        while (j < i) {
+            if (load64(_lx_lane + i * 8) == load64(_lx_lane + j * 8)) { distinct = 0; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(opened, LX_HOLDERS, "64 streams open (main + 63 workers)");
+    assert_eq(distinct, 1, "  ...on 64 different lanes");
+    var to = thread_create(&_lx_over, 0);
+    var deadline = clock_now_ms() + LX_DEADLINE_MS;
+    while (atomic_load(&_lx_over_done) == 0) {
+        if (clock_now_ms() > deadline) { break; }
+        sleep_ms(2);
+    }
+    # 3.13.13: the 65th thread was given worker 1's lane and its init waited on worker 1's stream.
+    assert_eq(atomic_load(&_lx_over_done), 1, "the 65th thread answers (it is not parked on a lane in use)");
+    assert_eq(_lx_over_init, 0 - 1, "its poly1305_init is refused (-1)");
+    assert_eq(_lx_over_verify, 0, "its ECDSA verify of a GENUINE signature is refused (0)");
+    assert_eq(crypto_banks_exhausted(), 1, "crypto_banks_exhausted() reports the refusal");
+    _lx_release_all(ths);
+    if (atomic_load(&_lx_over_done) == 1) { thread_join(to); }
+    var good = 0;
+    i = 0;
+    while (i < LX_HOLDERS) { good = good + load64(_lx_good + i * 8); i = i + 1; }
+    assert_eq(good, LX_HOLDERS, "every held stream still gives its one-shot tag");
+
+    test_group("lanes go back to the pool");
+    assert_eq(crypto_banks_claimed(), 0, "no lane is held once every stream is finished");
+    var ta = thread_create(&_lx_after, 0);
+    thread_join(ta);
+    assert_eq(_lx_after_verify, 1, "a fresh thread's verify succeeds again");
+    assert_eq(_lx_after_stream, 1, "  ...and so does its stream");
+    assert_eq(crypto_banks_claimed(), 0, "  ...and it gives its lane back");
+
+    test_group("a direct EC arithmetic call with no lane free ends the process instead of sharing");
+    #ifdef CYRIUS_TARGET_LINUX
+    var rc = _lx_fork();
+    assert_eq(rc, 70, "the child exits 70 (refused); 1 = it ran on a lane in use, 1000+ = signal, 2000 = hung");
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    println("  SKIP: Linux only (fork)");
+    #endif
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

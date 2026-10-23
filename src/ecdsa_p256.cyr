@@ -188,7 +188,7 @@ fn _p256_long_div_reduce(R, lo): i64 {
 fn _p256_reduce_longdiv(out, val): i64 {
     _p256_init();
     if (_p256_R == 0) { _sigil_lazy_scratch(&_p256_R, 32 * SIGIL_CRYPTO_BANKS); }
-    var _p256_Rb = _p256_R + cbank() * 32;
+    var _p256_Rb = _p256_R + _crypto_lane() * 32;
 
     # Initialise R = high half of val, pre-reduce if R >= p.
     store64(_p256_Rb + 0, load64(val + 32));
@@ -248,7 +248,7 @@ fn _p256_sol_red1(t): i64 {
 fn _p256_solinas_reduce(out, val): i64 {
     _p256_init();
     if (_p256_sol_t == 0) { _sigil_lazy_scratch(&_p256_sol_t, 32 * SIGIL_CRYPTO_BANKS); }
-    var T = _p256_sol_t + cbank() * 32;
+    var T = _p256_sol_t + _crypto_lane() * 32;
 
     var c0 = _p256_wd(val, 0);   var c1 = _p256_wd(val, 1);
     var c2 = _p256_wd(val, 2);   var c3 = _p256_wd(val, 3);
@@ -341,7 +341,7 @@ fn fp_p256_neg(r, a): i64 {
 # r = (a * b) mod p
 fn fp_p256_mul(r, a, b): i64 {
     _p256_init();
-    var _p256_prodb = _p256_prod + cbank() * 64;
+    var _p256_prodb = _p256_prod + _crypto_lane() * 64;
     u256_mul_full(_p256_prodb, a, b);
     p256_reduce(r, _p256_prodb);
     return 0;
@@ -386,9 +386,9 @@ fn _onc_init(): i64 {
 
 # Returns 1 if affine (x, y) (32-byte LE-limb u256 buffers) is a valid P-256 point: both
 # coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
-fn pt_is_on_curve(x, y): i64 {
+fn _pt_is_on_curve_on_lane(x, y): i64 {
     _onc_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _onc_lhsb = _onc_lhs + bk * 32;
     var _onc_rhsb = _onc_rhs + bk * 32;
     var _onc_tmpb = _onc_tmp + bk * 32;
@@ -411,6 +411,15 @@ fn pt_is_on_curve(x, y): i64 {
     fp_p256_add(_onc_rhsb, _onc_rhsb, _p256_b);
     if (u256_eq(_onc_lhsb, _onc_rhsb) == 1) { return 1; }
     return 0;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn pt_is_on_curve(x, y): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _pt_is_on_curve_on_lane(x, y);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ================================================================
@@ -449,7 +458,7 @@ fn _p256_inv_init(): i64 {
 # hot path anymore. If a == 0 the result is 0 (caller gates on s != 0).
 fn _fp_p256_inv_generic(r, a): i64 {
     _p256_inv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256_inv_tmpb  = _p256_inv_tmp + bk * 32;
     var _p256_inv_resb  = _p256_inv_res + bk * 32;
     var _p256_inv_baseb = _p256_inv_base + bk * 32;
@@ -528,7 +537,7 @@ fn _fp_p256_sq_n(buf, n): i64 {
 # r = a^(-1) mod p via the fixed addition chain. a == 0 → 0.
 fn fp_p256_inv(r, a): i64 {
     _p256fi_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256fi_t1b  = _p256fi_t1  + bk * 32;
     var _p256fi_t2b  = _p256fi_t2  + bk * 32;
     var _p256fi_t3b  = _p256fi_t3  + bk * 32;
@@ -614,7 +623,7 @@ fn _p256_long_div_reduce_n(R, lo): i64 {
 fn n_reduce(out, val): i64 {
     _p256_init();
     if (_p256_n_R == 0) { _sigil_lazy_scratch(&_p256_n_R, 32 * SIGIL_CRYPTO_BANKS); }
-    var _p256_n_Rb = _p256_n_R + cbank() * 32;
+    var _p256_n_Rb = _p256_n_R + _crypto_lane() * 32;
     store64(_p256_n_Rb + 0, load64(val + 32));
     store64(_p256_n_Rb + 8, load64(val + 40));
     store64(_p256_n_Rb + 16, load64(val + 48));
@@ -641,7 +650,7 @@ var _p256_n_prod = 0;
 fn fn_p256_mul(r, a, b): i64 {
     _p256_init();
     if (_p256_n_prod == 0) { _sigil_lazy_scratch(&_p256_n_prod, 64 * SIGIL_CRYPTO_BANKS); }
-    var _p256_n_prodb = _p256_n_prod + cbank() * 64;
+    var _p256_n_prodb = _p256_n_prod + _crypto_lane() * 64;
     u256_mul_full(_p256_n_prodb, a, b);
     n_reduce(r, _p256_n_prodb);
     return 0;
@@ -674,7 +683,7 @@ fn _p256_ninv_init(): i64 {
 # real win on this path.
 fn _fn_p256_inv_generic(r, a): i64 {
     _p256_ninv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256_ninv_tmpb  = _p256_ninv_tmp  + bk * 32;
     var _p256_ninv_resb  = _p256_ninv_res  + bk * 32;
     var _p256_ninv_baseb = _p256_ninv_base + bk * 32;
@@ -736,7 +745,7 @@ fn _p256si_init(): i64 {
 # scratch; schedule set by the public exponent n-2). a == 0 gives 0; r may alias a.
 fn fn_p256_inv(r, a): i64 {
     _p256si_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256si_tblb = _p256si_tbl + bk * 512;
     var _p256si_accb = _p256si_acc + bk * 32;
     # table[1] = a; table[i] = table[i-1] * a  (i = 2..15)
@@ -850,12 +859,12 @@ var _pt_aff_zinv3 = 0;
 
 # out_x = X/Z^2, out_y = Y/Z^3 (32-byte LE-limb buffers) via one fp_p256_inv. Returns 1, or 0
 # with out_x/out_y untouched if `p` is the point at infinity.
-fn pt_to_affine(out_x, out_y, p): i64 {
+fn _pt_to_affine_on_lane(out_x, out_y, p): i64 {
     if (pt_is_infinity(p) == 1) { return 0; }
     if (_pt_aff_zinv  == 0) { _sigil_lazy_scratch(&_pt_aff_zinv, 32 * SIGIL_CRYPTO_BANKS); }
     if (_pt_aff_zinv2 == 0) { _sigil_lazy_scratch(&_pt_aff_zinv2, 32 * SIGIL_CRYPTO_BANKS); }
     if (_pt_aff_zinv3 == 0) { _sigil_lazy_scratch(&_pt_aff_zinv3, 32 * SIGIL_CRYPTO_BANKS); }
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pt_aff_zinvb  = _pt_aff_zinv  + bk * 32;
     var _pt_aff_zinv2b = _pt_aff_zinv2 + bk * 32;
     var _pt_aff_zinv3b = _pt_aff_zinv3 + bk * 32;
@@ -866,6 +875,16 @@ fn pt_to_affine(out_x, out_y, p): i64 {
     fp_p256_mul(out_x, _pt_x(p), _pt_aff_zinv2b);
     fp_p256_mul(out_y, _pt_y(p), _pt_aff_zinv3b);
     return 1;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0,
+# out_x / out_y untouched.
+fn pt_to_affine(out_x, out_y, p): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _pt_to_affine_on_lane(out_x, out_y, p);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ----------------------------------------------------------------
@@ -913,7 +932,7 @@ fn pt_double(out, p): i64 {
     _p256_init();
     _ptd_init();
     if (pt_is_infinity(p) == 1) { pt_set_infinity(out); return 0; }
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ptd_deltab = _ptd_delta + bk * 32;
     var _ptd_gammab = _ptd_gamma + bk * 32;
     var _ptd_betab  = _ptd_beta  + bk * 32;
@@ -1038,7 +1057,7 @@ fn pt_add(out, p, q): i64 {
     if (pt_is_infinity(p) == 1) { pt_copy(out, q); return 0; }
     if (pt_is_infinity(q) == 1) { pt_copy(out, p); return 0; }
 
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pta_z1z1b = _pta_z1z1 + bk * 32;
     var _pta_z2z2b = _pta_z2z2 + bk * 32;
     var _pta_u1b   = _pta_u1   + bk * 32;
@@ -1146,7 +1165,7 @@ fn pt_add_mixed(out, p, qx, qy): i64 {
         return 0;
     }
 
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pta_z1z1b = _pta_z1z1 + bk * 32;
     var _pta_u2b   = _pta_u2   + bk * 32;
     var _pta_s2b   = _pta_s2   + bk * 32;
@@ -1264,7 +1283,7 @@ fn _ptm_init(): i64 {
 fn _pt_ladder(out, k, top, P): i64 {
     _p256_init();
     _ptm_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ptm_r0b  = _ptm_r0  + bk * 96;
     var _ptm_r1b  = _ptm_r1  + bk * 96;
     var _ptm_sumb = _ptm_sum + bk * 96;
@@ -1443,7 +1462,7 @@ fn _ecq_init(): i64 {
 fn p256_scalarmul_var(out, k, qx, qy): i64 {
     _p256_init();
     _ecq_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ecq_tabb  = _ecq_tab  + bk * 1536;
     var _ecq_affb  = _ecq_aff  + bk * 1024;
     var _ecq_accb  = _ecq_acc  + bk * 96;
@@ -1577,11 +1596,20 @@ fn _ecv_init(): i64 {
 # Public entry. Returns 1 on valid, 0 on invalid. Hashes msg with
 # SHA-256 internally, then defers to the digest-taking core. The 4-arg
 # signature is preserved byte-for-byte for the sgx/tdx/snp/dist callers.
-fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
+fn _ecdsa_p256_verify_on_lane(pk, msg, msg_len, sig): i64 {
     _ecv_init();
-    var _ecv_digestb = _ecv_digest + cbank() * 32;
+    var _ecv_digestb = _ecv_digest + _crypto_lane() * 32;
     sha256(msg, msg_len, _ecv_digestb);
     return _ecdsa_p256_verify_digest(pk, _ecv_digestb, 32, sig);
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _ecdsa_p256_verify_on_lane(pk, msg, msg_len, sig);
+    crypto_lane_leave();
+    return rc;
 }
 
 # Digest-taking core. Verifies a P-256 signature against a PRECOMPUTED
@@ -1594,9 +1622,9 @@ fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
 # e.g. the top 32 of a 48-byte SHA-384 digest); a shorter digest is used
 # whole, left-zero-padded. e is then reduced mod n with a single
 # conditional subtract (e < 2^256 < 2n, so one subtract is exact).
-fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
+fn _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
     _ecv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ecv_eb        = _ecv_e        + bk * 32;
     var _ecv_rb        = _ecv_r        + bk * 32;
     var _ecv_sb        = _ecv_s        + bk * 32;
@@ -1666,6 +1694,15 @@ fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
     fn_p256_reduce256(_ecv_Rx_modnb, _ecv_Rxb);
     if (u256_eq(_ecv_Rx_modnb, _ecv_rb) == 1) { return 1; }
     return 0;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ================================================================

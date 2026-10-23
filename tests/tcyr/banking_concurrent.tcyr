@@ -62,7 +62,7 @@ var _ae_drc    = 0;   # N × 8   decrypt return codes (worker-written)
 fn _bc_worker(arg): i64 {
     var bank = load64(arg + 0);
     var idx  = load64(arg + 8);
-    crypto_bank_set(bank);
+    _crypto_lane_alias(bank);   # lane `bank` for its stride (crypto_bank_set until 3.13.14)
     var rep = 0;
     while (rep < 40) {
         x25519_base(_bc_scalars + idx * 32, _bc_x_results + idx * 32);
@@ -78,7 +78,7 @@ fn _bc_worker(arg): i64 {
 fn _ae_worker(arg): i64 {
     var bank = load64(arg + 0);
     var idx  = load64(arg + 8);
-    crypto_bank_set(bank);
+    _crypto_lane_alias(bank);   # lane `bank` for its stride (crypto_bank_set until 3.13.14)
     var rep = 0;
     while (rep < 40) {
         chacha20poly1305_encrypt(_ae_keys + idx * 32, _ae_nonces + idx * 12,
@@ -93,10 +93,11 @@ fn _ae_worker(arg): i64 {
     return 0;
 }
 
-# Auto-assigning worker for the lane-exhaustion group: claims a lane by
-# calling cbank() WITHOUT a prior crypto_bank_set, which is the only path
-# that advances `_crypto_next_bank`. Touches no banked buffer.
+# A short-lived crypto thread for the retired-threads group: one ChaCha20 block
+# (through 3.13.13 its first `cbank()` drew a lane for the thread's life), then it exits.
 fn _bc_lane_worker(arg): i64 {
+    var blk[64];
+    chacha20_block(_bc_keys, _bc_nonce, 7, &blk);
     cbank();
     return 0;
 }
@@ -217,37 +218,24 @@ fn main() {
     assert_eq(rec_bad, 0, "8 concurrent AEAD workers decrypt-recover original plaintext");
     assert_eq(drc_bad, 0, "8 concurrent AEAD workers decrypt OK (tag verified)");
 
-    # ---- Lane-exhaustion detection (3.12.9) ----
-    # ⚠ MUST BE THE LAST GROUP IN THIS FILE. It deliberately drives the lane
-    # counter past `SIGIL_CRYPTO_BANKS - 1`, after which lanes alias by
-    # construction — any banked assertion added below this point would be
-    # racing on purpose.
-    #
-    # `_crypto_next_bank` advances only on AUTO-assignment (a thread whose
-    # first `cbank()` runs without a prior `crypto_bank_set`), so the workers
-    # above — which all pin explicitly — may have left it at 0. Measure the
-    # delta rather than assuming a starting point.
-    test_group("cbank() lane exhaustion is detectable (3.12.9)");
-    var claimed0 = crypto_banks_claimed();
-    assert_eq(crypto_banks_exhausted(), 0, "not exhausted before crossing the lane count");
-
-    # Spawn enough auto-assigning threads to take the counter past the last
-    # unique lane. +2 for margin so the assertion does not sit on the boundary.
-    var need = (SIGIL_CRYPTO_BANKS - 1) - claimed0 + 2;
+    # ---- Retired threads hold no lane (3.13.14) ----
+    # Through 3.12.9 – 3.13.13 this group drove the lane counter past
+    # `SIGIL_CRYPTO_BANKS - 1` and asserted the exhaustion flag went up, because
+    # every thread's first `cbank()` drew a lane for life and lanes then aliased
+    # (CYRIUS-2026-0040). Since 3.13.14 a lane is taken only by a lane-scoped call
+    # and only while it runs, so the same retired threads take nothing: more than
+    # SIGIL_CRYPTO_BANKS of them leave the pool empty of holders and the flag down.
+    # (The pins above are the test hook, which takes nothing from the pool either.)
+    test_group("threads that retire hold no crypto lane (3.13.14)");
+    assert_eq(crypto_banks_exhausted(), 0, "no lane request has been refused");
+    var need = SIGIL_CRYPTO_BANKS + 2;
     var eths = alloc(need * 8);
     i = 0;
     while (i < need) { store64(eths + i * 8, thread_create(&_bc_lane_worker, 0)); i = i + 1; }
     i = 0;
     while (i < need) { thread_join(load64(eths + i * 8)); i = i + 1; }
-
-    assert_eq(crypto_banks_exhausted(), 1, "exhaustion flag set once lanes alias");
-    var claimed1 = crypto_banks_claimed();
-    var grew = 0;
-    if (claimed1 >= SIGIL_CRYPTO_BANKS - 1) { grew = 1; }
-    assert_eq(grew, 1, "claimed counter passed the 63-lane bound");
-    # Sticky: a later single-threaded call must not clear it.
-    cbank();
-    assert_eq(crypto_banks_exhausted(), 1, "flag is sticky, never cleared");
+    assert_eq(crypto_banks_claimed(), 0, "66 retired crypto threads hold no lane");
+    assert_eq(crypto_banks_exhausted(), 0, "  ...and the pool never ran dry");
 
     return assert_summary();
 }

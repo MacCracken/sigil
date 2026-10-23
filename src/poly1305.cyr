@@ -445,14 +445,17 @@ fn poly1305_finalize_into(st, out): i64 {
 # The handle-less streaming API — poly1305_init / _update / _finalize
 # ================================================================
 # Kept for the callers of the 3.9.7 API. It has no state argument, so the
-# state lives in a per-lane slot of `_p1305_state`. Lanes are shared once
-# 64 lifetime crypto threads have run (or two threads pin one with
-# crypto_bank_set), so since 3.13.14 a stream HOLDS its lane from init to
-# finalize: `_p1305_owner` names the thread that owns each lane's state,
-# a second thread's init waits until the owner's finalize releases it, and
-# update / finalize from a thread that does not own the lane touch nothing.
-# A thread is named by a process-unique id in its own thread-local slot,
-# never by its lane (the lane is exactly what two threads can share).
+# state lives in a per-lane slot of `_p1305_state`, and a stream HOLDS a
+# lane from init to finalize: init opens a lane scope (crypto_lane_enter;
+# with no lane free it is refused and holds nothing) and finalize closes it
+# (3.13.14). No other live thread can hold that lane meanwhile. Through
+# 3.13.13 lanes wrapped, two threads could share one, and a sibling's
+# finalize zeroed the state under an in-flight stream (CYRIUS-2026-0040).
+# `_p1305_owner` still names the thread whose stream occupies each lane's
+# state — by a process-unique id in its own thread-local slot, never by its
+# lane — so update / finalize from a thread with no stream open touch
+# nothing, and the lane-race test's deliberately shared lane stays correct.
+# A thread that never finishes its stream keeps its lane out of the pool.
 # New code should own its state instead: `poly1305_init_into`.
 var _p1305_state[10752];   # 168 * SIGIL_CRYPTO_BANKS (64)
 var _p1305_owner[64];      # per lane: the owning thread's _p1305_self_id(), 0 = free
@@ -475,10 +478,11 @@ fn _p1305_self_id(): i64 {
     return id;
 }
 
-# Take the calling thread's lane for a stream: spin until the lane is free
-# (or already ours), then own it. Returns the lane's state base.
+# Occupy the state of the lane the calling thread holds (it has opened a
+# lane scope): spin until no other stream occupies it — only ever on the
+# test hook's shared lane — then own it. Returns the lane's state base.
 fn _p1305_lane_take(): i64 {
-    var bk = cbank();
+    var bk = _crypto_lane_held();
     var me = _p1305_self_id();
     var own = &_p1305_owner + bk * 8;
     var held = 0;
@@ -492,18 +496,25 @@ fn _p1305_lane_take(): i64 {
     return &_p1305_state + bk * 168;
 }
 
-# The calling thread's lane state if this thread owns it, else 0.
+# The calling thread's stream state if it has a stream open, else 0.
 fn _p1305_lane_owned(): i64 {
-    var bk = cbank();
+    var bk = _crypto_lane_held();
+    if (bk < 0) { return 0; }
     if (atomic_load(&_p1305_owner + bk * 8) != _p1305_self_id()) { return 0; }
     return &_p1305_state + bk * 168;
 }
 
-# Start a stream on the calling thread's lane (the handle-less form of
-# poly1305_init_into); waits while another thread's stream holds the lane.
-# `key` is the 32-byte one-time key. Returns 0.
+# Start a stream on a lane of the calling thread's own (the handle-less form
+# of poly1305_init_into); a stream already open on this thread restarts.
+# `key` is the 32-byte one-time key. Returns 0, or -1 (refused, nothing
+# held) when every crypto lane is in use.
 fn poly1305_init(key): i64 {
-    return poly1305_init_into(_p1305_lane_take(), key);
+    var st = _p1305_lane_owned();
+    if (st == 0) {
+        if (crypto_lane_enter() < 0) { return 0 - 1; }
+        st = _p1305_lane_take();
+    }
+    return poly1305_init_into(st, key);
 }
 
 # Absorb `len` bytes at `ptr` into the calling thread's stream. Returns 0,
@@ -515,8 +526,8 @@ fn poly1305_update(ptr, len): i64 {
 }
 
 # Finish the calling thread's stream: write the 16-byte tag to `out`, wipe
-# the lane state and release the lane. Returns 0, or -1 with `out` zeroed
-# when this thread has no stream open.
+# the lane state and give the lane back. Returns 0, or -1 with `out`
+# zeroed when this thread has no stream open.
 fn poly1305_finalize(out): i64 {
     var st = _p1305_lane_owned();
     if (st == 0) {
@@ -524,6 +535,7 @@ fn poly1305_finalize(out): i64 {
         return 0 - 1;
     }
     poly1305_finalize_into(st, out);
-    atomic_store(&_p1305_owner + cbank() * 8, 0);
+    atomic_store(&_p1305_owner + _crypto_lane_held() * 8, 0);
+    crypto_lane_leave();
     return 0;
 }

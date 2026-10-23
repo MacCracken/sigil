@@ -1,0 +1,164 @@
+# ecdsa_lane_alias.tcyr — 3.13.14 (CYRIUS-2026-0040, its ECDSA half). ECDSA P-256 / P-384 verify
+# stays correct after the process has retired more crypto threads than there are lanes.
+#
+# WHY THIS EXISTS. Through 3.13.13 a thread's first `cbank()` drew a lane from a counter that was
+# never decremented, so the 64th crypto-touching thread of a process got the same lane as the 1st,
+# whether or not the 63 between them were still alive. ECDSA verify keeps its working state in
+# lane-indexed module globals, so two live threads on one lane overwrote each other's field
+# arithmetic: cyrius's 2026-10-22 audit measured 20,023 of 20,023 VALID signatures rejected on an
+# aliased lane (it fails closed, so a denial of service, not a forgery). Since 3.13.14 a lane is
+# held only while a thread uses it, by that thread alone, and goes back to the pool afterwards.
+#
+# The shape is the audit's probe: thread A verifies a FORGED signature (a genuine signature over
+# a message with one bit flipped) in a loop; 62 short-lived threads each hash once and are joined
+# (retired); thread B then verifies a GENUINE signature, a fixed number of times, while A runs.
+# Through 3.13.13 B landed on A's lane, and B rejected every genuine signature. (The audit's own
+# probe runs 20,000; a genuine verify costs milliseconds, so this row runs 1,000 / 200.)
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/bigint_ext.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+include "tests/threads.cyr"
+
+var _la_curve = 256;     # which verify the workers run: 256 or 384
+var _la_pk = 0;          # public key of the curve under test
+var _la_sig = 0;         # a genuine signature over _la_msg
+var _la_msg[16];         # the signed message
+var _la_forged[16];      # the same message with one bit flipped (the forgery A presents)
+var _la_iters = 0;       # B's genuine verifies
+
+var _la_a_started = 0;
+var _la_stop = 0;
+var _la_a_runs = 0;      # A: forged verifies made
+var _la_a_acc = 0;       # A: forged verifies ACCEPTED (must stay 0)
+var _la_b_ok = 0;        # B: genuine verifies accepted (must equal _la_iters)
+
+fn _la_verify(msg): i64 {
+    if (_la_curve == 256) { return ecdsa_p256_verify(_la_pk, msg, 16, _la_sig); }
+    return ecdsa_p384_verify(_la_pk, msg, 16, _la_sig);
+}
+
+fn _la_worker_a(arg): i64 {
+    var runs = 0;
+    var acc = 0;
+    while (atomic_load(&_la_stop) == 0) {
+        if (_la_verify(&_la_forged) == 1) { acc = acc + 1; }
+        runs = runs + 1;
+        if (runs == 1) { atomic_store(&_la_a_started, 1); }
+    }
+    _la_a_runs = runs;
+    _la_a_acc = acc;
+    return 0;
+}
+
+fn _la_worker_b(arg): i64 {
+    var ok = 0;
+    var i = 0;
+    while (i < _la_iters) {
+        if (_la_verify(&_la_msg) == 1) { ok = ok + 1; }
+        i = i + 1;
+    }
+    _la_b_ok = ok;
+    atomic_store(&_la_stop, 1);
+    return 0;
+}
+
+# A retired worker: one hash (through 3.13.13 that drew a lane for life), then it exits.
+fn _la_burn(arg): i64 {
+    var d[32];
+    sha256(&_la_msg, 16, &d);
+    return 0;
+}
+
+fn _la_run(): i64 {
+    _la_a_started = 0; _la_stop = 0; _la_a_runs = 0; _la_a_acc = 0; _la_b_ok = 0;
+    var ta = thread_create(&_la_worker_a, 0);
+    while (atomic_load(&_la_a_started) == 0) { }
+    var k = 0;
+    while (k < 62) {
+        var t = thread_create(&_la_burn, 0);
+        thread_join(t);
+        k = k + 1;
+    }
+    var tb = thread_create(&_la_worker_b, 0);
+    thread_join(tb);
+    thread_join(ta);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (test_threads_concurrent() == 0) {
+        println("  SKIP: thread_create runs bodies inline on this target");
+        return 0;
+    }
+    ecdsa_p256_warm();
+    ecdsa_p384_warm();
+    var i = 0;
+    while (i < 16) { store8(&_la_msg + i, (i * 29 + 3) & 0xFF); i = i + 1; }
+    memcpy(&_la_forged, &_la_msg, 16);
+    store8(&_la_forged + 5, (load8(&_la_forged + 5) & 0xFF) ^ 0x10);
+
+    test_group("P-256 verify after 62 crypto threads have come and gone");
+    var d256 = hex_decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", 64);
+    _la_pk = hex_decode("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", 128);
+    _la_sig = alloc(64);
+    ecdsa_p256_sign(d256, &_la_msg, 16, _la_sig);
+    _la_curve = 256;
+    assert_eq(_la_verify(&_la_msg), 1, "serial: the genuine signature verifies");
+    assert_eq(_la_verify(&_la_forged), 0, "serial: the forged message does not");
+    _la_iters = 1000;
+    _la_run();
+    # 3.13.13: B rejected every one of its genuine signatures here (it shared A's lane).
+    assert_eq(_la_b_ok, _la_iters, "EVERY genuine signature verifies (1,000 / 1,000)");
+    assert_eq(_la_a_acc, 0, "NO forged signature is accepted");
+    assert_eq(_la_a_runs > 0, 1, "  ...and A was verifying the whole time");
+
+    test_group("P-384 verify after 62 more crypto threads have come and gone");
+    var d384 = hex_decode("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5", 96);
+    _la_pk = hex_decode("ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720", 192);
+    _la_sig = alloc(96);
+    ecdsa_p384_sign(d384, &_la_msg, 16, _la_sig);
+    _la_curve = 384;
+    assert_eq(_la_verify(&_la_msg), 1, "serial: the genuine signature verifies");
+    assert_eq(_la_verify(&_la_forged), 0, "serial: the forged message does not");
+    _la_iters = 200;
+    _la_run();
+    assert_eq(_la_b_ok, _la_iters, "EVERY genuine signature verifies (200 / 200)");
+    assert_eq(_la_a_acc, 0, "NO forged signature is accepted");
+    assert_eq(_la_a_runs > 0, 1, "  ...and A was verifying the whole time");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1336,14 +1336,13 @@ fn sv_save_trust_store(sv, path): i64 {
 var _SIGIL_BATCH_PARALLEL_THRESHOLD = 4;
 var _SIGIL_BATCH_WORKERS = 4;
 
-# Worker entry (3.2.0 alloc-free). arg is a 56-byte packed record:
+# Worker entry (3.2.0 alloc-free). arg is a 48-byte packed record:
 #   +0   sv
 #   +8   artifacts (packed path/type buffer base)
 #   +16  start_idx
 #   +24  end_idx
 #   +32  result_slots (base of `count * 8` pointer array)
 #   +40  scratch_base (base of `count * _VSC_SIZE` scratch pool)
-#   +48  crypto bank (lane) for this worker
 fn _batch_worker(arg): i64 {
     var sv = load64(arg);
     var artifacts = load64(arg + 8);
@@ -1351,13 +1350,10 @@ fn _batch_worker(arg): i64 {
     var end = load64(arg + 24);
     var slots = load64(arg + 32);
     var scratch_base = load64(arg + 40);
-    # Per-thread crypto bank (3.6): claim this worker's lane in the
-    # banked crypto scratch (src/crypto_scratch.cyr) so sha*/ed25519/
-    # fp_* never collide with sibling workers. thread_create's
-    # CLONE_SETTLS already installed a zeroed TLS block; we only write
-    # the bank index into the slot. This is what lets the inner
-    # `sv_verify_artifact_into` run mutex-free.
-    crypto_bank_set(load64(arg + 48));
+    # No lane pin (3.13.14): a lane-scoped call takes a lane from the pool for
+    # as long as it runs (src/crypto_scratch.cyr), and the function-scope
+    # banked arrays are per-call stack storage. Through 3.13.13 each worker
+    # pinned lane 1..workers for life with crypto_bank_set.
     var i = start;
     while (i < end) {
         var path = load64(artifacts + i * 16);
@@ -1399,17 +1395,11 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
         # Install the main thread's TLS block so the banked crypto
         # scratch (src/crypto_scratch.cyr) is well-defined here and in
         # any serial fallback. Workers get their own block via
-        # CLONE_SETTLS. This — plus the per-worker bank assignment
-        # below — replaces the 3.2-era `_sigil_batch_mutex` that used
-        # to serialise every artifact (dropped in 3.6).
+        # CLONE_SETTLS. This replaces the 3.2-era `_sigil_batch_mutex` that
+        # used to serialise every artifact (dropped in 3.6).
         crypto_tls_main_init();
         var workers = _SIGIL_BATCH_WORKERS;
         if (count < workers) { workers = count; }
-        # Each worker needs a distinct crypto bank (1..workers); bank 0
-        # is reserved for the main/serial path. Clamp so the bank index
-        # can never exceed the scratch width (defence in depth — the
-        # default 4 workers sit well inside SIGIL_CRYPTO_BANKS = 64).
-        if (workers > SIGIL_CRYPTO_BANKS - 1) { workers = SIGIL_CRYPTO_BANKS - 1; }
 
         # Pre-allocate everything on main thread before spawn —
         # stdlib `alloc` / `fl_alloc` is not thread-safe (CLAUDE.md
@@ -1420,7 +1410,7 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
         # heap-allocated path is comparable — same per-artifact
         # struct surface, just in one contiguous block.
         var slots = alloc(count * 8);
-        var args = alloc(workers * 56);   # 7 slots: +48 = crypto bank
+        var args = alloc(workers * 48);   # 6 slots
         var ts = alloc(workers * 8);
         var scratch_pool = alloc(count * _VSC_SIZE);
         var pi = 0;
@@ -1444,14 +1434,13 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
             var pstart = wi * per;
             var pend = pstart + per;
             if (pend > count) { pend = count; }
-            var a = args + wi * 56;
+            var a = args + wi * 48;
             store64(a, sv);
             store64(a + 8, artifacts);
             store64(a + 16, pstart);
             store64(a + 24, pend);
             store64(a + 32, slots);
             store64(a + 40, scratch_pool);
-            store64(a + 48, wi + 1);   # crypto bank (1..workers; bank 0 = main)
             store64(ts + wi * 8, thread_create(&_batch_worker, a));
             wi = wi + 1;
         }
