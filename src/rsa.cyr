@@ -293,19 +293,26 @@ fn _rsa_oid_is_rsaencryption(buf, off, len): i64 {
 
 # Copy a DER INTEGER's magnitude (stripping the leading 0x00 sign byte,
 # if present) from buf[pos .. pos+len) into `out`, left-aligned. Returns
-# the magnitude length, or -1 if it exceeds `out_max`.
-fn _rsa_int_magnitude(buf, pos, len, out, out_max): i64 {
+# the magnitude length, or -1 if it exceeds `out_max`. Reads through a
+# slice over buf[0 .. buf_len) (6.7.18's D1, CHANGELOG [3.13.14]).
+fn _rsa_int_magnitude(buf, buf_len, pos, len, out, out_max): i64 {
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
     var p = pos;
     var l = len;
     var go = 1;
     while (go == 1) {
         if (l > 1) {
-            if ((load8(buf + p) & 0xFF) == 0) { p = p + 1; l = l - 1; }
+            if (s[p] == 0) { p = p + 1; l = l - 1; }
             else { go = 0; }
         } else { go = 0; }
     }
     if (l > out_max) { return 0 - 1; }
-    memcpy(out, buf + p, l);
+    var i = 0;
+    while (i < l) {
+        store8(out + i, s[p + i]);
+        i = i + 1;
+    }
     return l;
 }
 
@@ -315,58 +322,70 @@ fn _rsa_int_magnitude(buf, pos, len, out, out_max): i64 {
 # BIT STRING { RSAPublicKey } }). Writes the modulus magnitude to
 # `n_out` (big-endian, left-aligned) and the exponent to `e_out`;
 # returns the modulus length (> 0) and writes the exponent length to
-# `*e_len_out`. Returns -1 on any tag/length/OID mismatch (every
-# `der_walk` is bounds-checked).
+# `*e_len_out`. Returns -1 on any tag/length/OID mismatch.
+#
+# x509_parse_into hands it every RSA SPKI a peer sends, so it reads like
+# the X.509 / DER parsers (6.7.18's D1, CHANGELOG [3.13.14]): through a
+# fn-local slice over der[0 .. der_len), and every element inside its
+# PARENT — the AlgorithmIdentifier's OID inside the AlgorithmIdentifier,
+# the BIT STRING inside the SPKI, the RSAPublicKey inside the BIT STRING,
+# n and e inside the RSAPublicKey. Through 3.13.13 each walk was bounded
+# by der_len alone, so a child that ran past its parent was accepted.
 fn rsa_pubkey_from_der(der, der_len, n_out, n_max, e_out, e_max, e_len_out): i64 {
     var seq_c = 0;
     var seq_n = 0;
     if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &seq_c, &seq_n) < 0) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, der, der_len);
 
-    # `npos` = position of the INTEGER n (start of the RSAPublicKey body).
+    # `npos` = position of the INTEGER n (start of the RSAPublicKey body),
+    # `body_end` = the end of the RSAPublicKey's contents.
     var npos = 0 - 1;
+    var body_end = seq_n;
 
     # Discriminate by the first inner element: INTEGER -> bare PKCS#1;
     # SEQUENCE -> SPKI (AlgorithmIdentifier).
     var ic = 0;
     var icn = 0;
-    if (der_walk(der, der_len, seq_c, DER_TAG_INTEGER, &ic, &icn) >= 0) {
+    if (der_walk(der, seq_n, seq_c, DER_TAG_INTEGER, &ic, &icn) >= 0) {
         npos = seq_c;
     } else {
         var ac = 0;
         var an = 0;
-        if (der_walk(der, der_len, seq_c, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
+        if (der_walk(der, seq_n, seq_c, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
         var oc = 0;
         var on = 0;
-        var oidlen = der_walk(der, der_len, ac, DER_TAG_OBJECT_ID, &oc, &on);
+        var oidlen = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &oc, &on);
         if (oidlen < 0) { return 0 - 1; }
         if (_rsa_oid_is_rsaencryption(der, oc, oidlen) != 1) { return 0 - 1; }
         # BIT STRING (subjectPublicKey) follows the AlgorithmIdentifier.
         var bc = 0;
         var bn = 0;
-        var bitlen = der_walk(der, der_len, an, DER_TAG_BIT_STRING, &bc, &bn);
+        var bitlen = der_walk(der, seq_n, an, DER_TAG_BIT_STRING, &bc, &bn);
         if (bitlen < 1) { return 0 - 1; }
         # First content byte is the unused-bits count; must be 0 for a
         # byte-aligned key. The RSAPublicKey SEQUENCE follows it.
-        if ((load8(der + bc) & 0xFF) != 0) { return 0 - 1; }
+        if (s[bc] != 0) { return 0 - 1; }
         var rc = 0;
         var rn = 0;
-        if (der_walk(der, der_len, bc + 1, DER_TAG_SEQUENCE, &rc, &rn) < 0) { return 0 - 1; }
+        if (der_walk(der, bn, bc + 1, DER_TAG_SEQUENCE, &rc, &rn) < 0) { return 0 - 1; }
         npos = rc;
+        body_end = rn;
     }
 
     # RSAPublicKey body: INTEGER n, INTEGER e.
     var nc = 0;
     var nn = 0;
-    var nlen = der_walk(der, der_len, npos, DER_TAG_INTEGER, &nc, &nn);
+    var nlen = der_walk(der, body_end, npos, DER_TAG_INTEGER, &nc, &nn);
     if (nlen < 0) { return 0 - 1; }
     var ec2 = 0;
     var en2 = 0;
-    var elen = der_walk(der, der_len, nn, DER_TAG_INTEGER, &ec2, &en2);
+    var elen = der_walk(der, body_end, nn, DER_TAG_INTEGER, &ec2, &en2);
     if (elen < 0) { return 0 - 1; }
 
-    var nmag = _rsa_int_magnitude(der, nc, nlen, n_out, n_max);
+    var nmag = _rsa_int_magnitude(der, der_len, nc, nlen, n_out, n_max);
     if (nmag < 0) { return 0 - 1; }
-    var emag = _rsa_int_magnitude(der, ec2, elen, e_out, e_max);
+    var emag = _rsa_int_magnitude(der, der_len, ec2, elen, e_out, e_max);
     if (emag < 0) { return 0 - 1; }
     store64(e_len_out, emag);
     return nmag;
@@ -406,7 +425,7 @@ fn _rsa_take_int(der, der_len, pos_ptr, key, slot_off, slot_max, len_off): i64 {
     var nx = 0;
     var L = der_walk(der, der_len, load64(pos_ptr), DER_TAG_INTEGER, &c, &nx);
     if (L < 0) { return 0 - 1; }
-    var mag = _rsa_int_magnitude(der, c, L, key + slot_off, slot_max);
+    var mag = _rsa_int_magnitude(der, der_len, c, L, key + slot_off, slot_max);
     if (mag < 0) { return 0 - 1; }
     store64(key + len_off, mag);
     store64(pos_ptr, nx);

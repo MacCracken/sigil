@@ -1,8 +1,8 @@
 # fuzz_x509.fcyr — the X.509 / DER parsers on mutated certificates (3.13.14, 6.7.18's D1).
 #
 # x509_parse_into, the DER walker under it, the validity-time parser, the nameConstraints and
-# subjectAltName readers (CYRIUS-2026-0042) and certpin's DER walker all read bytes a peer
-# chose. Since 3.13.14 they read through fn-local slices bounded by the buffer they were
+# subjectAltName readers (CYRIUS-2026-0042), the RSA SPKI reader (rsa_pubkey_from_der) and
+# certpin's DER walker all read bytes a peer chose. Since 3.13.14 they read through fn-local slices bounded by the buffer they were
 # handed, so an offset past the end aborts ("slice bounds violation", exit 134) in every build
 # instead of reading on. This harness drives them with mutated certificates, each copied into
 # a buffer sized EXACTLY to its bytes (under `cyrius fuzz --poison` the allocator's redzones
@@ -11,8 +11,8 @@
 #
 # Seeds: the nameConstraints fixtures (tests/data/name_constraints/*.hex — root, constrained
 # intermediates, leaves with dNSName / iPAddress / email / dirName names) and hand-made short
-# shapes (the empty TBS of Finding 20, truncated TBS prefixes). Deterministic xorshift64 PRNG:
-# the same build reproduces the same run.
+# shapes (the empty TBS of Finding 20, truncated TBS prefixes, a 2048-bit RSA SPKI and tiny
+# PKCS#1 / SPKI keys). Deterministic xorshift64 PRNG: the same build reproduces the same run.
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
 include "lib/freelist.cyr"
@@ -185,6 +185,11 @@ fn _drive(buf, n, ca, leaf, arena): i64 {
     _x509_parse_time(buf, n, p, &ep, &np);
     if (n >= 13) { _x509_parse_utctime(buf, n - 13, 13); }
     if (n >= 15) { _x509_parse_gentime(buf, n - 15, 15); }
+    # the RSA public-key reader (an RSA SPKI reaches it from x509_parse_into)
+    var rn[512];
+    var re[16];
+    var rel = 0;
+    rsa_pubkey_from_der(buf, n, &rn, 512, &re, 16, &rel);
     # certpin's DER walker
     var cc = 0;
     _cp_der_tlv(buf, p, n, &cc);
@@ -215,6 +220,10 @@ fn main(): i64 {
     _add_seed(hex_decode("30073005a003020102", 18), 9);
     _add_seed(hex_decode("300c300aa0030201020201013000", 28), 14);
     _add_seed(hex_decode("3000", 4), 2);
+    # RSA public keys: a 2048-bit SPKI (tests/tcyr/rsa.tcyr) and tiny PKCS#1 / SPKI shapes
+    _add_seed(hex_decode("30820122300d06092a864886f70d01010105000382010f003082010a0282010100bd61200b4b717e9153324c43ba3079b49275d4e3b3c1b88833a25d20c9e664d39c9185df74a506e5ab7c8f77cfad648a5a3c4652a483b79a28c02bb8108e8c2bc331baf18cdf9e8957cf79d031d42368439ccd2711cedf640f68d5a9aa77cc2c580973857ef867652c22f89400f0f5ed6f25bfca78c5728ef64eed549f321dddfe5bded13a0a0ed6d683361cacbfd1b1fe6647fb439d61ca1357b524d316b5c6a76c1666ea6aa6c0728d9469782af0aba3b3023106545b44dee0abbc9bafe37e0626af5277f78d21304a8fd60dc09b2e9ce0e68439db90ba430496e0f4987927e645e8004af2aa5fa93731eb3317f041023e92857f3d0801e9c7eeebd19e56490203010001", 588), 294);
+    _add_seed(hex_decode("3006020105020103", 16), 8);
+    _add_seed(hex_decode("301a300d06092a864886f70d01010105000309003006020105020103", 56), 28);
 
     # a constrained CA and a leaf to pair the mutants with
     var ca = x509_cert_alloc();
