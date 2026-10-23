@@ -1,0 +1,83 @@
+# x509_guard_page.tcyr — 3.13.14. x509_parse never reads past `der_len`.
+#
+# WHY THIS EXISTS. cyrius's 2026-10-22 audit (Finding 20) found x509_parse_into reading the
+# version tag at the first TBS byte without checking it was inside the buffer: the 4-byte
+# certificate `30 02 30 00` (a Certificate SEQUENCE holding an EMPTY TBSCertificate) passes both
+# SEQUENCE walks and then reads der[4] — one byte past the end. Every real caller hands a cert
+# that sits inside a larger allocation, so the stray byte was mapped and only ever compared with
+# a tag constant; a buffer sized exactly to its DER at a page boundary faulted.
+#
+# The shape here is that page boundary: each input is copied so its LAST byte is the last byte
+# of a readable page, and the next page is PROT_NONE. A read of der[der_len] faults (the test
+# dies with SIGSEGV instead of reporting). Every input must parse to 0 (malformed), not fault.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "lib/mmap.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+
+var _page = 0;   # base of a readable page followed by a PROT_NONE page
+
+# Parse `n` bytes of `src` placed flush against the guard page. Returns x509_parse's answer.
+fn _parse_at_guard(src, n): i64 {
+    var p = _page + 4096 - n;
+    memcpy(p, src, n);
+    var c = x509_cert_alloc();
+    return x509_parse(p, n, c);
+}
+
+fn main(): i64 {
+    alloc_init();
+    _page = mmap_anon(8192);
+    assert(_page != 0, "two anonymous pages");
+    assert_eq(cyr_mprotect(_page + 4096, 4096, PROT_NONE), 0, "the second page is PROT_NONE");
+
+    test_group("x509_parse: an empty TBSCertificate ends at the buffer (Finding 20)");
+    # The audit's repro, byte for byte: Certificate SEQUENCE len 2 { TBS SEQUENCE len 0 }.
+    var empty_tbs = hex_decode("30023000", 8);
+    assert_eq(_parse_at_guard(empty_tbs, 4), 0, "30 02 30 00 at a page end: refused, no fault");
+    # The same with the TBS followed by nothing at all in a long-form outer length.
+    var empty_tbs_lf = hex_decode("3081023000", 10);
+    assert_eq(_parse_at_guard(empty_tbs_lf, 5), 0, "30 81 02 30 00 at a page end: refused, no fault");
+
+    test_group("x509_parse: TBS truncated after each field, at a page end");
+    # A version-only TBS, then version + serial, then version + serial + an empty algorithm SEQUENCE:
+    # each one stops where the next field's tag byte would be read.
+    var v_only = hex_decode("30073005a003020102", 18);
+    assert_eq(_parse_at_guard(v_only, 9), 0, "TBS = version only: refused, no fault");
+    var v_serial = hex_decode("300a3008a003020102020101", 24);
+    assert_eq(_parse_at_guard(v_serial, 12), 0, "TBS = version + serial: refused, no fault");
+    var v_ser_alg = hex_decode("300c300aa0030201020201013000", 28);
+    assert_eq(_parse_at_guard(v_ser_alg, 14), 0, "TBS = version + serial + empty algorithm: refused, no fault");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
