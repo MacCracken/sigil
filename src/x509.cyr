@@ -109,11 +109,35 @@ var X509_CURVE_ED25519       = 4;   # Ed25519 SPKI (RFC 8410) — 32-byte raw pu
 #       on tag mismatch / OOB.
 # ================================================================
 
+# The unsigned big-endian value of buf[pos .. pos + n), read through a slice over buf[0 ..
+# buf_len) — every multi-byte big-endian field the X.509 / DER parsers decode (a DER length, a
+# pathLenConstraint) goes through here (6.7.18's D1). `n` is 1..7, so the value is never negative.
+# Returns -1 when `n` is out of that range or the field does not fit the buffer.
+fn _x509_be_uint(buf, buf_len, pos, n): i64 {
+    if (n < 1) { return 0 - 1; }
+    if (n > 7) { return 0 - 1; }
+    if (pos < 0) { return 0 - 1; }
+    if (pos + n > buf_len) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        v = (v << 8) | s[pos + i];
+        i = i + 1;
+    }
+    return v;
+}
+
 # Read DER length. `pos` points to the length byte. `buf_len` is the
-# total buffer length. Returns content length or -1.
+# total buffer length. Returns content length or -1. Reads through a slice over buf[0 .. buf_len)
+# (6.7.18's D1: an offset past the bound aborts instead of reading on).
 fn _der_len(buf, pos, buf_len, out_content_pos): i64 {
+    if (pos < 0) { return 0 - 1; }
     if (pos >= buf_len) { return 0 - 1; }
-    var b0 = load8(buf + pos) & 0xFF;
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
+    var b0 = s[pos];
     if (b0 < 0x80) {
         # short form
         store64(out_content_pos, pos + 1);
@@ -124,17 +148,11 @@ fn _der_len(buf, pos, buf_len, out_content_pos): i64 {
     # P-256 certs never have any single field exceed 2^31 - 1.
     if (nbytes == 0) { return 0 - 1; }
     if (nbytes > 4) { return 0 - 1; }
-    if (pos + 1 + nbytes > buf_len) { return 0 - 1; }
-    var len = 0;
-    var i = 0;
-    while (i < nbytes) {
-        len = (len << 8) | (load8(buf + pos + 1 + i) & 0xFF);
-        i = i + 1;
-    }
     # DER strictly requires minimum-length encoding: a length that
     # could fit in fewer bytes must use the shorter form. We allow
     # long-form for compatibility with widely-deployed CAs that
     # technically violate this but otherwise validate.
+    var len = _x509_be_uint(buf, buf_len, pos + 1, nbytes);
     if (len < 0) { return 0 - 1; }
     store64(out_content_pos, pos + 1 + nbytes);
     return len;
@@ -144,9 +162,14 @@ fn _der_len(buf, pos, buf_len, out_content_pos): i64 {
 # Returns content length (≥ 0) on success, -1 on tag mismatch / OOB.
 # Sets *out_content_pos = first byte of content,
 #      *out_next_pos    = byte after the TLV.
+# `buf_len` bounds every read (a slice over buf[0 .. buf_len), 6.7.18's D1) — a caller may pass
+# the end of an enclosing TLV to keep the walk inside it.
 fn der_walk(buf, buf_len, pos, expected_tag, out_content_pos, out_next_pos): i64 {
+    if (pos < 0) { return 0 - 1; }
     if (pos >= buf_len) { return 0 - 1; }
-    var tag = load8(buf + pos) & 0xFF;
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
+    var tag = s[pos];
     if (tag != (expected_tag & 0xFF)) { return 0 - 1; }
     var content_pos = 0;
     var len = _der_len(buf, pos + 1, buf_len, &content_pos);
@@ -255,9 +278,15 @@ fn _x509_oids_init(): i64 {
 # buffer (ref, ref_len). Returns 1 if equal, 0 otherwise.
 fn _oid_eq(buf, off, len, ref, ref_len): i64 {
     if (len != ref_len) { return 0; }
+    if (off < 0) { return 0; }
+    if (len <= 0) { return 0; }
+    var a: [u8] = 0;
+    slice_set(&a, buf + off, len);
+    var b: [u8] = 0;
+    slice_set(&b, ref, ref_len);
     var i = 0;
     while (i < len) {
-        if ((load8(buf + off + i) & 0xFF) != (load8(ref + i) & 0xFF)) { return 0; }
+        if (a[i] != b[i]) { return 0; }
         i = i + 1;
     }
     return 1;
@@ -487,10 +516,15 @@ fn _x509_date_to_epoch(yr, mo, dy, hr, mn, sc): i64 {
     return days * 86400 + hr * 3600 + mn * 60 + sc;
 }
 
-# Read 2 ASCII digits at (buf + pos). Returns the value or -1.
-fn _x509_dec2(buf, pos): i64 {
-    var c0 = load8(buf + pos) & 0xFF;
-    var c1 = load8(buf + pos + 1) & 0xFF;
+# Two ASCII digits at buf[pos], read through a slice over buf[0 .. buf_len) (6.7.18's D1), or -1
+# when they are not both digits or do not fit.
+fn _x509_dec2(buf, buf_len, pos): i64 {
+    if (pos < 0) { return 0 - 1; }
+    if (pos + 2 > buf_len) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
+    var c0 = s[pos];
+    var c1 = s[pos + 1];
     if (c0 < 48) { return 0 - 1; }
     if (c0 > 57) { return 0 - 1; }
     if (c1 < 48) { return 0 - 1; }
@@ -498,25 +532,29 @@ fn _x509_dec2(buf, pos): i64 {
     return (c0 - 48) * 10 + (c1 - 48);
 }
 
-# Read 4 ASCII digits.
-fn _x509_dec4(buf, pos): i64 {
-    var hi = _x509_dec2(buf, pos);
-    var lo = _x509_dec2(buf, pos + 2);
+# Four ASCII digits at buf[pos] (inside buf[0 .. buf_len)), or -1.
+fn _x509_dec4(buf, buf_len, pos): i64 {
+    var hi = _x509_dec2(buf, buf_len, pos);
+    var lo = _x509_dec2(buf, buf_len, pos + 2);
     if (hi < 0) { return 0 - 1; }
     if (lo < 0) { return 0 - 1; }
     return hi * 100 + lo;
 }
 
-# Parse UTCTime content at (buf + off, len) → epoch seconds, or -1.
+# Parse UTCTime content at (buf + off, len) → epoch seconds, or -1. Reads only inside that span.
 fn _x509_parse_utctime(buf, off, len): i64 {
     if (len != 13) { return 0 - 1; }
-    if ((load8(buf + off + 12) & 0xFF) != 0x5A) { return 0 - 1; }   # 'Z'
-    var yy = _x509_dec2(buf, off);
-    var mo = _x509_dec2(buf, off + 2);
-    var dy = _x509_dec2(buf, off + 4);
-    var hr = _x509_dec2(buf, off + 6);
-    var mn = _x509_dec2(buf, off + 8);
-    var sc = _x509_dec2(buf, off + 10);
+    if (off < 0) { return 0 - 1; }
+    var t = buf + off;
+    var s: [u8] = 0;
+    slice_set(&s, t, len);
+    if (s[12] != 0x5A) { return 0 - 1; }   # 'Z'
+    var yy = _x509_dec2(t, len, 0);
+    var mo = _x509_dec2(t, len, 2);
+    var dy = _x509_dec2(t, len, 4);
+    var hr = _x509_dec2(t, len, 6);
+    var mn = _x509_dec2(t, len, 8);
+    var sc = _x509_dec2(t, len, 10);
     if (yy < 0) { return 0 - 1; }
     if (mo < 0) { return 0 - 1; }
     if (dy < 0) { return 0 - 1; }
@@ -529,16 +567,21 @@ fn _x509_parse_utctime(buf, off, len): i64 {
     return _x509_date_to_epoch(yr, mo, dy, hr, mn, sc);
 }
 
-# Parse GeneralizedTime content at (buf + off, len) → epoch seconds, or -1.
+# Parse GeneralizedTime content at (buf + off, len) → epoch seconds, or -1. Reads only inside
+# that span.
 fn _x509_parse_gentime(buf, off, len): i64 {
     if (len != 15) { return 0 - 1; }
-    if ((load8(buf + off + 14) & 0xFF) != 0x5A) { return 0 - 1; }
-    var yr = _x509_dec4(buf, off);
-    var mo = _x509_dec2(buf, off + 4);
-    var dy = _x509_dec2(buf, off + 6);
-    var hr = _x509_dec2(buf, off + 8);
-    var mn = _x509_dec2(buf, off + 10);
-    var sc = _x509_dec2(buf, off + 12);
+    if (off < 0) { return 0 - 1; }
+    var t = buf + off;
+    var s: [u8] = 0;
+    slice_set(&s, t, len);
+    if (s[14] != 0x5A) { return 0 - 1; }
+    var yr = _x509_dec4(t, len, 0);
+    var mo = _x509_dec2(t, len, 4);
+    var dy = _x509_dec2(t, len, 6);
+    var hr = _x509_dec2(t, len, 8);
+    var mn = _x509_dec2(t, len, 10);
+    var sc = _x509_dec2(t, len, 12);
     if (yr < 0) { return 0 - 1; }
     if (mo < 0) { return 0 - 1; }
     if (dy < 0) { return 0 - 1; }
@@ -552,8 +595,11 @@ fn _x509_parse_gentime(buf, off, len): i64 {
 # the next position (positive) on success, -1 on failure. Sets the
 # `out_epoch` ptr to the decoded epoch seconds.
 fn _x509_parse_time(buf, buf_len, pos, out_epoch, out_next_pos): i64 {
+    if (pos < 0) { return 0 - 1; }
     if (pos >= buf_len) { return 0 - 1; }
-    var tag = load8(buf + pos) & 0xFF;
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
+    var tag = s[pos];
     var content_pos = 0;
     var next_pos = 0;
     var len = 0;
@@ -617,11 +663,13 @@ fn _xp_parse_sig_algid(buf, buf_len, pos, out_algo): i64 {
     var seq_len = der_walk(buf, buf_len, pos, DER_TAG_SEQUENCE, &content_pos, &next_pos);
     if (seq_len < 0) { return 0 - 1; }
     var seq_end = content_pos + seq_len;
+    var s: [u8] = 0;                       # every byte read here: inside the AlgorithmIdentifier
+    slice_set(&s, buf, seq_end);
 
     # OID
     var oid_cp = 0;
     var oid_np = 0;
-    var oid_len = der_walk(buf, buf_len, content_pos, DER_TAG_OBJECT_ID, &oid_cp, &oid_np);
+    var oid_len = der_walk(buf, seq_end, content_pos, DER_TAG_OBJECT_ID, &oid_cp, &oid_np);
     if (oid_len < 0) { return 0 - 1; }
 
     var algo = 0;
@@ -653,9 +701,9 @@ fn _xp_parse_sig_algid(buf, buf_len, pos, out_algo): i64 {
     # Parameters: if present, must be NULL (zero-length). ECDSA omits it
     # (RFC 5758 §3.2); RSA PKCS#1 requires the explicit NULL be present.
     if (oid_np < seq_end) {
-        if ((load8(buf + oid_np) & 0xFF) != DER_TAG_NULL) { return 0 - 1; }
+        if (s[oid_np] != DER_TAG_NULL) { return 0 - 1; }
         if (oid_np + 2 > seq_end) { return 0 - 1; }
-        if ((load8(buf + oid_np + 1) & 0xFF) != 0x00) { return 0 - 1; }
+        if (s[oid_np + 1] != 0x00) { return 0 - 1; }
     } else {
         if (rsa_null_required == 1) { return 0 - 1; }
     }
@@ -677,17 +725,19 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
     var spki_len = der_walk(buf, buf_len, pos, DER_TAG_SEQUENCE, &spki_cp, &spki_np);
     if (spki_len < 0) { return 0 - 1; }
     var spki_end = spki_cp + spki_len;
+    var s: [u8] = 0;                       # every byte read here: inside the SPKI
+    slice_set(&s, buf, spki_end);
 
     # AlgorithmIdentifier: SEQUENCE { id-ecPublicKey, curve OID }
     var alg_cp = 0;
     var alg_np = 0;
-    var alg_len = der_walk(buf, buf_len, spki_cp, DER_TAG_SEQUENCE, &alg_cp, &alg_np);
+    var alg_len = der_walk(buf, spki_end, spki_cp, DER_TAG_SEQUENCE, &alg_cp, &alg_np);
     if (alg_len < 0) { return 0 - 1; }
     var alg_end = alg_cp + alg_len;
 
     var oid_cp = 0;
     var oid_np = 0;
-    var oid_len = der_walk(buf, buf_len, alg_cp, DER_TAG_OBJECT_ID, &oid_cp, &oid_np);
+    var oid_len = der_walk(buf, alg_end, alg_cp, DER_TAG_OBJECT_ID, &oid_cp, &oid_np);
     if (oid_len < 0) { return 0 - 1; }
 
     # rsaEncryption SPKI (3.6.5): stow (n, e) in a side block referenced
@@ -714,12 +764,17 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
     if (_oid_eq(buf, oid_cp, oid_len, _oid_ed25519, 3) == 1) {
         if (oid_np != alg_end) { return 0 - 1; }     # no AlgorithmIdentifier parameters
         var ebs_cp = 0; var ebs_np = 0;
-        var ebs_len = der_walk(buf, buf_len, alg_np, DER_TAG_BIT_STRING, &ebs_cp, &ebs_np);
+        var ebs_len = der_walk(buf, spki_end, alg_np, DER_TAG_BIT_STRING, &ebs_cp, &ebs_np);
         if (ebs_len < 0) { return 0 - 1; }
         if (ebs_len != 33) { return 0 - 1; }         # 1 unused-bits byte + 32-byte key
-        if ((load8(buf + ebs_cp) & 0xFF) != 0) { return 0 - 1; }
+        if (s[ebs_cp] != 0) { return 0 - 1; }
         if (ebs_np != spki_end) { return 0 - 1; }    # BIT STRING is the last SPKI element
-        memcpy(x509_cert_pubkey(cert), buf + ebs_cp + 1, 32);
+        var epk = x509_cert_pubkey(cert);
+        var ei = 0;
+        while (ei < 32) {
+            store8(epk + ei, s[ebs_cp + 1 + ei]);
+            ei = ei + 1;
+        }
         _x509_set_curve(cert, X509_CURVE_ED25519);
         _x509_set_pubkey_len(cert, 32);
         return spki_np;
@@ -730,7 +785,7 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
     # Parameters must be either prime256v1 (P-256) or secp384r1 (P-384).
     if (oid_np >= alg_end) { return 0 - 1; }
     var pcp = 0; var pnp = 0;
-    var p_len = der_walk(buf, buf_len, oid_np, DER_TAG_OBJECT_ID, &pcp, &pnp);
+    var p_len = der_walk(buf, alg_end, oid_np, DER_TAG_OBJECT_ID, &pcp, &pnp);
     if (p_len < 0) { return 0 - 1; }
 
     var curve = 0;
@@ -755,11 +810,11 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
     # (must be 0). Total length: 1 + 1 + 2*coord_len.
     var bs_cp = 0;
     var bs_np = 0;
-    var bs_len = der_walk(buf, buf_len, alg_np, DER_TAG_BIT_STRING, &bs_cp, &bs_np);
+    var bs_len = der_walk(buf, spki_end, alg_np, DER_TAG_BIT_STRING, &bs_cp, &bs_np);
     if (bs_len < 0) { return 0 - 1; }
     if (bs_len != 2 + pk_len) { return 0 - 1; }
-    if ((load8(buf + bs_cp) & 0xFF) != 0) { return 0 - 1; }
-    if ((load8(buf + bs_cp + 1) & 0xFF) != 0x04) { return 0 - 1; }
+    if (s[bs_cp] != 0) { return 0 - 1; }
+    if (s[bs_cp + 1] != 0x04) { return 0 - 1; }
 
     # Stash raw pubkey (Qx || Qy) into cert.pubkey. The slot is
     # 96 bytes wide; P-256 pubkeys land in the lower 64 with the
@@ -767,7 +822,7 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
     var pk = x509_cert_pubkey(cert);
     var i = 0;
     while (i < pk_len) {
-        store8(pk + i, load8(buf + bs_cp + 2 + i) & 0xFF);
+        store8(pk + i, s[bs_cp + 2 + i]);
         i = i + 1;
     }
 
@@ -908,34 +963,36 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
     # Inner SEQUENCE OF Extension
     var inner_cp = 0;
     var inner_np = 0;
-    var inner_len = der_walk(buf, buf_len, ext_cp, DER_TAG_SEQUENCE, &inner_cp, &inner_np);
+    var inner_len = der_walk(buf, ext_np, ext_cp, DER_TAG_SEQUENCE, &inner_cp, &inner_np);
     if (inner_len < 0) { return 0 - 1; }
     var seq_end = inner_cp + inner_len;
+    var s: [u8] = 0;                       # every byte read here: inside the Extensions
+    slice_set(&s, buf, seq_end);
 
     var cur = inner_cp;
     while (cur < seq_end) {
         var e_cp = 0;
         var e_np = 0;
-        var e_len = der_walk(buf, buf_len, cur, DER_TAG_SEQUENCE, &e_cp, &e_np);
+        var e_len = der_walk(buf, seq_end, cur, DER_TAG_SEQUENCE, &e_cp, &e_np);
         if (e_len < 0) { return 0 - 1; }
         var e_end = e_cp + e_len;
 
         # extnID OBJECT IDENTIFIER
         var oid_cp = 0;
         var oid_np = 0;
-        var oid_len = der_walk(buf, buf_len, e_cp, DER_TAG_OBJECT_ID, &oid_cp, &oid_np);
+        var oid_len = der_walk(buf, e_end, e_cp, DER_TAG_OBJECT_ID, &oid_cp, &oid_np);
         if (oid_len < 0) { return 0 - 1; }
 
         # Optional critical BOOLEAN (default FALSE)
         var critical = 0;
         var after_crit = oid_np;
         if (oid_np < e_end) {
-            if ((load8(buf + oid_np) & 0xFF) == DER_TAG_BOOLEAN) {
+            if (s[oid_np] == DER_TAG_BOOLEAN) {
                 var b_cp = 0;
                 var b_np = 0;
-                var b_len = der_walk(buf, buf_len, oid_np, DER_TAG_BOOLEAN, &b_cp, &b_np);
+                var b_len = der_walk(buf, e_end, oid_np, DER_TAG_BOOLEAN, &b_cp, &b_np);
                 if (b_len != 1) { return 0 - 1; }
-                if ((load8(buf + b_cp) & 0xFF) != 0) { critical = 1; }
+                if (s[b_cp] != 0) { critical = 1; }
                 after_crit = b_np;
             }
         }
@@ -943,8 +1000,9 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
         # extnValue OCTET STRING — wraps the actual extension content.
         var v_cp = 0;
         var v_np = 0;
-        var v_len = der_walk(buf, buf_len, after_crit, DER_TAG_OCTET_STRING, &v_cp, &v_np);
+        var v_len = der_walk(buf, e_end, after_crit, DER_TAG_OCTET_STRING, &v_cp, &v_np);
         if (v_len < 0) { return 0 - 1; }
+        var v_end = v_cp + v_len;
 
         var matched = 0;
 
@@ -954,17 +1012,17 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
             # Content: SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
             var bc_cp = 0;
             var bc_np = 0;
-            var bc_len = der_walk(buf, buf_len, v_cp, DER_TAG_SEQUENCE, &bc_cp, &bc_np);
+            var bc_len = der_walk(buf, v_end, v_cp, DER_TAG_SEQUENCE, &bc_cp, &bc_np);
             if (bc_len < 0) { return 0 - 1; }
             var bc_end = bc_cp + bc_len;
             var bccur = bc_cp;
             var is_ca = 0;
             if (bccur < bc_end) {
-                if ((load8(buf + bccur) & 0xFF) == DER_TAG_BOOLEAN) {
+                if (s[bccur] == DER_TAG_BOOLEAN) {
                     var bp = 0; var bn = 0;
-                    var bl = der_walk(buf, buf_len, bccur, DER_TAG_BOOLEAN, &bp, &bn);
+                    var bl = der_walk(buf, bc_end, bccur, DER_TAG_BOOLEAN, &bp, &bn);
                     if (bl != 1) { return 0 - 1; }
-                    if ((load8(buf + bp) & 0xFF) != 0) { is_ca = 1; }
+                    if (s[bp] != 0) { is_ca = 1; }
                     bccur = bn;
                 }
             }
@@ -972,14 +1030,14 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
             # path_len: only meaningful if cA == TRUE
             if (bccur < bc_end) {
                 var ip = 0; var inn = 0;
-                var il = der_walk(buf, buf_len, bccur, DER_TAG_INTEGER, &ip, &inn);
+                var il = der_walk(buf, bc_end, bccur, DER_TAG_INTEGER, &ip, &inn);
                 if (il < 0) { return 0 - 1; }
                 if (il > 8) { return 0 - 1; }
                 # Decode big-endian integer into i64.
                 var pl = 0;
                 var k = 0;
                 while (k < il) {
-                    pl = (pl << 8) | (load8(buf + ip + k) & 0xFF);
+                    pl = (pl << 8) | s[ip + k];
                     k = k + 1;
                 }
                 _x509_set_path_len(cert, pl);
@@ -997,10 +1055,10 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
             matched = 1;
             var ku_cp = 0;
             var ku_np = 0;
-            var ku_len = der_walk(buf, buf_len, v_cp, DER_TAG_BIT_STRING, &ku_cp, &ku_np);
+            var ku_len = der_walk(buf, v_end, v_cp, DER_TAG_BIT_STRING, &ku_cp, &ku_np);
             if (ku_len < 0) { return 0 - 1; }
             var ku_bits = 0;
-            if (ku_len >= 2) { ku_bits = load8(buf + ku_cp + 1) & 0xFF; }
+            if (ku_len >= 2) { ku_bits = s[ku_cp + 1]; }
             _x509_set_key_usage(cert, 0x100 | ku_bits);
         }
 
@@ -1011,7 +1069,7 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
             matched = 1;
             var eku_cp = 0;
             var eku_np = 0;
-            var eku_len = der_walk(buf, buf_len, v_cp, DER_TAG_SEQUENCE, &eku_cp, &eku_np);
+            var eku_len = der_walk(buf, v_end, v_cp, DER_TAG_SEQUENCE, &eku_cp, &eku_np);
             if (eku_len < 0) { return 0 - 1; }
             var eku_end = eku_cp + eku_len;
             var ekucur = eku_cp;
@@ -1019,7 +1077,7 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
             while (ekucur < eku_end) {
                 var ko_cp = 0;
                 var ko_np = 0;
-                var ko_len = der_walk(buf, buf_len, ekucur, DER_TAG_OBJECT_ID, &ko_cp, &ko_np);
+                var ko_len = der_walk(buf, eku_end, ekucur, DER_TAG_OBJECT_ID, &ko_cp, &ko_np);
                 if (ko_len < 0) { return 0 - 1; }
                 if (_oid_eq(buf, ko_cp, ko_len, _oid_eku_server_auth, 8) == 1) { sa = 1; }
                 if (_oid_eq(buf, ko_cp, ko_len, _oid_eku_any, 4) == 1) { sa = 1; }
@@ -1080,12 +1138,16 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
     var cert_np = 0;
     var cert_seq_len = der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &cert_cp, &cert_np);
     if (cert_seq_len < 0) { return 0; }
+    # 6.7.18's D1: every byte this function reads itself goes through `s`, a slice over der[0 ..
+    # der_len), so an offset past the buffer aborts instead of reading on.
+    var s: [u8] = 0;
+    slice_set(&s, der, der_len);
 
     # tbsCertificate — capture its full TLV (tag+len+content) so the
     # chain walker can re-hash the exact bytes the signer signed.
     var tbs_cp = 0;
     var tbs_np = 0;
-    var tbs_inner_len = der_walk(der, der_len, cert_cp, DER_TAG_SEQUENCE, &tbs_cp, &tbs_np);
+    var tbs_inner_len = der_walk(der, cert_np, cert_cp, DER_TAG_SEQUENCE, &tbs_cp, &tbs_np);
     if (tbs_inner_len < 0) { return 0; }
     _x509_set_tbs(out_cert, cert_cp, tbs_np - cert_cp);
     var tbs_end = tbs_cp + tbs_inner_len;
@@ -1096,18 +1158,18 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
     # the buffer's end: refuse it before the tag read, which read der[der_len] until 3.13.14
     # (cyrius's 2026-10-22 audit, Finding 20).
     if (cur >= tbs_end) { return 0; }
-    if ((load8(der + cur) & 0xFF) != DER_TAG_CONTEXT_0_EXP) { return 0; }
+    if (s[cur] != DER_TAG_CONTEXT_0_EXP) { return 0; }
     var v_cp = 0; var v_np = 0;
-    if (der_walk(der, der_len, cur, DER_TAG_CONTEXT_0_EXP, &v_cp, &v_np) < 0) { return 0; }
+    if (der_walk(der, tbs_end, cur, DER_TAG_CONTEXT_0_EXP, &v_cp, &v_np) < 0) { return 0; }
     var vi_cp = 0; var vi_np = 0;
-    var vi_len = der_walk(der, der_len, v_cp, DER_TAG_INTEGER, &vi_cp, &vi_np);
+    var vi_len = der_walk(der, v_np, v_cp, DER_TAG_INTEGER, &vi_cp, &vi_np);
     if (vi_len != 1) { return 0; }
-    if ((load8(der + vi_cp) & 0xFF) != 0x02) { return 0; }   # version v3
+    if (s[vi_cp] != 0x02) { return 0; }   # version v3
     cur = v_np;
 
     # serialNumber
     var s_cp = 0; var s_np = 0;
-    var s_len = der_walk(der, der_len, cur, DER_TAG_INTEGER, &s_cp, &s_np);
+    var s_len = der_walk(der, tbs_end, cur, DER_TAG_INTEGER, &s_cp, &s_np);
     if (s_len < 0) { return 0; }
     _x509_set_serial(out_cert, s_cp, s_len);
     cur = s_np;
@@ -1115,25 +1177,25 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
     # signature (inner) — AlgorithmIdentifier. Must match the outer sig
     # algo (checked below). Accepts what `_xp_parse_sig_algid` recognizes.
     var inner_algo = 0;
-    var inner_algo_next = _xp_parse_sig_algid(der, der_len, cur, &inner_algo);
+    var inner_algo_next = _xp_parse_sig_algid(der, tbs_end, cur, &inner_algo);
     if (inner_algo_next < 0) { return 0; }
     cur = inner_algo_next;
 
     # issuer — capture full TLV
     var iss_cp = 0; var iss_np = 0;
-    var iss_len = der_walk(der, der_len, cur, DER_TAG_SEQUENCE, &iss_cp, &iss_np);
+    var iss_len = der_walk(der, tbs_end, cur, DER_TAG_SEQUENCE, &iss_cp, &iss_np);
     if (iss_len < 0) { return 0; }
     _x509_set_issuer(out_cert, cur, iss_np - cur);
     cur = iss_np;
 
     # validity SEQUENCE { notBefore, notAfter }
     var val_cp = 0; var val_np = 0;
-    var val_len = der_walk(der, der_len, cur, DER_TAG_SEQUENCE, &val_cp, &val_np);
+    var val_len = der_walk(der, tbs_end, cur, DER_TAG_SEQUENCE, &val_cp, &val_np);
     if (val_len < 0) { return 0; }
     var nb = 0; var nb_next = 0;
-    if (_x509_parse_time(der, der_len, val_cp, &nb, &nb_next) < 0) { return 0; }
+    if (_x509_parse_time(der, val_np, val_cp, &nb, &nb_next) < 0) { return 0; }
     var na = 0; var na_next = 0;
-    if (_x509_parse_time(der, der_len, nb_next, &na, &na_next) < 0) { return 0; }
+    if (_x509_parse_time(der, val_np, nb_next, &na, &na_next) < 0) { return 0; }
     if (na_next != val_cp + val_len) { return 0; }   # trailing garbage
     _x509_set_not_before(out_cert, nb);
     _x509_set_not_after(out_cert, na);
@@ -1141,20 +1203,20 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
 
     # subject
     var sub_cp = 0; var sub_np = 0;
-    var sub_len = der_walk(der, der_len, cur, DER_TAG_SEQUENCE, &sub_cp, &sub_np);
+    var sub_len = der_walk(der, tbs_end, cur, DER_TAG_SEQUENCE, &sub_cp, &sub_np);
     if (sub_len < 0) { return 0; }
     _x509_set_subject(out_cert, cur, sub_np - cur);
     cur = sub_np;
 
     # subjectPublicKeyInfo
-    var spki_next = _xp_parse_spki(der, der_len, cur, out_cert, arena);
+    var spki_next = _xp_parse_spki(der, tbs_end, cur, out_cert, arena);
     if (spki_next < 0) { return 0; }
     cur = spki_next;
 
     # Optional [3] extensions
     if (cur < tbs_end) {
-        if ((load8(der + cur) & 0xFF) == DER_TAG_CONTEXT_3_EXP) {
-            var ext_next = _xp_parse_extensions(der, der_len, cur, out_cert);
+        if (s[cur] == DER_TAG_CONTEXT_3_EXP) {
+            var ext_next = _xp_parse_extensions(der, tbs_end, cur, out_cert);
             if (ext_next < 0) { return 0; }
             cur = ext_next;
         }
@@ -1163,7 +1225,7 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
 
     # outer signatureAlgorithm
     var outer_algo = 0;
-    var outer_algo_next = _xp_parse_sig_algid(der, der_len, tbs_np, &outer_algo);
+    var outer_algo_next = _xp_parse_sig_algid(der, cert_np, tbs_np, &outer_algo);
     if (outer_algo_next < 0) { return 0; }
     # Inner (TBS) and outer signature algorithms MUST match (RFC 5280
     # §4.1.1.2) — defeats an algorithm-substitution mismatch.
@@ -1172,10 +1234,10 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
 
     # signature BIT STRING.
     var sb_cp = 0; var sb_np = 0;
-    var sb_len = der_walk(der, der_len, outer_algo_next, DER_TAG_BIT_STRING, &sb_cp, &sb_np);
+    var sb_len = der_walk(der, cert_np, outer_algo_next, DER_TAG_BIT_STRING, &sb_cp, &sb_np);
     if (sb_len < 0) { return 0; }
     if (sb_len < 1) { return 0; }
-    if ((load8(der + sb_cp) & 0xFF) != 0) { return 0; }    # unused bits must be 0
+    if (s[sb_cp] != 0) { return 0; }    # unused bits must be 0
     var inner_sig_off = sb_cp + 1;
     var inner_sig_len = sb_len - 1;
 
@@ -1213,7 +1275,7 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
         # BIT STRING over-declare its length and smuggle trailing bytes
         # inside the cert (DER-strictness bug, fixed 3.6.7).
         var inner_seq_np = 0;
-        var inner_seq_len = der_walk(der, der_len, inner_sig_off, DER_TAG_SEQUENCE,
+        var inner_seq_len = der_walk(der, sb_np, inner_sig_off, DER_TAG_SEQUENCE,
           &pos_after_seq_tag, &inner_seq_np);
         if (inner_seq_len < 0) { return 0; }
         var inner_seq_end = pos_after_seq_tag + inner_seq_len;
@@ -1288,14 +1350,7 @@ fn x509_parse_into(der, der_len, out_cert, arena): i64 {
 # Helper: compare two DN byte slices for equality.
 fn _x509_dn_eq(buf_a, off_a, len_a, buf_b, off_b, len_b): i64 {
     if (len_a != len_b) { return 0; }
-    var i = 0;
-    while (i < len_a) {
-        if ((load8(buf_a + off_a + i) & 0xFF) != (load8(buf_b + off_b + i) & 0xFF)) {
-            return 0;
-        }
-        i = i + 1;
-    }
-    return 1;
+    return _x509_bytes_eq(buf_a + off_a, buf_b + off_b, len_a, 0);
 }
 
 # Hash the TBSCertificate of `child` and verify `child`'s signature

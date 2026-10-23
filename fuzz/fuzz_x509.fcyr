@@ -1,0 +1,261 @@
+# fuzz_x509.fcyr — the X.509 / DER parsers on mutated certificates (3.13.14, 6.7.18's D1).
+#
+# x509_parse_into, the DER walker under it, the validity-time parser, the nameConstraints and
+# subjectAltName readers (CYRIUS-2026-0042) and certpin's DER walker all read bytes a peer
+# chose. Since 3.13.14 they read through fn-local slices bounded by the buffer they were
+# handed, so an offset past the end aborts ("slice bounds violation", exit 134) in every build
+# instead of reading on. This harness drives them with mutated certificates, each copied into
+# a buffer sized EXACTLY to its bytes (under `cyrius fuzz --poison` the allocator's redzones
+# flank it), and must finish with every parser answering 0 / 1 / -1: a crash, an abort or a
+# poison hit is a failure.
+#
+# Seeds: the nameConstraints fixtures (tests/data/name_constraints/*.hex — root, constrained
+# intermediates, leaves with dNSName / iPAddress / email / dirName names) and hand-made short
+# shapes (the empty TBS of Finding 20, truncated TBS prefixes). Deterministic xorshift64 PRNG:
+# the same build reproduces the same run.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/certpin_core.cyr"
+
+var _rng_state = 0;
+
+fn rng_seed(s): i64 { _rng_state = s; return 0; }
+fn rng_next(): i64 {
+    var x = _rng_state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _rng_state = x;
+    return x;
+}
+# A value in 0 .. n-1.
+fn rng_below(n): i64 {
+    if (n <= 0) { return 0; }
+    var r = rng_next() % n;
+    if (r < 0) { r = 0 - r; }
+    return r;
+}
+
+var _seeds = 0;      # vec of seed buffers
+var _seed_lens = 0;  # vec of their lengths
+
+fn _add_seed(buf, n): i64 {
+    vec_push(_seeds, buf);
+    vec_push(_seed_lens, n);
+    return 0;
+}
+
+# tests/data/name_constraints/<name>.hex as a DER seed; returns its length (0 when absent).
+fn _add_fixture(name): i64 {
+    var dir = "tests/data/name_constraints/";
+    var dl = strlen(dir);
+    var nl = strlen(name);
+    var path = alloc(dl + nl + 5);
+    memcpy(path, dir, dl);
+    memcpy(path + dl, name, nl);
+    memcpy(path + dl + nl, ".hex", 4);
+    store8(path + dl + nl + 4, 0);
+    var hl = 0;
+    var hex = file_read_whole(path, &hl);
+    if (hex == 0) { return 0; }
+    while (hl > 0) {
+        var c = load8(hex + hl - 1) & 0xFF;
+        if (c != 10) {
+            if (c != 13) { break; }
+        }
+        hl = hl - 1;
+    }
+    _add_seed(hex_decode(hex, hl), hl / 2);
+    return hl / 2;
+}
+
+# One mutation of src[0 .. n) into dst (capacity n + 16); returns the mutant's length.
+fn _mutate(src, n, dst): i64 {
+    memcpy(dst, src, n);
+    var m = n;
+    var kind = rng_below(8);
+    var rounds = 1 + rng_below(4);
+    var r = 0;
+    while (r < rounds) {
+        if (m == 0) { return 0; }
+        var at = rng_below(m);
+        if (kind == 0) { store8(dst + at, (load8(dst + at) & 0xFF) ^ (1 << rng_below(8))); }
+        if (kind == 1) { store8(dst + at, rng_below(256)); }
+        if (kind == 2) {
+            # a "length-ish" byte: the long-form markers and the lengths around zero
+            var pick = rng_below(8);
+            var v = 0x80 + pick;
+            if (pick == 5) { v = 0; }
+            if (pick == 6) { v = 1; }
+            if (pick == 7) { v = 0xFF; }
+            store8(dst + at, v);
+        }
+        if (kind == 3) { m = at; }                                   # truncate
+        if (kind == 4) {                                             # delete one byte
+            if (at + 1 < m) { memcpy(dst + at, dst + at + 1, m - at - 1); }
+            m = m - 1;
+        }
+        if (kind == 5) {                                             # insert one byte
+            if (m < n + 15) {
+                var k = m;
+                while (k > at) {
+                    store8(dst + k, load8(dst + k - 1) & 0xFF);
+                    k = k - 1;
+                }
+                store8(dst + at, rng_below(256));
+                m = m + 1;
+            }
+        }
+        if (kind == 6) { store8(dst + at, 0x30); }                   # SEQUENCE tag
+        if (kind == 7) { store8(dst + at, 0xA0 + rng_below(4)); }    # context tags
+        r = r + 1;
+    }
+    return m;
+}
+
+var _parsed = 0;
+var _refused = 0;
+var _nc_checks = 0;
+
+# Every parser on one exactly-sized buffer.
+fn _drive(buf, n, ca, leaf, arena): i64 {
+    # the X.509 parser, its nameConstraints / subjectAltName readers and the link check
+    var c = x509_cert_alloc_into(arena);
+    if (c == 0) { return 0; }
+    if (x509_parse_into(buf, n, c, arena) == 1) {
+        _parsed = _parsed + 1;
+        var cnt = x509_nc_subtree_count(c);
+        var out[32];
+        var i = 0;
+        while (i < cnt + 1) {
+            x509_nc_subtree(c, i, &out);
+            i = i + 1;
+        }
+        x509_name_constraints_check(c, leaf);       # the mutant as the constrained CA
+        x509_name_constraints_check(ca, c);         # the mutant as the subordinate
+        x509_name_constraints_check(c, c);
+        _nc_checks = _nc_checks + 3;
+    } else {
+        _refused = _refused + 1;
+    }
+    # the DER walker and the time parser at arbitrary positions
+    var cp = 0;
+    var np = 0;
+    var p = rng_below(n + 1);
+    der_walk(buf, n, p, DER_TAG_SEQUENCE, &cp, &np);
+    der_walk(buf, n, p, rng_below(256), &cp, &np);
+    var ep = 0;
+    _x509_parse_time(buf, n, p, &ep, &np);
+    if (n >= 13) { _x509_parse_utctime(buf, n - 13, 13); }
+    if (n >= 15) { _x509_parse_gentime(buf, n - 15, 15); }
+    # certpin's DER walker
+    var cc = 0;
+    _cp_der_tlv(buf, p, n, &cc);
+    _cp_der_skip(buf, p, n, 0x30);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(0x9E3779B97F4A7C15);
+    _seeds = vec_new();
+    _seed_lens = vec_new();
+
+    var names = vec_new();
+    vec_push(names, "root"); vec_push(names, "i_dns"); vec_push(names, "i_dnsc");
+    vec_push(names, "i_excl"); vec_push(names, "i_ip"); vec_push(names, "i_dir");
+    vec_push(names, "i_mail"); vec_push(names, "l_in"); vec_push(names, "l_mixed");
+    vec_push(names, "l_cnout"); vec_push(names, "l_ipexcl"); vec_push(names, "l_dirin");
+    vec_push(names, "l_mailyes"); vec_push(names, "l_xwild");
+    var fi = 0;
+    var loaded = 0;
+    while (fi < vec_len(names)) {
+        if (_add_fixture(vec_get(names, fi)) > 0) { loaded = loaded + 1; }
+        fi = fi + 1;
+    }
+    assert_eq(loaded, vec_len(names), "every seed fixture loads (run from the repo root)");
+    _add_seed(hex_decode("30023000", 8), 4);                       # Finding 20
+    _add_seed(hex_decode("30073005a003020102", 18), 9);
+    _add_seed(hex_decode("300c300aa0030201020201013000", 28), 14);
+    _add_seed(hex_decode("3000", 4), 2);
+
+    # a constrained CA and a leaf to pair the mutants with
+    var ca = x509_cert_alloc();
+    assert_eq(x509_parse(vec_get(_seeds, 1), vec_get(_seed_lens, 1), ca), 1, "i_dns parses");
+    var leaf = x509_cert_alloc();
+    assert_eq(x509_parse(vec_get(_seeds, 7), vec_get(_seed_lens, 7), leaf), 1, "l_in parses");
+
+    var arena = arena_new(65536);
+    var iters = 200000;
+    var it = 0;
+    var ns = vec_len(_seeds);
+    while (it < iters) {
+        var si = rng_below(ns);
+        var src = vec_get(_seeds, si);
+        var sn = vec_get(_seed_lens, si);
+        var tmp = fl_alloc(sn + 16);
+        var m = _mutate(src, sn, tmp);
+        var buf = fl_alloc(m + (m == 0));           # exactly the mutant's bytes
+        memcpy(buf, tmp, m);
+        arena_reset(arena);
+        _drive(buf, m, ca, leaf, arena);
+        fl_free(buf);
+        fl_free(tmp);
+        it = it + 1;
+    }
+    # every seed unmutated, exactly sized, too
+    var k = 0;
+    while (k < ns) {
+        var sn2 = vec_get(_seed_lens, k);
+        var b2 = fl_alloc(sn2);
+        memcpy(b2, vec_get(_seeds, k), sn2);
+        arena_reset(arena);
+        _drive(b2, sn2, ca, leaf, arena);
+        fl_free(b2);
+        k = k + 1;
+    }
+    assert(_parsed > 0, "some mutants still parse (the harness reaches the extension readers)");
+    assert(_refused > 0, "some mutants are refused");
+    assert(_nc_checks > 0, "the nameConstraints checks ran");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
