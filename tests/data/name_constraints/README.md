@@ -113,3 +113,57 @@ leaf l_mailno  "CN=nomail"            "subjectAltName=DNS:www.allowed.test" i_ma
 leaf l_mailyes "CN=mail"              "subjectAltName=DNS:www.allowed.test,email:a@allowed.test" i_mail 151
 for f in *.pem; do openssl x509 -in "$f" -outform DER -out "${f%.pem}.der"; done
 ```
+
+## The trailing-dot set (`d_*`, 3.13.14)
+
+A second throwaway P-256 PKI, generated the same way (its keys not kept either), for the
+absolute form of a dNSName (`victim.example.`). sigil drops one trailing dot from the name and
+from the constraint before matching (RFC 1034 §3.1: the two forms name the same host).
+
+| Certificate | nameConstraints / subjectAltName | sigil | OpenSSL 3.6.5 |
+|---|---|---|---|
+| `d_ix` | excluded DNS:victim.example | — | — |
+| `d_ixd` | excluded DNS:victim.example. | — | — |
+| `d_ip` | permitted DNS:allowed.test. | — | — |
+| `d_xdot` (under `d_ix`) | DNS:victim.example. | refused | **accepts** |
+| `d_xnodot` (under `d_ix`) | DNS:victim.example | refused | refuses (48) |
+| `d_xsub` (under `d_ix`) | DNS:www.victim.example. | refused | **accepts** |
+| `d_xcn` (under `d_ix`) | no SAN, CN=victim.example. | refused | **accepts** |
+| `d_xother` (under `d_ix`) | DNS:other.example. | verifies | accepts |
+| `d_xd` (under `d_ixd`) | DNS:victim.example | refused | **accepts** |
+| `d_pin` (under `d_ip`) | DNS:www.allowed.test | verifies | **refuses (47)** |
+| `d_pindot` (under `d_ip`) | DNS:www.allowed.test. | verifies | accepts |
+| `d_pout` (under `d_ip`) | DNS:victim.example. | refused | refuses (47) |
+
+The generator, run in an empty directory (a fresh run gives new keys, so new hex):
+
+```sh
+#!/bin/sh
+set -eu
+# key(), ca() and leaf() exactly as in the script above.
+key d_root
+cat > d_root.cnf <<X
+[req]
+distinguished_name=dn
+prompt=no
+[dn]
+CN=NC Dot Test Root
+[v3]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+X
+openssl req -new -x509 -key d_root.key -out d_root.pem -days 7300 -config d_root.cnf -extensions v3 -set_serial 1 -sha256
+ca   d_ix    "CN=NC Dot Excl Sub-CA"     "nameConstraints=excluded;DNS:victim.example" d_root 20
+ca   d_ixd   "CN=NC Dot Excl Sub-CA 2"   "nameConstraints=excluded;DNS:victim.example." d_root 21
+ca   d_ip    "CN=NC Dot Perm Sub-CA"     "nameConstraints=permitted;DNS:allowed.test." d_root 22
+leaf d_xdot   "CN=x"                "subjectAltName=DNS:victim.example." d_ix 200
+leaf d_xnodot "CN=x"                "subjectAltName=DNS:victim.example" d_ix 201
+leaf d_xsub   "CN=x"                "subjectAltName=DNS:www.victim.example." d_ix 202
+leaf d_xother "CN=x"                "subjectAltName=DNS:other.example." d_ix 203
+leaf d_xcn    "CN=victim.example."  "" d_ix 204
+leaf d_xd     "CN=x"                "subjectAltName=DNS:victim.example" d_ixd 205
+leaf d_pin    "CN=x"                "subjectAltName=DNS:www.allowed.test" d_ip 206
+leaf d_pindot "CN=x"                "subjectAltName=DNS:www.allowed.test." d_ip 207
+leaf d_pout   "CN=x"                "subjectAltName=DNS:victim.example." d_ip 208
+for f in *.pem; do openssl x509 -in "$f" -outform DER | xxd -p -c100000 > "${f%.pem}.hex"; done
+```
