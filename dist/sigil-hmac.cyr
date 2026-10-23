@@ -40,8 +40,7 @@ include "lib/freelist.cyr"
 # Distinct concurrent banks ⇒ disjoint memory ⇒ no data race — with
 # NO signature changes, NO caller changes, and NO cross-function
 # offset map. Each function still owns its own array; a worker simply
-# writes a different lane of it. Collisions are impossible by
-# construction (every lane is owned by exactly one live thread).
+# writes a different lane of it.
 #
 # This is deliberately cheaper and far lower-risk than threading a
 # caller-provided scratch pointer through every `fp_mul` / `ge_add` /
@@ -49,12 +48,41 @@ include "lib/freelist.cyr"
 # before cyrius shipped thread-local storage): no signature churn, and
 # the bank arithmetic is local and self-evidently collision-free.
 #
+# ⛔ 3.13.14 — A LANE IS HELD WHILE IT IS USED, BY ONE THREAD (CYRIUS-2026-0040)
+# -----------------------------------------------------------------------------
+# Through 3.13.13 a thread's first `cbank()` drew a lane from a counter that was never
+# decremented, `(n % 63) + 1`: the 64th crypto-touching thread of a process got the 1st one's
+# lane whether or not the 62 between them were still alive, and two live threads on one lane
+# overwrote each other's module-global lane state (ChaCha20-Poly1305 accepted forged records;
+# ECDSA rejected every genuine signature). The "owned by exactly one live thread" this header
+# claimed held only for a process's first 63 threads.
+#
+# Now `_crypto_lane_busy` records which lanes are taken, and a lane is taken (CAS) only while a
+# thread uses it:
+#   - SCOPED: `crypto_lane_enter()` takes a free lane for the calling thread (or re-enters the one
+#     it holds) and `crypto_lane_leave()` gives it back when the outermost scope closes. The
+#     entry points that reach module-global lane state are scoped: ECDSA P-256 / P-384 verify,
+#     `pt_is_on_curve` / `pt_p384_is_on_curve`, `pt_to_affine` / `pt384_to_affine`, and the
+#     handle-less Poly1305 stream (held from init to finalize). With no lane free they REFUSE
+#     (verify 0, the on-curve checks 0, `poly1305_init` -1) — never a shared lane.
+#   - STICKY: the module-global state reads its lane through `_crypto_lane()`. Reached outside
+#     any scope (a direct call into the variable-time EC field / point arithmetic), it takes a
+#     lane for the rest of the thread's life; with none free it ends the process (exit 70), the
+#     only refusal a void arithmetic call has. Scope such calls with crypto_lane_enter / _leave.
+#   - Everything else — hashing, HMAC / HKDF, AES-GCM, ChaCha20, Ed25519, X25519, BLAKE2b,
+#     Argon2 — indexes FUNCTION-SCOPE arrays, which are per-call stack storage since cyrius
+#     6.3.15 (the build warns if one ever goes static): any lane is correct there, so `cbank()`
+#     takes nothing and answers the lane the thread holds, or 0.
+# So no two live threads ever hold one lane (`_crypto_lane_alias`, a test hook, is the one
+# deliberate exception). A thread that retires while holding a lane — a sticky lane, or a
+# Poly1305 stream it never finished — keeps it out of the pool: a refusal later, never sharing.
+#
 # TLS LIFECYCLE
 # -------------
 # Worker threads spawned via `thread_create` get a zeroed 4 KB TLS
 # block installed automatically by CLONE_SETTLS (cyrius lib/thread.cyr),
-# so they need no init — their slot reads 0 until `crypto_bank_set`
-# overwrites it. The MAIN thread has no TLS block until one is
+# so they need no init — their slot reads 0 (no lane) until they take
+# one. The MAIN thread has no TLS block until one is
 # installed, so `cbank()` self-installs one on first use (and the
 # batch path pre-warms it on the main thread before fan-out). Since
 # 3.13.6 only a thread that HAS no block gets one installed, whichever
@@ -69,27 +97,24 @@ include "lib/freelist.cyr"
 include "lib/sys.cyr"
 
 # Number of concurrent crypto-scratch lanes. MUST be a power of two
-# (the `cbank()` mask relies on it). Bank 0 is reserved for the
-# main/serial path; banks 1..SIGIL_CRYPTO_BANKS-1 are handed to
-# concurrent worker threads. 64 covers a 63-worker TLS termination
-# pool (one worker per core on any realistic host) plus the main
-# thread; widening only costs banked-array static scratch (each
-# banked `var X[N]` is sized N*SIGIL_CRYPTO_BANKS bytes).
+# (the `cbank()` mask relies on it). Since 3.13.14 every lane is in one
+# pool, taken while a thread uses it (see the header): 64 lane-scoped
+# operations can run at once, and a 65th is refused until one finishes.
+# Widening only costs banked scratch (each banked buffer is sized
+# N*SIGIL_CRYPTO_BANKS bytes).
 #
 # 3.9.6 — concurrent-TLS-handshake fix: bumped 8 -> 64 and made
-# `cbank()` AUTO-ASSIGN a private lane per thread (see below). Before
-# 3.9.6 the only caller that ever set a non-zero bank was the
-# batch-verify path (`crypto_bank_set`); every other concurrent caller
-# — notably cyrius `tls_native` / sandhi TLS worker threads — collided
-# on bank 0, racing the banked scratch (the concurrent-TLS-handshake
-# crash). Auto-assignment removes the need for any per-worker
-# cooperation: a worker's first `cbank()` claims the next free lane.
-# See docs/development/issues/2026-06-28-concurrent-tls-handshake-
-# global-scratch-race.md and ADR 0007.
+# `cbank()` auto-assign a lane per thread. Before 3.9.6 the only caller
+# that ever set a non-zero bank was the batch-verify path
+# (`crypto_bank_set`); every other concurrent caller — notably cyrius
+# `tls_native` / sandhi TLS worker threads — collided on bank 0. See
+# docs/development/issues/2026-06-28-concurrent-tls-handshake-
+# global-scratch-race.md and ADR 0007; 3.13.14 replaced the per-thread
+# assignment, which wrapped, with the pool.
 var SIGIL_CRYPTO_BANKS = 64;
 var _SIGIL_CBANK_MASK = 63;     # SIGIL_CRYPTO_BANKS - 1
-# thread-local slot (cyrius thread_local_get/set namespace). Holds (bank+1):
-# 0 = unassigned, v = bank (v-1).
+# thread-local slot (cyrius thread_local_get/set namespace). 0 = the thread holds no lane; else
+# bits 0-7 = lane + 1, bits 8-39 = open scopes (crypto_lane_enter), bit 40 = sticky (3.13.14).
 #
 # 3.9.9 (2026-07-01) hand-patched a shared-namespace collision by MOVING this
 # from slot 0 -> 8: in a server linking BOTH sigil + patra (a TLS pool serving a
@@ -108,12 +133,18 @@ var _SIGIL_CBANK_MASK = 63;     # SIGIL_CRYPTO_BANKS - 1
 var _SIGIL_CBANK_SLOT = 0 - 1;
 var _sigil_slot_gate = 0;       # CAS gate: the slot is allocated exactly once
 var _crypto_tls_inited = 0;     # 0 / 1 installing / 2 main's block is installed (_sigil_once_*)
-var _crypto_next_bank = 0;      # atomic counter; auto-assigned worker
-# threads draw lanes 1..BANKS-1 from it.
-# Sticky lane-exhaustion flag (3.12.9). Set once the counter above wraps
-# past the lane count, i.e. once at least two threads share a lane. Never
-# cleared. Read it with `crypto_banks_exhausted()`.
+# The lane pool (3.13.14). Per lane (8 B each — a top-level var[N] is N i64 slots): 1 while a
+# thread holds it, 0 = free. Taken by CAS, given back by `_crypto_lane_release`.
+var _crypto_lane_busy[64];      # SIGIL_CRYPTO_BANKS
+var _crypto_lane_hint = 0;      # where the next claim starts looking (spreads claims over the pool)
+var _crypto_lanes_held = 0;     # lanes held right now (crypto_banks_claimed)
+# Sticky exhaustion flag: set the first time a lane request finds the pool empty and is refused
+# (3.13.14; through 3.13.13, the first time the lane counter wrapped). Never cleared. Read it with
+# `crypto_banks_exhausted()`.
 var _crypto_banks_overflowed = 0;
+var _CL_DEPTH_ONE = 256;            # one open scope in the slot word (bits 8-39)
+var _CL_DEPTH_MASK = 0xFFFFFFFF00;
+var _CL_STICKY = 0x10000000000;     # bit 40: held for the rest of the thread's life
 
 # Claim sigil's one thread-local slot from the cyrius allocator, exactly once,
 # at runtime. Runtime (not a load-time initializer) so thread_local's base
@@ -198,9 +229,7 @@ fn _sigil_tp_base(): i64 {
 # registry (arm64) or the gs base (x86), and the main thread's are a process-global array that
 # lookup falls back to; Windows gives each thread a block on its first TlsGetValue; agnos and cx
 # run one thread over a process-global array. (Until 3.13.11 this said macOS keeps every slot
-# process-global, which stopped being true for its workers at cyrius 6.5.44 / 6.6.19.) What
-# still differs off Linux is which thread takes bank 0: the first to call, not necessarily main,
-# which then draws a lane from the counter like a worker. 3.14.0 retires the banks altogether.
+# process-global, which stopped being true for its workers at cyrius 6.5.44 / 6.6.19.)
 fn _crypto_needs_block(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     var tp = _sigil_tp_base();
@@ -214,19 +243,20 @@ fn _crypto_needs_block(): i64 {
     return 1;
 }
 
-# Install a thread-local block on the main thread and claim bank 0 for it, so `cbank()` is
-# well-defined on the serial path. Idempotent and thread-safe. Returns 0.
+# Install a thread-local block on the main thread, so the lane slot is readable on the serial
+# path. Idempotent and thread-safe. Returns 0. (Through 3.13.13 it also gave main lane 0 for life;
+# since 3.13.14 main takes lanes from the pool like any thread.)
 #
 # ⛔ 3.13.6 — ONLY A THREAD THAT HAS NO BLOCK GETS ONE. This used to run on whichever thread made
 # the process's first crypto call. When that was a worker, it replaced the worker's own
-# CLONE_SETTLS block (wiping every other library's slots on it) and gave the worker bank 0 — while
-# the main thread never got a block at all, so its first crypto call read thread-local storage
-# through a null thread pointer: SIGSEGV (cyrius issue 2026-09-30-tls-first-use-thread-race,
-# scenario C). It also replaced a block the PROGRAM had installed on the main thread itself. Now a
-# thread that has a block is left alone and draws a lane in `cbank()`; only a thread with none —
-# on Linux, only ever the main thread — installs one and takes bank 0. Residual: on an x86 kernel
-# without FSGSBASE (before Linux 5.9), where the thread pointer cannot be read, the main thread
-# still installs a block whether or not it already had one, as every release before 3.13.6 did.
+# CLONE_SETTLS block (wiping every other library's slots on it) — while the main thread never got
+# a block at all, so its first crypto call read thread-local storage through a null thread
+# pointer: SIGSEGV (cyrius issue 2026-09-30-tls-first-use-thread-race, scenario C). It also
+# replaced a block the PROGRAM had installed on the main thread itself. Now a thread that has a
+# block is left alone; only a thread with none — on Linux, only ever the main thread — installs
+# one. Residual: on an x86 kernel without FSGSBASE (before Linux 5.9), where the thread pointer
+# cannot be read, the main thread still installs a block whether or not it already had one, as
+# every release before 3.13.6 did.
 #
 # MULTI-THREADED CONSUMERS: no longer needed for correctness, still worth calling once on the
 # MAIN thread before spawning crypto workers. Until the main thread's block exists, every
@@ -238,34 +268,13 @@ fn crypto_tls_main_init(): i64 {
     if (_sigil_once_claim(&_crypto_tls_inited) == 0) { return 0; }
     thread_local_init();
     _sigil_ensure_slot();
-    # Claim bank 0 for this (main) thread: slot = bank0 encoded = 1.
-    thread_local_set(_SIGIL_CBANK_SLOT, 1);
     _sigil_once_publish(&_crypto_tls_inited);
     return 0;
 }
 
-# Explicitly assign the calling thread a bank index (legacy / batch
-# path). Bank must be in 0 .. SIGIL_CRYPTO_BANKS-1. Stored as (bank+1)
-# so a fresh (unassigned) slot reads 0. Most callers no longer need
-# this — `cbank()` auto-assigns — but the batch-verify path keeps using
-# it for deterministic lane fan-out. Returns 0.
-fn crypto_bank_set(bank): i64 {
-    _sigil_ensure_slot();
-    thread_local_set(_SIGIL_CBANK_SLOT, bank + 1);
-    return 0;
-}
-
-# Bank (lane) index for the calling thread. Bank 0 on the main/serial
-# path; a distinct 1..BANKS-1 lane on each concurrent worker. On a
-# thread whose slot is still unassigned (a fresh worker that never
-# called crypto_bank_set), the FIRST call atomically claims the next
-# lane from `_crypto_next_bank` (cycled into 1..BANKS-1 so bank 0 stays
-# the exclusive main lane) and pins it in the thread-local slot for the
-# life of the thread. This is what makes concurrent callers (TLS
-# handshake workers) race-free with zero per-worker cooperation. The
-# mask guarantees the result is always a valid lane index (defence in
-# depth).
-fn cbank(): i64 {
+# The calling thread's lane slot word (0 = it holds no lane; layout at _SIGIL_CBANK_SLOT),
+# installing the main thread's block first if this thread has none.
+fn _crypto_slot_get(): i64 {
     # Until the main thread's block exists (state 2), ask whether THIS thread needs one (3.13.6):
     # one thread-pointer read, which a worker always answers "has one" — so a process whose main
     # thread never does crypto pays that read per call, not the call chain behind it. A plain load
@@ -274,75 +283,143 @@ fn cbank(): i64 {
         if (_sigil_tp_base() <= 0) { crypto_tls_main_init(); }
     }
     _sigil_ensure_slot();
-    var raw = thread_local_get(_SIGIL_CBANK_SLOT);
-    if (raw == 0) {
-        # Unassigned thread: claim the next lane. atomic_fetch_add
-        # returns the prior counter value (0,1,2,...); map it onto
-        # 1..BANKS-1 so we never alias the main thread's bank 0.
-        var n = atomic_fetch_add(&_crypto_next_bank, 1);
-        # 3.12.9: raise the sticky exhaustion flag the first time the
-        # counter reaches the lane count, i.e. on the thread that gets the
-        # first ALIASED lane. `n` is the pre-increment value, so lanes are
-        # unique for n in 0..BANKS-2 and `n >= BANKS-1` is exactly the wrap.
-        # Monotonic 0 -> 1, so a plain store is enough (no CAS): every racing
-        # writer stores the same value, and no path ever clears it.
-        if (n >= SIGIL_CRYPTO_BANKS - 1) { _crypto_banks_overflowed = 1; }
-        var bank = (n % (SIGIL_CRYPTO_BANKS - 1)) + 1;
-        thread_local_set(_SIGIL_CBANK_SLOT, bank + 1);
-        return bank & _SIGIL_CBANK_MASK;
-    }
-    return (raw - 1) & _SIGIL_CBANK_MASK;
+    return thread_local_get(_SIGIL_CBANK_SLOT);
 }
 
-# 1 once this process has handed out more crypto lanes than it has
-# (> SIGIL_CRYPTO_BANKS-1 = 63 lifetime crypto-touching threads), meaning
-# at least two threads now share a lane; 0 otherwise. Sticky and monotonic
-# — it is never cleared, because a lane, once aliased, stays aliased for
-# the life of both threads.
+# Take a free lane from the pool for the caller: the lane (0..SIGIL_CRYPTO_BANKS-1), or -1 when
+# every lane is held (and the exhaustion flag goes up). The CAS is acquire-release, so the lane's
+# previous holder's last writes are behind us.
+fn _crypto_lane_claim(): i64 {
+    var start = atomic_fetch_add(&_crypto_lane_hint, 1);
+    var i = 0;
+    while (i < SIGIL_CRYPTO_BANKS) {
+        var lane = (start + i) & _SIGIL_CBANK_MASK;
+        var w = &_crypto_lane_busy + lane * 8;
+        if (atomic_load(w) == 0) {
+            if (atomic_cas(w, 0, 1) == 1) {
+                atomic_fetch_add(&_crypto_lanes_held, 1);
+                return lane;
+            }
+        }
+        i = i + 1;
+    }
+    _crypto_banks_overflowed = 1;   # monotonic 0 -> 1: racing writers store the same value
+    return 0 - 1;
+}
+
+# Give `lane` back to the pool. Every read and write the holder made on it lands first.
+fn _crypto_lane_release(lane): i64 {
+    atomic_fence();
+    atomic_fetch_add(&_crypto_lanes_held, 0 - 1);
+    atomic_store(&_crypto_lane_busy + lane * 8, 0);
+    return 0;
+}
+
+# Open a lane scope on the calling thread: re-enter the lane it already holds, or take a free one.
+# Returns the lane, or -1 when every lane is held — then nothing is held and the caller must
+# refuse its operation (and must NOT call crypto_lane_leave). Scopes nest; the lane goes back to
+# the pool when the outermost one closes, unless the thread holds it for life (sticky). Every
+# entry point that reaches module-global lane state opens one (3.13.14); a consumer that calls the
+# variable-time EC field / point arithmetic directly can wrap those calls in a scope so its thread
+# does not keep a lane for life.
+fn crypto_lane_enter(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw != 0) {
+        thread_local_set(_SIGIL_CBANK_SLOT, raw + _CL_DEPTH_ONE);
+        return ((raw & 255) - 1) & _SIGIL_CBANK_MASK;
+    }
+    var lane = _crypto_lane_claim();
+    if (lane < 0) { return 0 - 1; }
+    thread_local_set(_SIGIL_CBANK_SLOT, lane + 1 + _CL_DEPTH_ONE);
+    return lane;
+}
+
+# Close the innermost lane scope opened by crypto_lane_enter. Returns 0, or -1 when the thread has
+# no scope open (nothing changes).
+fn crypto_lane_leave(): i64 {
+    var raw = _crypto_slot_get();
+    if ((raw & _CL_DEPTH_MASK) == 0) { return 0 - 1; }
+    raw = raw - _CL_DEPTH_ONE;
+    if ((raw & (_CL_DEPTH_MASK | _CL_STICKY)) == 0) {
+        thread_local_set(_SIGIL_CBANK_SLOT, 0);
+        _crypto_lane_release((raw & 255) - 1);
+        return 0;
+    }
+    thread_local_set(_SIGIL_CBANK_SLOT, raw);
+    return 0;
+}
+
+# The lane the calling thread holds, or -1 when it holds none.
+fn _crypto_lane_held(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw == 0) { return 0 - 1; }
+    return ((raw & 255) - 1) & _SIGIL_CBANK_MASK;
+}
+
+# The lane for MODULE-GLOBAL lane state (the ECDSA verify scratch, the handle-less Poly1305
+# stream): the one the calling thread holds. Outside every scope it takes a free lane for the rest
+# of the thread's life (sticky); when none is free it ends the process — a direct call into the
+# void EC arithmetic has no other way to refuse, and a shared lane is never an option.
+fn _crypto_lane(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw != 0) { return ((raw & 255) - 1) & _SIGIL_CBANK_MASK; }
+    var lane = _crypto_lane_claim();
+    if (lane < 0) { _crypto_lane_refuse(); }
+    thread_local_set(_SIGIL_CBANK_SLOT, lane + 1 + _CL_STICKY);
+    return lane;
+}
+
+fn _crypto_lane_refuse(): i64 {
+    sys_write(2, "sigil: every crypto lane is held; refusing to share one (CYRIUS-2026-0040). ", 76);
+    sys_write(2, "Scope direct EC arithmetic with crypto_lane_enter() / crypto_lane_leave().\n", 75);
+    sys_exit_group(70);
+    return 0;
+}
+
+# TESTS ONLY. Make the calling thread use `bank` without taking it from the pool, for the rest of
+# its life — the shared lane every thread past the 63rd got through 3.13.13. The lane-race tests
+# use it to prove a path keeps no lane state at all. Returns 0.
+fn _crypto_lane_alias(bank): i64 {
+    _crypto_slot_get();
+    thread_local_set(_SIGIL_CBANK_SLOT, (bank & _SIGIL_CBANK_MASK) + 1 + _CL_STICKY);
+    return 0;
+}
+
+# Kept for its callers; since 3.13.14 it does nothing and returns 0. It used to pin the calling
+# thread to `bank` for life, which two threads could do to the same lane; lanes now come from the
+# pool while they are used, so a pin is neither needed nor honoured.
+fn crypto_bank_set(bank): i64 {
+    return 0;
+}
+
+# The lane the calling thread holds, or 0 when it holds none. For FUNCTION-SCOPE banked arrays
+# (per-call stack storage since cyrius 6.3.15), where any lane is correct: it takes nothing from
+# the pool. Module-global lane state uses `_crypto_lane()` (3.13.14). Through 3.13.13 this drew a
+# lane for the thread's life from a wrapping counter — CYRIUS-2026-0040. The mask keeps the
+# result a valid lane index (defence in depth).
+fn cbank(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw == 0) { return 0; }
+    return ((raw & 255) - 1) & _SIGIL_CBANK_MASK;
+}
+
+# 1 once a lane request has found every lane held and been refused; 0 otherwise. Sticky — never
+# cleared. A 1 means the process has run SIGIL_CRYPTO_BANKS lane-scoped operations at once (or
+# threads retired holding lanes: a sticky lane, an unfinished handle-less Poly1305 stream); the
+# requests that met it were refused, never given a shared lane.
 #
-# WHY THIS EXISTS. `_crypto_next_bank` has no decrement anywhere: a lane is
-# claimed on a thread's first `cbank()` and held for that thread's life, so
-# the bound is 63 *lifetime* crypto-touching threads, not 63 concurrent
-# ones. A server that creates and retires workers crosses it while never
-# running more than a handful of operations at once — silently. That
-# silence is what the 2026-08-08 forged-signature issue asked to end:
-# "at minimum, `cbank()` should fail closed rather than silently aliasing
-# past lane 63: a consumer cannot currently detect that it has crossed the
-# line." This is the detection half.
-#
-# SCOPE — read this before treating a 1 as harmless. Two threads sharing a
-# lane share every module-global banked buffer, and those buffers end each
-# call with a per-lane wipe: a sibling's wipe can zero the state under an
-# in-flight computation, whose result is then a function of public data
-# alone — attacker-predictable, not noise. Through 3.13.13 this comment
-# called aliasing "fail-closed noise rather than a forged acceptance"; it
-# was not. The streaming Poly1305 state was such a buffer, and on a shared
-# lane ChaCha20-Poly1305 accepted forged records carrying an all-zero tag
-# (CYRIUS-2026-0040, fixed 3.13.14: the AEAD's Poly1305 state is now on the
-# caller's stack). A banked FUNCTION-SCOPE array (`var X[N * 64]` inside a
-# fn — hashing, HMAC / HKDF, AES-GCM, ChaCha20, Ed25519, X25519, BLAKE2b,
-# Argon2) is per call since cyrius 6.3.15 (CLAUDE.md quirk #1), so lane
-# sharing cannot reach it; the asymmetric stack (RSA, PSS, bignum) uses no
-# lane at all (3.12.9). What still keeps MODULE-GLOBAL per-lane state: the
-# ECDSA P-256 / P-384 verify scratch, measured failing closed on a shared
-# lane (valid signatures rejected, no forgery accepted), and the
-# handle-less poly1305_init / _update / _finalize trio, which holds its
-# lane for the whole stream since 3.13.14. 3.14.0 retires the lanes. Treat a
-# 1 as "this deployment has outgrown the lane pool": cap or reuse the
-# workers until then.
-#
-# Suggested consumer use: poll once at steady state (or after spawning the
-# worker pool) and, if it reads 1, either cap the pool below 63 lifetime
-# crypto threads, reuse workers instead of retiring them, or serialise.
+# Through 3.13.13 a 1 meant something worse: the lane counter had wrapped past 63 LIFETIME
+# crypto-touching threads, so two threads shared a lane, and with it every module-global lane
+# buffer — the streaming Poly1305 state (ChaCha20-Poly1305 accepted forged records) and the ECDSA
+# verify scratch (genuine signatures rejected). CYRIUS-2026-0040, fixed 3.13.14 by the pool.
 fn crypto_banks_exhausted(): i64 {
     return _crypto_banks_overflowed;
 }
 
-# Lanes handed out so far (the raw monotonic counter). Diagnostic only —
-# a consumer sizing a worker pool can read this to see how close it is to
-# `SIGIL_CRYPTO_BANKS - 1` before `crypto_banks_exhausted()` ever trips.
+# Lanes held right now (scoped and sticky). Diagnostic only. (Through 3.13.13: lanes handed out
+# so far, a counter that never went down.)
 fn crypto_banks_claimed(): i64 {
-    return _crypto_next_bank;
+    return atomic_load(&_crypto_lanes_held);
 }
 
 # ================================================================

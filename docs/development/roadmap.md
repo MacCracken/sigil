@@ -105,17 +105,18 @@ the job on the **symmetric and EC** scratch and then deletes the mechanism.
 |---|---|
 | Hashing | `sha256`, `sha512`, `sha384`, `sha_ni`, `blake2b` |
 | MAC / KDF | `hmac`, `hmac_sha384`, `hkdf`, `hkdf_sha384`, `tls12_prf`, `argon2` |
-| AEAD | `aes_gcm`, `chacha20`, `poly1305` (3.13.14: one-shot + `_into` stack-local; the handle-less trio still banks), `chacha20poly1305` (lane-free since 3.13.14) |
+| AEAD | `aes_gcm`, `chacha20`, `poly1305` (3.13.14: one-shot + `_into` stack-local; the handle-less trio holds a pool lane per stream), `chacha20poly1305` (lane-free since 3.13.14) |
 | EC | `ecdsa_p256`, `ecdsa_p384`, `ecdsa_sign`, `ed25519`, `x25519`, `bigint_ext` |
 | Consumers | `authenticode`, `verify` (`trust` done at 3.13.12) |
 | Mechanism | `crypto_scratch` (deleted last) |
 
 **Why it is worth a minor bump**
 
-- **Removes the 63-lifetime-thread ceiling from the library outright.** That
-  bound is structural, not a load threshold: `_crypto_next_bank` has no
-  decrement, so a lane is held for a thread's life and a server that creates and
-  retires workers crosses it while running only a handful of operations at once.
+- **Removes the lane pool's ceiling from the library outright.** Until 3.13.14 that
+  was 63 LIFETIME crypto threads (`_crypto_next_bank` had no decrement, so a lane was
+  held for a thread's life and wrapped onto a live thread's); 3.13.14 made lanes a
+  pool taken only while used, so the ceiling is now 64 lane-scoped operations at once
+  (the 65th is refused). With no lanes there is no ceiling and no refusal.
 - **Retires `crypto_banks_exhausted()` / `crypto_banks_claimed()`** (added 3.12.9
   as the detection half) — with no lanes there is nothing to exhaust. Removing a
   public API is why this is a **minor**, not a patch.
@@ -161,14 +162,14 @@ downstream check, docs sync, clean build. **Ran at 3.13.2** — see CHANGELOG `[
 symmetric/EC scratch "yields a corrupted digest or a failed handshake — fail-closed
 noise, not a forged accept". It did not hold: the streaming Poly1305 state was a
 module-global lane, and on a shared lane ChaCha20-Poly1305 accepted forged records
-with an all-zero tag (cyrius's CYRIUS-2026-0040, fixed at 3.13.14 by moving the
-AEAD's Poly1305 state onto its own frame). A banked FUNCTION-SCOPE array is per call
-since cyrius 6.3.15 (CLAUDE.md quirk #1) and cannot alias; what still keeps
-module-global lane state is the ECDSA P-256 / P-384 verify scratch (measured failing
-closed: valid signatures rejected, no forgery accepted) and the handle-less
-`poly1305_init` / `_update` / `_finalize` trio (which holds its lane for the whole
-stream since 3.13.14). The rest of this cycle is correctness, footprint and
-API-surface work.
+with an all-zero tag, and ECDSA verify rejected every genuine signature (cyrius's
+CYRIUS-2026-0040). 3.13.14 fixed it at the cause: the AEAD's Poly1305 state moved onto
+its own frame, and lanes became a pool (`src/crypto_scratch.cyr`) taken only while a
+thread uses one, so no two live threads share a lane. The module-global lane state
+left — the ECDSA P-256 / P-384 verify scratch and the handle-less Poly1305 trio — runs
+in lane scopes that refuse when the pool is empty. A banked FUNCTION-SCOPE array is per
+call since cyrius 6.3.15 (CLAUDE.md quirk #1) and needs no lane. The rest of this cycle
+is correctness, footprint and API-surface work.
 
 **Verification follow-up**
 

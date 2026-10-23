@@ -14,7 +14,10 @@ The sigil findings of cyrius's 2026-10-22 full security audit (cyrius 6.7.18,
 forged records on a shared crypto lane), **CYRIUS-2026-0042** (X.509 nameConstraints never read),
 Finding 20 (a one-byte over-read on an empty TBSCertificate), and the user's 6.7.18 decision D1 for
 sigil's network-fed parsers (they read through fn-local slices). Two more over-read / decode
-defects met on the way are fixed too. Toolchain pin unchanged (**6.7.9**). The cyrius 6.7.18 fold
+defects met on the way are fixed too, and the release's review round fixed three more before the
+tag: the ECDSA half of CYRIUS-2026-0040 at its cause (crypto lanes are now a pool that no two live
+threads share), a trailing-dot dNSName escaping an excluded subtree, and D1's last reader (the RSA
+SPKI). Toolchain pin unchanged (**6.7.9**). The cyrius 6.7.18 fold
 wave refolds this release as `lib/sigil.cyr`.
 
 ⛔ **For the refold:** cyrius's native TLS verifier (`_tn_verify_chain`) walks its own path. This
@@ -37,18 +40,40 @@ change as the refold.
   - **`poly1305_init_into(st, key)` / `poly1305_update_into(st, p, n)` /
     `poly1305_finalize_into(st, out)`** run on a caller-owned `POLY1305_STATE_SIZE` (168) byte
     state; `_cp_tag` keeps it on its own frame, wiped by finalize.
-  - The handle-less **`poly1305_init` / `_update` / `_finalize` trio is kept** and holds its lane
-    from init to finalize: a per-lane owner, named by a process-unique id in the thread's own
-    thread-local slot, makes a second thread's `poly1305_init` wait until the owner's finalize;
-    `poly1305_update` / `poly1305_finalize` from a thread with no open stream touch nothing and
-    return -1 (finalize zeroes `out`).
+  - The handle-less **`poly1305_init` / `_update` / `_finalize` trio is kept** and holds a lane
+    from init to finalize (the pool below); `poly1305_init` returns -1, holding nothing, when no
+    lane is free; `poly1305_update` / `poly1305_finalize` from a thread with no open stream touch
+    nothing and return -1 (finalize zeroes `out`). A per-lane owner (a process-unique id in the
+    thread's own thread-local slot) still guards the state on the tests' deliberately shared lane.
   - `poly1305_mac` / `poly1305_verify`, the one-time key, the expected tag and the keystream block
     are plain per-call stack locals (a function-scope array is per call since cyrius 6.3.15; the
     lane multiplier on them bought nothing).
-  - `crypto_banks_exhausted`'s comment called lane aliasing "fail-closed noise rather than a forged
-    acceptance". It was not; the comment now names what still keeps module-global lane state (the
-    ECDSA P-256 / P-384 verify scratch, which fails closed — valid signatures rejected — and the
-    handle-less Poly1305 trio), and 3.14.0 still retires the lanes.
+  - **The cause: lanes never came back.** `cbank()` drew a thread's lane from `(n % 63) + 1`, a
+    counter never decremented, so the 64th crypto-touching thread got the 1st one's lane whether
+    or not the 62 between them were alive. ECDSA P-256 / P-384 verify keeps its working state in
+    lane-indexed module globals, and on a shared lane it rejected every genuine signature
+    (cyrius's audit: 20,023 / 20,023; a denial of service, no forgery). Lanes are now a **pool**
+    (`src/crypto_scratch.cyr`) taken by CAS only while a thread uses one, so no two live threads
+    ever hold the same lane:
+    - **`crypto_lane_enter()` / `crypto_lane_leave()`** (new) open and close a nesting lane scope;
+      `crypto_lane_enter` returns -1, holding nothing, when every lane is held.
+    - The entry points that reach module-global lane state run in a scope and **refuse** when no
+      lane is free: `ecdsa_p256_verify` / `_ecdsa_p256_verify_digest` and `ecdsa_p384_verify` /
+      `_ecdsa_p384_verify_digest` (0; the `_der` forms go through them), `pt_is_on_curve` /
+      `pt_p384_is_on_curve` (0), `pt_to_affine` / `pt384_to_affine` (0, read as infinity, so
+      `pt_scalarmul_secret` gives the point at infinity), and the handle-less Poly1305 stream (-1).
+    - A direct call into the variable-time EC field / point arithmetic outside any scope takes a
+      lane for the rest of its thread's life; with none free it ends the process (exit 70, a
+      message on stderr) rather than share, since such a call has no way to return a refusal.
+      Wrap such calls in `crypto_lane_enter` / `_leave`.
+    - `cbank()` takes nothing: it indexes FUNCTION-SCOPE arrays, per-call stack storage since
+      cyrius 6.3.15, so it answers the lane the thread holds, or 0. **`crypto_bank_set` is now a
+      no-op** kept for its callers (the batch verifier no longer pins); **`crypto_banks_exhausted()`**
+      reports that a lane request was refused (through 3.13.13: that the counter had wrapped and
+      lanes aliased) and **`crypto_banks_claimed()`** the lanes held now. `crypto_tls_main_init`
+      still installs the main thread's thread-local block, but no longer gives main lane 0 for life.
+    - The comment that called lane aliasing "fail-closed noise rather than a forged acceptance" went
+      with the aliasing. 3.14.0 still retires the lanes (their footprint, and the 64-operation pool).
 - **CYRIUS-2026-0042 — X.509 nameConstraints were never read, so a name-constrained intermediate
   could vouch for any host (P2).** A CRITICAL nameConstraints (2.5.29.30) refused the certificate
   as an unrecognised critical extension; a NON-critical one — a shape the CA/B Baseline
@@ -70,13 +95,20 @@ change as the refold.
   - `x509_verify_chain` applies every CA's constraints, the anchor's included, to every
     certificate below it (a self-issued intermediate exempt, RFC 5280 §6.1.3(b));
     `_x509_verify_link` refuses a child outside its direct issuer's constraints;
+  - **a trailing dot names the same host** (RFC 1034 §3.1): one trailing `.` is dropped from the
+    name and from the constraint before matching, so `victim.example.` (SAN or host-shaped CN) and
+    `www.victim.example.` no longer escape an excluded `victim.example`, an excluded
+    `victim.example.` refuses `victim.example`, and a permitted `allowed.test.` admits
+    `www.allowed.test`;
   - **exported** for cyrius's verifier and any other path builder:
     `x509_name_constraints_check(ca, cert)`, `x509_cert_has_name_constraints(c)`,
     `x509_nc_subtree_count(c)`, `x509_nc_subtree(c, i, out)` and the `X509_GN_*` forms.
 
-  Two verdicts are deliberately stricter than OpenSSL 3.6.5: `DNS:*.allowed.test` under an
-  excluded `secret.allowed.test` (the wildcard names the excluded host) and an rfc822Name under an
-  rfc822Name constraint (not matched, so not trusted) are refused.
+  Three kinds of verdict are deliberately stricter than OpenSSL 3.6.5: `DNS:*.allowed.test` under
+  an excluded `secret.allowed.test` (the wildcard names the excluded host) and an rfc822Name under
+  an rfc822Name constraint (not matched, so not trusted) are refused, and the trailing-dot forms
+  above do not escape (OpenSSL lets them through, and refuses `www.allowed.test` under a permitted
+  `allowed.test.`).
 
 ### Fixed
 
@@ -95,11 +127,13 @@ change as the refold.
   slice_set(&s, buf, len); s[i]`, checked in every build; an index past the bound aborts with
   `slice bounds violation`, exit 134, instead of reading on): `der_walk` / `_der_len` /
   `_oid_eq`, `x509_parse_into` and its algorithm / SPKI / extension parsers, the validity-time
-  parser, `_ecdsa_der_int_w`, the new nameConstraints / subjectAltName readers, and certpin's
-  `_cp_der_tlv` / `_cp_der_skip`. Multi-byte big-endian fields (DER lengths, pathLen) go through
+  parser, `_ecdsa_der_int_w`, the new nameConstraints / subjectAltName readers, certpin's
+  `_cp_der_tlv` / `_cp_der_skip`, and `rsa_pubkey_from_der` (every RSA SPKI `x509_parse_into`
+  reads) with `_rsa_int_magnitude`. Multi-byte big-endian fields (DER lengths, pathLen) go through
   one checked helper (`_x509_be_uint`; certpin `_cp_be_uint`). **Every inner walk is bounded by
   its parent's end**: through 3.13.13 a child TLV could run past its parent's length (the first
-  fuzz run found one in the SPKI); such a certificate is refused.
+  fuzz run found one in the SPKI; `rsa_pubkey_from_der` accepted an RSAPublicKey running past its
+  BIT STRING); such a certificate or key is refused.
 - **`X509Cert` grows 272 → 304 bytes** (the nameConstraints and subjectAltName spans at
   +272 .. +296). `X509_CERT_SIZE` names it; allocate certs with `x509_cert_alloc` /
   `x509_cert_alloc_into`, as every in-tree caller and cyrius's `lib/` already do.
@@ -113,20 +147,41 @@ change as the refold.
   `_into` API and its wipe. On 3.13.13: 108 of 20,000 forged records accepted (each with the
   chosen flip), 39,737 of 40,000 streamed tags wrong. Mutation-proven both ways (the tag back on a
   shared lane; the trio's lane lock removed).
-- New `x509_name_constraints.tcyr` (CYRIUS-2026-0042): 54 assertions over a fixture PKI in
-  `tests/data/name_constraints/` (a root, six constrained intermediates, 23 leaves; the README
-  there has the generator and OpenSSL's verdict on each chain). On 3.13.13 four out-of-subtree
-  leaves verified and every critical-constraint intermediate failed to parse.
+- New `x509_name_constraints.tcyr` (CYRIUS-2026-0042): 68 assertions over a fixture PKI in
+  `tests/data/name_constraints/` (a root, six constrained intermediates, 23 leaves, and a second
+  trailing-dot PKI: a root, three sub-CAs, nine leaves; the README there has the generators and
+  OpenSSL's verdict on each chain). On 3.13.13 four out-of-subtree leaves verified and every
+  critical-constraint intermediate failed to parse; on the first 3.13.14 cut six trailing-dot
+  verdicts were wrong.
 - New `x509_guard_page.tcyr` (Finding 20): the empty TBS and four truncated TBS shapes flush
   against a `PROT_NONE` page — SIGSEGV on 3.13.13.
 - New `x509_pathlen_integer.tcyr`: pathLen 0 / 127 parse; `ff`, `ff`×8 and `01 00`×7 are refused
   (all three parsed on the parent).
 - `agnosys.tcyr`: certpin on a `30 00` and a `30 02 30 00` PEM is Err (the parent aborted on the
   first).
-- New fuzz harness **`fuzz/fuzz_x509.fcyr`** (D1): 200,000 mutants of the fixtures and the
-  Finding-20 shapes, each in a buffer sized exactly to it, through every parser above; green plain
-  and under `cyrius fuzz --poison`. With the Finding-20 guard removed it aborts on the empty TBS
-  (the parent read past the buffer and exited 0).
+- `rsa.tcyr`: a PKCS#1 key whose SEQUENCE ends before e, an SPKI whose RSAPublicKey runs past its
+  BIT STRING, and an SPKI whose BIT STRING lies past the SPKI SEQUENCE are refused (all three
+  parsed on the first 3.13.14 cut).
+- New fuzz harness **`fuzz/fuzz_x509.fcyr`** (D1): 200,000 mutants of the fixtures, the
+  Finding-20 shapes and RSA public keys, each in a buffer sized exactly to it, through every
+  parser above (`rsa_pubkey_from_der` included); green plain and under `cyrius fuzz --poison`.
+  With the Finding-20 guard removed it aborts on the empty TBS (the parent read past the buffer
+  and exited 0).
+- New `ecdsa_lane_alias.tcyr` (CYRIUS-2026-0040, the ECDSA half): the audit's probe shape — a
+  thread verifying a forged signature, 62 crypto threads retired, then a thread verifying a
+  genuine one — 1,000 P-256 and 200 P-384 genuine verifies all succeed, no forgery is accepted.
+  On the first 3.13.14 cut: 0 / 1,000 and 0 / 200 (the second thread shared the first's lane).
+  The audit's own probe (`v_ecdsa_alias`, 20,000 forged verifies beside a genuine-verify loop):
+  0 / 20,000 forged accepted, 0 / 19,999 genuine rejected (it rejected 20,023 / 20,023 before).
+- New `crypto_lane_exhaustion.tcyr` (CYRIUS-2026-0040): all 64 lanes held by open Poly1305 streams
+  (main + 63 workers); a 65th thread's `poly1305_init` is refused (-1) and its ECDSA verify of a
+  genuine signature refused (0); the lanes go back to the pool; a direct EC field call with no
+  lane free ends the process with 70 (in a forked child). On the first 3.13.14 cut: 6 failures —
+  the 65th thread was handed worker 1's lane and parked on its stream.
+- `cbank_main_lane.tcyr`, `concurrent_tls_handshake.tcyr` and `banking_concurrent.tcyr` assert
+  the pool (no lane held after a verify; retired threads hold none; the old wrap group replaced);
+  `rsa_lane_race.tcyr` and `chacha20poly1305_lane_race.tcyr` pin their shared lane with the
+  `_crypto_lane_alias` test hook (a pin can no longer share a lane).
 
 ## [3.13.13] - 2026-10-19
 

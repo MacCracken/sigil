@@ -5167,8 +5167,7 @@ fn _sigil_random_fill(out, n): i64 {
 # Distinct concurrent banks ⇒ disjoint memory ⇒ no data race — with
 # NO signature changes, NO caller changes, and NO cross-function
 # offset map. Each function still owns its own array; a worker simply
-# writes a different lane of it. Collisions are impossible by
-# construction (every lane is owned by exactly one live thread).
+# writes a different lane of it.
 #
 # This is deliberately cheaper and far lower-risk than threading a
 # caller-provided scratch pointer through every `fp_mul` / `ge_add` /
@@ -5176,12 +5175,41 @@ fn _sigil_random_fill(out, n): i64 {
 # before cyrius shipped thread-local storage): no signature churn, and
 # the bank arithmetic is local and self-evidently collision-free.
 #
+# ⛔ 3.13.14 — A LANE IS HELD WHILE IT IS USED, BY ONE THREAD (CYRIUS-2026-0040)
+# -----------------------------------------------------------------------------
+# Through 3.13.13 a thread's first `cbank()` drew a lane from a counter that was never
+# decremented, `(n % 63) + 1`: the 64th crypto-touching thread of a process got the 1st one's
+# lane whether or not the 62 between them were still alive, and two live threads on one lane
+# overwrote each other's module-global lane state (ChaCha20-Poly1305 accepted forged records;
+# ECDSA rejected every genuine signature). The "owned by exactly one live thread" this header
+# claimed held only for a process's first 63 threads.
+#
+# Now `_crypto_lane_busy` records which lanes are taken, and a lane is taken (CAS) only while a
+# thread uses it:
+#   - SCOPED: `crypto_lane_enter()` takes a free lane for the calling thread (or re-enters the one
+#     it holds) and `crypto_lane_leave()` gives it back when the outermost scope closes. The
+#     entry points that reach module-global lane state are scoped: ECDSA P-256 / P-384 verify,
+#     `pt_is_on_curve` / `pt_p384_is_on_curve`, `pt_to_affine` / `pt384_to_affine`, and the
+#     handle-less Poly1305 stream (held from init to finalize). With no lane free they REFUSE
+#     (verify 0, the on-curve checks 0, `poly1305_init` -1) — never a shared lane.
+#   - STICKY: the module-global state reads its lane through `_crypto_lane()`. Reached outside
+#     any scope (a direct call into the variable-time EC field / point arithmetic), it takes a
+#     lane for the rest of the thread's life; with none free it ends the process (exit 70), the
+#     only refusal a void arithmetic call has. Scope such calls with crypto_lane_enter / _leave.
+#   - Everything else — hashing, HMAC / HKDF, AES-GCM, ChaCha20, Ed25519, X25519, BLAKE2b,
+#     Argon2 — indexes FUNCTION-SCOPE arrays, which are per-call stack storage since cyrius
+#     6.3.15 (the build warns if one ever goes static): any lane is correct there, so `cbank()`
+#     takes nothing and answers the lane the thread holds, or 0.
+# So no two live threads ever hold one lane (`_crypto_lane_alias`, a test hook, is the one
+# deliberate exception). A thread that retires while holding a lane — a sticky lane, or a
+# Poly1305 stream it never finished — keeps it out of the pool: a refusal later, never sharing.
+#
 # TLS LIFECYCLE
 # -------------
 # Worker threads spawned via `thread_create` get a zeroed 4 KB TLS
 # block installed automatically by CLONE_SETTLS (cyrius lib/thread.cyr),
-# so they need no init — their slot reads 0 until `crypto_bank_set`
-# overwrites it. The MAIN thread has no TLS block until one is
+# so they need no init — their slot reads 0 (no lane) until they take
+# one. The MAIN thread has no TLS block until one is
 # installed, so `cbank()` self-installs one on first use (and the
 # batch path pre-warms it on the main thread before fan-out). Since
 # 3.13.6 only a thread that HAS no block gets one installed, whichever
@@ -5196,27 +5224,24 @@ fn _sigil_random_fill(out, n): i64 {
 include "lib/sys.cyr"
 
 # Number of concurrent crypto-scratch lanes. MUST be a power of two
-# (the `cbank()` mask relies on it). Bank 0 is reserved for the
-# main/serial path; banks 1..SIGIL_CRYPTO_BANKS-1 are handed to
-# concurrent worker threads. 64 covers a 63-worker TLS termination
-# pool (one worker per core on any realistic host) plus the main
-# thread; widening only costs banked-array static scratch (each
-# banked `var X[N]` is sized N*SIGIL_CRYPTO_BANKS bytes).
+# (the `cbank()` mask relies on it). Since 3.13.14 every lane is in one
+# pool, taken while a thread uses it (see the header): 64 lane-scoped
+# operations can run at once, and a 65th is refused until one finishes.
+# Widening only costs banked scratch (each banked buffer is sized
+# N*SIGIL_CRYPTO_BANKS bytes).
 #
 # 3.9.6 — concurrent-TLS-handshake fix: bumped 8 -> 64 and made
-# `cbank()` AUTO-ASSIGN a private lane per thread (see below). Before
-# 3.9.6 the only caller that ever set a non-zero bank was the
-# batch-verify path (`crypto_bank_set`); every other concurrent caller
-# — notably cyrius `tls_native` / sandhi TLS worker threads — collided
-# on bank 0, racing the banked scratch (the concurrent-TLS-handshake
-# crash). Auto-assignment removes the need for any per-worker
-# cooperation: a worker's first `cbank()` claims the next free lane.
-# See docs/development/issues/2026-06-28-concurrent-tls-handshake-
-# global-scratch-race.md and ADR 0007.
+# `cbank()` auto-assign a lane per thread. Before 3.9.6 the only caller
+# that ever set a non-zero bank was the batch-verify path
+# (`crypto_bank_set`); every other concurrent caller — notably cyrius
+# `tls_native` / sandhi TLS worker threads — collided on bank 0. See
+# docs/development/issues/2026-06-28-concurrent-tls-handshake-
+# global-scratch-race.md and ADR 0007; 3.13.14 replaced the per-thread
+# assignment, which wrapped, with the pool.
 var SIGIL_CRYPTO_BANKS = 64;
 var _SIGIL_CBANK_MASK = 63;     # SIGIL_CRYPTO_BANKS - 1
-# thread-local slot (cyrius thread_local_get/set namespace). Holds (bank+1):
-# 0 = unassigned, v = bank (v-1).
+# thread-local slot (cyrius thread_local_get/set namespace). 0 = the thread holds no lane; else
+# bits 0-7 = lane + 1, bits 8-39 = open scopes (crypto_lane_enter), bit 40 = sticky (3.13.14).
 #
 # 3.9.9 (2026-07-01) hand-patched a shared-namespace collision by MOVING this
 # from slot 0 -> 8: in a server linking BOTH sigil + patra (a TLS pool serving a
@@ -5235,12 +5260,18 @@ var _SIGIL_CBANK_MASK = 63;     # SIGIL_CRYPTO_BANKS - 1
 var _SIGIL_CBANK_SLOT = 0 - 1;
 var _sigil_slot_gate = 0;       # CAS gate: the slot is allocated exactly once
 var _crypto_tls_inited = 0;     # 0 / 1 installing / 2 main's block is installed (_sigil_once_*)
-var _crypto_next_bank = 0;      # atomic counter; auto-assigned worker
-# threads draw lanes 1..BANKS-1 from it.
-# Sticky lane-exhaustion flag (3.12.9). Set once the counter above wraps
-# past the lane count, i.e. once at least two threads share a lane. Never
-# cleared. Read it with `crypto_banks_exhausted()`.
+# The lane pool (3.13.14). Per lane (8 B each — a top-level var[N] is N i64 slots): 1 while a
+# thread holds it, 0 = free. Taken by CAS, given back by `_crypto_lane_release`.
+var _crypto_lane_busy[64];      # SIGIL_CRYPTO_BANKS
+var _crypto_lane_hint = 0;      # where the next claim starts looking (spreads claims over the pool)
+var _crypto_lanes_held = 0;     # lanes held right now (crypto_banks_claimed)
+# Sticky exhaustion flag: set the first time a lane request finds the pool empty and is refused
+# (3.13.14; through 3.13.13, the first time the lane counter wrapped). Never cleared. Read it with
+# `crypto_banks_exhausted()`.
 var _crypto_banks_overflowed = 0;
+var _CL_DEPTH_ONE = 256;            # one open scope in the slot word (bits 8-39)
+var _CL_DEPTH_MASK = 0xFFFFFFFF00;
+var _CL_STICKY = 0x10000000000;     # bit 40: held for the rest of the thread's life
 
 # Claim sigil's one thread-local slot from the cyrius allocator, exactly once,
 # at runtime. Runtime (not a load-time initializer) so thread_local's base
@@ -5325,9 +5356,7 @@ fn _sigil_tp_base(): i64 {
 # registry (arm64) or the gs base (x86), and the main thread's are a process-global array that
 # lookup falls back to; Windows gives each thread a block on its first TlsGetValue; agnos and cx
 # run one thread over a process-global array. (Until 3.13.11 this said macOS keeps every slot
-# process-global, which stopped being true for its workers at cyrius 6.5.44 / 6.6.19.) What
-# still differs off Linux is which thread takes bank 0: the first to call, not necessarily main,
-# which then draws a lane from the counter like a worker. 3.14.0 retires the banks altogether.
+# process-global, which stopped being true for its workers at cyrius 6.5.44 / 6.6.19.)
 fn _crypto_needs_block(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     var tp = _sigil_tp_base();
@@ -5341,19 +5370,20 @@ fn _crypto_needs_block(): i64 {
     return 1;
 }
 
-# Install a thread-local block on the main thread and claim bank 0 for it, so `cbank()` is
-# well-defined on the serial path. Idempotent and thread-safe. Returns 0.
+# Install a thread-local block on the main thread, so the lane slot is readable on the serial
+# path. Idempotent and thread-safe. Returns 0. (Through 3.13.13 it also gave main lane 0 for life;
+# since 3.13.14 main takes lanes from the pool like any thread.)
 #
 # ⛔ 3.13.6 — ONLY A THREAD THAT HAS NO BLOCK GETS ONE. This used to run on whichever thread made
 # the process's first crypto call. When that was a worker, it replaced the worker's own
-# CLONE_SETTLS block (wiping every other library's slots on it) and gave the worker bank 0 — while
-# the main thread never got a block at all, so its first crypto call read thread-local storage
-# through a null thread pointer: SIGSEGV (cyrius issue 2026-09-30-tls-first-use-thread-race,
-# scenario C). It also replaced a block the PROGRAM had installed on the main thread itself. Now a
-# thread that has a block is left alone and draws a lane in `cbank()`; only a thread with none —
-# on Linux, only ever the main thread — installs one and takes bank 0. Residual: on an x86 kernel
-# without FSGSBASE (before Linux 5.9), where the thread pointer cannot be read, the main thread
-# still installs a block whether or not it already had one, as every release before 3.13.6 did.
+# CLONE_SETTLS block (wiping every other library's slots on it) — while the main thread never got
+# a block at all, so its first crypto call read thread-local storage through a null thread
+# pointer: SIGSEGV (cyrius issue 2026-09-30-tls-first-use-thread-race, scenario C). It also
+# replaced a block the PROGRAM had installed on the main thread itself. Now a thread that has a
+# block is left alone; only a thread with none — on Linux, only ever the main thread — installs
+# one. Residual: on an x86 kernel without FSGSBASE (before Linux 5.9), where the thread pointer
+# cannot be read, the main thread still installs a block whether or not it already had one, as
+# every release before 3.13.6 did.
 #
 # MULTI-THREADED CONSUMERS: no longer needed for correctness, still worth calling once on the
 # MAIN thread before spawning crypto workers. Until the main thread's block exists, every
@@ -5365,34 +5395,13 @@ fn crypto_tls_main_init(): i64 {
     if (_sigil_once_claim(&_crypto_tls_inited) == 0) { return 0; }
     thread_local_init();
     _sigil_ensure_slot();
-    # Claim bank 0 for this (main) thread: slot = bank0 encoded = 1.
-    thread_local_set(_SIGIL_CBANK_SLOT, 1);
     _sigil_once_publish(&_crypto_tls_inited);
     return 0;
 }
 
-# Explicitly assign the calling thread a bank index (legacy / batch
-# path). Bank must be in 0 .. SIGIL_CRYPTO_BANKS-1. Stored as (bank+1)
-# so a fresh (unassigned) slot reads 0. Most callers no longer need
-# this — `cbank()` auto-assigns — but the batch-verify path keeps using
-# it for deterministic lane fan-out. Returns 0.
-fn crypto_bank_set(bank): i64 {
-    _sigil_ensure_slot();
-    thread_local_set(_SIGIL_CBANK_SLOT, bank + 1);
-    return 0;
-}
-
-# Bank (lane) index for the calling thread. Bank 0 on the main/serial
-# path; a distinct 1..BANKS-1 lane on each concurrent worker. On a
-# thread whose slot is still unassigned (a fresh worker that never
-# called crypto_bank_set), the FIRST call atomically claims the next
-# lane from `_crypto_next_bank` (cycled into 1..BANKS-1 so bank 0 stays
-# the exclusive main lane) and pins it in the thread-local slot for the
-# life of the thread. This is what makes concurrent callers (TLS
-# handshake workers) race-free with zero per-worker cooperation. The
-# mask guarantees the result is always a valid lane index (defence in
-# depth).
-fn cbank(): i64 {
+# The calling thread's lane slot word (0 = it holds no lane; layout at _SIGIL_CBANK_SLOT),
+# installing the main thread's block first if this thread has none.
+fn _crypto_slot_get(): i64 {
     # Until the main thread's block exists (state 2), ask whether THIS thread needs one (3.13.6):
     # one thread-pointer read, which a worker always answers "has one" — so a process whose main
     # thread never does crypto pays that read per call, not the call chain behind it. A plain load
@@ -5401,75 +5410,143 @@ fn cbank(): i64 {
         if (_sigil_tp_base() <= 0) { crypto_tls_main_init(); }
     }
     _sigil_ensure_slot();
-    var raw = thread_local_get(_SIGIL_CBANK_SLOT);
-    if (raw == 0) {
-        # Unassigned thread: claim the next lane. atomic_fetch_add
-        # returns the prior counter value (0,1,2,...); map it onto
-        # 1..BANKS-1 so we never alias the main thread's bank 0.
-        var n = atomic_fetch_add(&_crypto_next_bank, 1);
-        # 3.12.9: raise the sticky exhaustion flag the first time the
-        # counter reaches the lane count, i.e. on the thread that gets the
-        # first ALIASED lane. `n` is the pre-increment value, so lanes are
-        # unique for n in 0..BANKS-2 and `n >= BANKS-1` is exactly the wrap.
-        # Monotonic 0 -> 1, so a plain store is enough (no CAS): every racing
-        # writer stores the same value, and no path ever clears it.
-        if (n >= SIGIL_CRYPTO_BANKS - 1) { _crypto_banks_overflowed = 1; }
-        var bank = (n % (SIGIL_CRYPTO_BANKS - 1)) + 1;
-        thread_local_set(_SIGIL_CBANK_SLOT, bank + 1);
-        return bank & _SIGIL_CBANK_MASK;
-    }
-    return (raw - 1) & _SIGIL_CBANK_MASK;
+    return thread_local_get(_SIGIL_CBANK_SLOT);
 }
 
-# 1 once this process has handed out more crypto lanes than it has
-# (> SIGIL_CRYPTO_BANKS-1 = 63 lifetime crypto-touching threads), meaning
-# at least two threads now share a lane; 0 otherwise. Sticky and monotonic
-# — it is never cleared, because a lane, once aliased, stays aliased for
-# the life of both threads.
+# Take a free lane from the pool for the caller: the lane (0..SIGIL_CRYPTO_BANKS-1), or -1 when
+# every lane is held (and the exhaustion flag goes up). The CAS is acquire-release, so the lane's
+# previous holder's last writes are behind us.
+fn _crypto_lane_claim(): i64 {
+    var start = atomic_fetch_add(&_crypto_lane_hint, 1);
+    var i = 0;
+    while (i < SIGIL_CRYPTO_BANKS) {
+        var lane = (start + i) & _SIGIL_CBANK_MASK;
+        var w = &_crypto_lane_busy + lane * 8;
+        if (atomic_load(w) == 0) {
+            if (atomic_cas(w, 0, 1) == 1) {
+                atomic_fetch_add(&_crypto_lanes_held, 1);
+                return lane;
+            }
+        }
+        i = i + 1;
+    }
+    _crypto_banks_overflowed = 1;   # monotonic 0 -> 1: racing writers store the same value
+    return 0 - 1;
+}
+
+# Give `lane` back to the pool. Every read and write the holder made on it lands first.
+fn _crypto_lane_release(lane): i64 {
+    atomic_fence();
+    atomic_fetch_add(&_crypto_lanes_held, 0 - 1);
+    atomic_store(&_crypto_lane_busy + lane * 8, 0);
+    return 0;
+}
+
+# Open a lane scope on the calling thread: re-enter the lane it already holds, or take a free one.
+# Returns the lane, or -1 when every lane is held — then nothing is held and the caller must
+# refuse its operation (and must NOT call crypto_lane_leave). Scopes nest; the lane goes back to
+# the pool when the outermost one closes, unless the thread holds it for life (sticky). Every
+# entry point that reaches module-global lane state opens one (3.13.14); a consumer that calls the
+# variable-time EC field / point arithmetic directly can wrap those calls in a scope so its thread
+# does not keep a lane for life.
+fn crypto_lane_enter(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw != 0) {
+        thread_local_set(_SIGIL_CBANK_SLOT, raw + _CL_DEPTH_ONE);
+        return ((raw & 255) - 1) & _SIGIL_CBANK_MASK;
+    }
+    var lane = _crypto_lane_claim();
+    if (lane < 0) { return 0 - 1; }
+    thread_local_set(_SIGIL_CBANK_SLOT, lane + 1 + _CL_DEPTH_ONE);
+    return lane;
+}
+
+# Close the innermost lane scope opened by crypto_lane_enter. Returns 0, or -1 when the thread has
+# no scope open (nothing changes).
+fn crypto_lane_leave(): i64 {
+    var raw = _crypto_slot_get();
+    if ((raw & _CL_DEPTH_MASK) == 0) { return 0 - 1; }
+    raw = raw - _CL_DEPTH_ONE;
+    if ((raw & (_CL_DEPTH_MASK | _CL_STICKY)) == 0) {
+        thread_local_set(_SIGIL_CBANK_SLOT, 0);
+        _crypto_lane_release((raw & 255) - 1);
+        return 0;
+    }
+    thread_local_set(_SIGIL_CBANK_SLOT, raw);
+    return 0;
+}
+
+# The lane the calling thread holds, or -1 when it holds none.
+fn _crypto_lane_held(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw == 0) { return 0 - 1; }
+    return ((raw & 255) - 1) & _SIGIL_CBANK_MASK;
+}
+
+# The lane for MODULE-GLOBAL lane state (the ECDSA verify scratch, the handle-less Poly1305
+# stream): the one the calling thread holds. Outside every scope it takes a free lane for the rest
+# of the thread's life (sticky); when none is free it ends the process — a direct call into the
+# void EC arithmetic has no other way to refuse, and a shared lane is never an option.
+fn _crypto_lane(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw != 0) { return ((raw & 255) - 1) & _SIGIL_CBANK_MASK; }
+    var lane = _crypto_lane_claim();
+    if (lane < 0) { _crypto_lane_refuse(); }
+    thread_local_set(_SIGIL_CBANK_SLOT, lane + 1 + _CL_STICKY);
+    return lane;
+}
+
+fn _crypto_lane_refuse(): i64 {
+    sys_write(2, "sigil: every crypto lane is held; refusing to share one (CYRIUS-2026-0040). ", 76);
+    sys_write(2, "Scope direct EC arithmetic with crypto_lane_enter() / crypto_lane_leave().\n", 75);
+    sys_exit_group(70);
+    return 0;
+}
+
+# TESTS ONLY. Make the calling thread use `bank` without taking it from the pool, for the rest of
+# its life — the shared lane every thread past the 63rd got through 3.13.13. The lane-race tests
+# use it to prove a path keeps no lane state at all. Returns 0.
+fn _crypto_lane_alias(bank): i64 {
+    _crypto_slot_get();
+    thread_local_set(_SIGIL_CBANK_SLOT, (bank & _SIGIL_CBANK_MASK) + 1 + _CL_STICKY);
+    return 0;
+}
+
+# Kept for its callers; since 3.13.14 it does nothing and returns 0. It used to pin the calling
+# thread to `bank` for life, which two threads could do to the same lane; lanes now come from the
+# pool while they are used, so a pin is neither needed nor honoured.
+fn crypto_bank_set(bank): i64 {
+    return 0;
+}
+
+# The lane the calling thread holds, or 0 when it holds none. For FUNCTION-SCOPE banked arrays
+# (per-call stack storage since cyrius 6.3.15), where any lane is correct: it takes nothing from
+# the pool. Module-global lane state uses `_crypto_lane()` (3.13.14). Through 3.13.13 this drew a
+# lane for the thread's life from a wrapping counter — CYRIUS-2026-0040. The mask keeps the
+# result a valid lane index (defence in depth).
+fn cbank(): i64 {
+    var raw = _crypto_slot_get();
+    if (raw == 0) { return 0; }
+    return ((raw & 255) - 1) & _SIGIL_CBANK_MASK;
+}
+
+# 1 once a lane request has found every lane held and been refused; 0 otherwise. Sticky — never
+# cleared. A 1 means the process has run SIGIL_CRYPTO_BANKS lane-scoped operations at once (or
+# threads retired holding lanes: a sticky lane, an unfinished handle-less Poly1305 stream); the
+# requests that met it were refused, never given a shared lane.
 #
-# WHY THIS EXISTS. `_crypto_next_bank` has no decrement anywhere: a lane is
-# claimed on a thread's first `cbank()` and held for that thread's life, so
-# the bound is 63 *lifetime* crypto-touching threads, not 63 concurrent
-# ones. A server that creates and retires workers crosses it while never
-# running more than a handful of operations at once — silently. That
-# silence is what the 2026-08-08 forged-signature issue asked to end:
-# "at minimum, `cbank()` should fail closed rather than silently aliasing
-# past lane 63: a consumer cannot currently detect that it has crossed the
-# line." This is the detection half.
-#
-# SCOPE — read this before treating a 1 as harmless. Two threads sharing a
-# lane share every module-global banked buffer, and those buffers end each
-# call with a per-lane wipe: a sibling's wipe can zero the state under an
-# in-flight computation, whose result is then a function of public data
-# alone — attacker-predictable, not noise. Through 3.13.13 this comment
-# called aliasing "fail-closed noise rather than a forged acceptance"; it
-# was not. The streaming Poly1305 state was such a buffer, and on a shared
-# lane ChaCha20-Poly1305 accepted forged records carrying an all-zero tag
-# (CYRIUS-2026-0040, fixed 3.13.14: the AEAD's Poly1305 state is now on the
-# caller's stack). A banked FUNCTION-SCOPE array (`var X[N * 64]` inside a
-# fn — hashing, HMAC / HKDF, AES-GCM, ChaCha20, Ed25519, X25519, BLAKE2b,
-# Argon2) is per call since cyrius 6.3.15 (CLAUDE.md quirk #1), so lane
-# sharing cannot reach it; the asymmetric stack (RSA, PSS, bignum) uses no
-# lane at all (3.12.9). What still keeps MODULE-GLOBAL per-lane state: the
-# ECDSA P-256 / P-384 verify scratch, measured failing closed on a shared
-# lane (valid signatures rejected, no forgery accepted), and the
-# handle-less poly1305_init / _update / _finalize trio, which holds its
-# lane for the whole stream since 3.13.14. 3.14.0 retires the lanes. Treat a
-# 1 as "this deployment has outgrown the lane pool": cap or reuse the
-# workers until then.
-#
-# Suggested consumer use: poll once at steady state (or after spawning the
-# worker pool) and, if it reads 1, either cap the pool below 63 lifetime
-# crypto threads, reuse workers instead of retiring them, or serialise.
+# Through 3.13.13 a 1 meant something worse: the lane counter had wrapped past 63 LIFETIME
+# crypto-touching threads, so two threads shared a lane, and with it every module-global lane
+# buffer — the streaming Poly1305 state (ChaCha20-Poly1305 accepted forged records) and the ECDSA
+# verify scratch (genuine signatures rejected). CYRIUS-2026-0040, fixed 3.13.14 by the pool.
 fn crypto_banks_exhausted(): i64 {
     return _crypto_banks_overflowed;
 }
 
-# Lanes handed out so far (the raw monotonic counter). Diagnostic only —
-# a consumer sizing a worker pool can read this to see how close it is to
-# `SIGIL_CRYPTO_BANKS - 1` before `crypto_banks_exhausted()` ever trips.
+# Lanes held right now (scoped and sticky). Diagnostic only. (Through 3.13.13: lanes handed out
+# so far, a counter that never went down.)
 fn crypto_banks_claimed(): i64 {
-    return _crypto_next_bank;
+    return atomic_load(&_crypto_lanes_held);
 }
 
 # ================================================================
@@ -8988,14 +9065,17 @@ fn poly1305_finalize_into(st, out): i64 {
 # The handle-less streaming API — poly1305_init / _update / _finalize
 # ================================================================
 # Kept for the callers of the 3.9.7 API. It has no state argument, so the
-# state lives in a per-lane slot of `_p1305_state`. Lanes are shared once
-# 64 lifetime crypto threads have run (or two threads pin one with
-# crypto_bank_set), so since 3.13.14 a stream HOLDS its lane from init to
-# finalize: `_p1305_owner` names the thread that owns each lane's state,
-# a second thread's init waits until the owner's finalize releases it, and
-# update / finalize from a thread that does not own the lane touch nothing.
-# A thread is named by a process-unique id in its own thread-local slot,
-# never by its lane (the lane is exactly what two threads can share).
+# state lives in a per-lane slot of `_p1305_state`, and a stream HOLDS a
+# lane from init to finalize: init opens a lane scope (crypto_lane_enter;
+# with no lane free it is refused and holds nothing) and finalize closes it
+# (3.13.14). No other live thread can hold that lane meanwhile. Through
+# 3.13.13 lanes wrapped, two threads could share one, and a sibling's
+# finalize zeroed the state under an in-flight stream (CYRIUS-2026-0040).
+# `_p1305_owner` still names the thread whose stream occupies each lane's
+# state — by a process-unique id in its own thread-local slot, never by its
+# lane — so update / finalize from a thread with no stream open touch
+# nothing, and the lane-race test's deliberately shared lane stays correct.
+# A thread that never finishes its stream keeps its lane out of the pool.
 # New code should own its state instead: `poly1305_init_into`.
 var _p1305_state[10752];   # 168 * SIGIL_CRYPTO_BANKS (64)
 var _p1305_owner[64];      # per lane: the owning thread's _p1305_self_id(), 0 = free
@@ -9018,10 +9098,11 @@ fn _p1305_self_id(): i64 {
     return id;
 }
 
-# Take the calling thread's lane for a stream: spin until the lane is free
-# (or already ours), then own it. Returns the lane's state base.
+# Occupy the state of the lane the calling thread holds (it has opened a
+# lane scope): spin until no other stream occupies it — only ever on the
+# test hook's shared lane — then own it. Returns the lane's state base.
 fn _p1305_lane_take(): i64 {
-    var bk = cbank();
+    var bk = _crypto_lane_held();
     var me = _p1305_self_id();
     var own = &_p1305_owner + bk * 8;
     var held = 0;
@@ -9035,18 +9116,25 @@ fn _p1305_lane_take(): i64 {
     return &_p1305_state + bk * 168;
 }
 
-# The calling thread's lane state if this thread owns it, else 0.
+# The calling thread's stream state if it has a stream open, else 0.
 fn _p1305_lane_owned(): i64 {
-    var bk = cbank();
+    var bk = _crypto_lane_held();
+    if (bk < 0) { return 0; }
     if (atomic_load(&_p1305_owner + bk * 8) != _p1305_self_id()) { return 0; }
     return &_p1305_state + bk * 168;
 }
 
-# Start a stream on the calling thread's lane (the handle-less form of
-# poly1305_init_into); waits while another thread's stream holds the lane.
-# `key` is the 32-byte one-time key. Returns 0.
+# Start a stream on a lane of the calling thread's own (the handle-less form
+# of poly1305_init_into); a stream already open on this thread restarts.
+# `key` is the 32-byte one-time key. Returns 0, or -1 (refused, nothing
+# held) when every crypto lane is in use.
 fn poly1305_init(key): i64 {
-    return poly1305_init_into(_p1305_lane_take(), key);
+    var st = _p1305_lane_owned();
+    if (st == 0) {
+        if (crypto_lane_enter() < 0) { return 0 - 1; }
+        st = _p1305_lane_take();
+    }
+    return poly1305_init_into(st, key);
 }
 
 # Absorb `len` bytes at `ptr` into the calling thread's stream. Returns 0,
@@ -9058,8 +9146,8 @@ fn poly1305_update(ptr, len): i64 {
 }
 
 # Finish the calling thread's stream: write the 16-byte tag to `out`, wipe
-# the lane state and release the lane. Returns 0, or -1 with `out` zeroed
-# when this thread has no stream open.
+# the lane state and give the lane back. Returns 0, or -1 with `out`
+# zeroed when this thread has no stream open.
 fn poly1305_finalize(out): i64 {
     var st = _p1305_lane_owned();
     if (st == 0) {
@@ -9067,7 +9155,8 @@ fn poly1305_finalize(out): i64 {
         return 0 - 1;
     }
     poly1305_finalize_into(st, out);
-    atomic_store(&_p1305_owner + cbank() * 8, 0);
+    atomic_store(&_p1305_owner + _crypto_lane_held() * 8, 0);
+    crypto_lane_leave();
     return 0;
 }
 
@@ -13909,7 +13998,7 @@ fn _p256_long_div_reduce(R, lo): i64 {
 fn _p256_reduce_longdiv(out, val): i64 {
     _p256_init();
     if (_p256_R == 0) { _sigil_lazy_scratch(&_p256_R, 32 * SIGIL_CRYPTO_BANKS); }
-    var _p256_Rb = _p256_R + cbank() * 32;
+    var _p256_Rb = _p256_R + _crypto_lane() * 32;
 
     # Initialise R = high half of val, pre-reduce if R >= p.
     store64(_p256_Rb + 0, load64(val + 32));
@@ -13969,7 +14058,7 @@ fn _p256_sol_red1(t): i64 {
 fn _p256_solinas_reduce(out, val): i64 {
     _p256_init();
     if (_p256_sol_t == 0) { _sigil_lazy_scratch(&_p256_sol_t, 32 * SIGIL_CRYPTO_BANKS); }
-    var T = _p256_sol_t + cbank() * 32;
+    var T = _p256_sol_t + _crypto_lane() * 32;
 
     var c0 = _p256_wd(val, 0);   var c1 = _p256_wd(val, 1);
     var c2 = _p256_wd(val, 2);   var c3 = _p256_wd(val, 3);
@@ -14062,7 +14151,7 @@ fn fp_p256_neg(r, a): i64 {
 # r = (a * b) mod p
 fn fp_p256_mul(r, a, b): i64 {
     _p256_init();
-    var _p256_prodb = _p256_prod + cbank() * 64;
+    var _p256_prodb = _p256_prod + _crypto_lane() * 64;
     u256_mul_full(_p256_prodb, a, b);
     p256_reduce(r, _p256_prodb);
     return 0;
@@ -14107,9 +14196,9 @@ fn _onc_init(): i64 {
 
 # Returns 1 if affine (x, y) (32-byte LE-limb u256 buffers) is a valid P-256 point: both
 # coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
-fn pt_is_on_curve(x, y): i64 {
+fn _pt_is_on_curve_on_lane(x, y): i64 {
     _onc_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _onc_lhsb = _onc_lhs + bk * 32;
     var _onc_rhsb = _onc_rhs + bk * 32;
     var _onc_tmpb = _onc_tmp + bk * 32;
@@ -14132,6 +14221,15 @@ fn pt_is_on_curve(x, y): i64 {
     fp_p256_add(_onc_rhsb, _onc_rhsb, _p256_b);
     if (u256_eq(_onc_lhsb, _onc_rhsb) == 1) { return 1; }
     return 0;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn pt_is_on_curve(x, y): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _pt_is_on_curve_on_lane(x, y);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ================================================================
@@ -14170,7 +14268,7 @@ fn _p256_inv_init(): i64 {
 # hot path anymore. If a == 0 the result is 0 (caller gates on s != 0).
 fn _fp_p256_inv_generic(r, a): i64 {
     _p256_inv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256_inv_tmpb  = _p256_inv_tmp + bk * 32;
     var _p256_inv_resb  = _p256_inv_res + bk * 32;
     var _p256_inv_baseb = _p256_inv_base + bk * 32;
@@ -14249,7 +14347,7 @@ fn _fp_p256_sq_n(buf, n): i64 {
 # r = a^(-1) mod p via the fixed addition chain. a == 0 → 0.
 fn fp_p256_inv(r, a): i64 {
     _p256fi_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256fi_t1b  = _p256fi_t1  + bk * 32;
     var _p256fi_t2b  = _p256fi_t2  + bk * 32;
     var _p256fi_t3b  = _p256fi_t3  + bk * 32;
@@ -14335,7 +14433,7 @@ fn _p256_long_div_reduce_n(R, lo): i64 {
 fn n_reduce(out, val): i64 {
     _p256_init();
     if (_p256_n_R == 0) { _sigil_lazy_scratch(&_p256_n_R, 32 * SIGIL_CRYPTO_BANKS); }
-    var _p256_n_Rb = _p256_n_R + cbank() * 32;
+    var _p256_n_Rb = _p256_n_R + _crypto_lane() * 32;
     store64(_p256_n_Rb + 0, load64(val + 32));
     store64(_p256_n_Rb + 8, load64(val + 40));
     store64(_p256_n_Rb + 16, load64(val + 48));
@@ -14362,7 +14460,7 @@ var _p256_n_prod = 0;
 fn fn_p256_mul(r, a, b): i64 {
     _p256_init();
     if (_p256_n_prod == 0) { _sigil_lazy_scratch(&_p256_n_prod, 64 * SIGIL_CRYPTO_BANKS); }
-    var _p256_n_prodb = _p256_n_prod + cbank() * 64;
+    var _p256_n_prodb = _p256_n_prod + _crypto_lane() * 64;
     u256_mul_full(_p256_n_prodb, a, b);
     n_reduce(r, _p256_n_prodb);
     return 0;
@@ -14395,7 +14493,7 @@ fn _p256_ninv_init(): i64 {
 # real win on this path.
 fn _fn_p256_inv_generic(r, a): i64 {
     _p256_ninv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256_ninv_tmpb  = _p256_ninv_tmp  + bk * 32;
     var _p256_ninv_resb  = _p256_ninv_res  + bk * 32;
     var _p256_ninv_baseb = _p256_ninv_base + bk * 32;
@@ -14457,7 +14555,7 @@ fn _p256si_init(): i64 {
 # scratch; schedule set by the public exponent n-2). a == 0 gives 0; r may alias a.
 fn fn_p256_inv(r, a): i64 {
     _p256si_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p256si_tblb = _p256si_tbl + bk * 512;
     var _p256si_accb = _p256si_acc + bk * 32;
     # table[1] = a; table[i] = table[i-1] * a  (i = 2..15)
@@ -14571,12 +14669,12 @@ var _pt_aff_zinv3 = 0;
 
 # out_x = X/Z^2, out_y = Y/Z^3 (32-byte LE-limb buffers) via one fp_p256_inv. Returns 1, or 0
 # with out_x/out_y untouched if `p` is the point at infinity.
-fn pt_to_affine(out_x, out_y, p): i64 {
+fn _pt_to_affine_on_lane(out_x, out_y, p): i64 {
     if (pt_is_infinity(p) == 1) { return 0; }
     if (_pt_aff_zinv  == 0) { _sigil_lazy_scratch(&_pt_aff_zinv, 32 * SIGIL_CRYPTO_BANKS); }
     if (_pt_aff_zinv2 == 0) { _sigil_lazy_scratch(&_pt_aff_zinv2, 32 * SIGIL_CRYPTO_BANKS); }
     if (_pt_aff_zinv3 == 0) { _sigil_lazy_scratch(&_pt_aff_zinv3, 32 * SIGIL_CRYPTO_BANKS); }
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pt_aff_zinvb  = _pt_aff_zinv  + bk * 32;
     var _pt_aff_zinv2b = _pt_aff_zinv2 + bk * 32;
     var _pt_aff_zinv3b = _pt_aff_zinv3 + bk * 32;
@@ -14587,6 +14685,16 @@ fn pt_to_affine(out_x, out_y, p): i64 {
     fp_p256_mul(out_x, _pt_x(p), _pt_aff_zinv2b);
     fp_p256_mul(out_y, _pt_y(p), _pt_aff_zinv3b);
     return 1;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0,
+# out_x / out_y untouched.
+fn pt_to_affine(out_x, out_y, p): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _pt_to_affine_on_lane(out_x, out_y, p);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ----------------------------------------------------------------
@@ -14634,7 +14742,7 @@ fn pt_double(out, p): i64 {
     _p256_init();
     _ptd_init();
     if (pt_is_infinity(p) == 1) { pt_set_infinity(out); return 0; }
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ptd_deltab = _ptd_delta + bk * 32;
     var _ptd_gammab = _ptd_gamma + bk * 32;
     var _ptd_betab  = _ptd_beta  + bk * 32;
@@ -14759,7 +14867,7 @@ fn pt_add(out, p, q): i64 {
     if (pt_is_infinity(p) == 1) { pt_copy(out, q); return 0; }
     if (pt_is_infinity(q) == 1) { pt_copy(out, p); return 0; }
 
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pta_z1z1b = _pta_z1z1 + bk * 32;
     var _pta_z2z2b = _pta_z2z2 + bk * 32;
     var _pta_u1b   = _pta_u1   + bk * 32;
@@ -14867,7 +14975,7 @@ fn pt_add_mixed(out, p, qx, qy): i64 {
         return 0;
     }
 
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pta_z1z1b = _pta_z1z1 + bk * 32;
     var _pta_u2b   = _pta_u2   + bk * 32;
     var _pta_s2b   = _pta_s2   + bk * 32;
@@ -14985,7 +15093,7 @@ fn _ptm_init(): i64 {
 fn _pt_ladder(out, k, top, P): i64 {
     _p256_init();
     _ptm_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ptm_r0b  = _ptm_r0  + bk * 96;
     var _ptm_r1b  = _ptm_r1  + bk * 96;
     var _ptm_sumb = _ptm_sum + bk * 96;
@@ -15164,7 +15272,7 @@ fn _ecq_init(): i64 {
 fn p256_scalarmul_var(out, k, qx, qy): i64 {
     _p256_init();
     _ecq_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ecq_tabb  = _ecq_tab  + bk * 1536;
     var _ecq_affb  = _ecq_aff  + bk * 1024;
     var _ecq_accb  = _ecq_acc  + bk * 96;
@@ -15298,11 +15406,20 @@ fn _ecv_init(): i64 {
 # Public entry. Returns 1 on valid, 0 on invalid. Hashes msg with
 # SHA-256 internally, then defers to the digest-taking core. The 4-arg
 # signature is preserved byte-for-byte for the sgx/tdx/snp/dist callers.
-fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
+fn _ecdsa_p256_verify_on_lane(pk, msg, msg_len, sig): i64 {
     _ecv_init();
-    var _ecv_digestb = _ecv_digest + cbank() * 32;
+    var _ecv_digestb = _ecv_digest + _crypto_lane() * 32;
     sha256(msg, msg_len, _ecv_digestb);
     return _ecdsa_p256_verify_digest(pk, _ecv_digestb, 32, sig);
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _ecdsa_p256_verify_on_lane(pk, msg, msg_len, sig);
+    crypto_lane_leave();
+    return rc;
 }
 
 # Digest-taking core. Verifies a P-256 signature against a PRECOMPUTED
@@ -15315,9 +15432,9 @@ fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
 # e.g. the top 32 of a 48-byte SHA-384 digest); a shorter digest is used
 # whole, left-zero-padded. e is then reduced mod n with a single
 # conditional subtract (e < 2^256 < 2n, so one subtract is exact).
-fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
+fn _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
     _ecv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ecv_eb        = _ecv_e        + bk * 32;
     var _ecv_rb        = _ecv_r        + bk * 32;
     var _ecv_sb        = _ecv_s        + bk * 32;
@@ -15387,6 +15504,15 @@ fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
     fn_p256_reduce256(_ecv_Rx_modnb, _ecv_Rxb);
     if (u256_eq(_ecv_Rx_modnb, _ecv_rb) == 1) { return 1; }
     return 0;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ================================================================
@@ -15763,7 +15889,7 @@ var _p384_m64 = 0;
 fn u384_mul_full(out, a, b): i64 {
     memset(out, 0, 96);
     if (_p384_m64 == 0) { _sigil_lazy_scratch(&_p384_m64, 16 * SIGIL_CRYPTO_BANKS); }
-    var m64b = _p384_m64 + cbank() * 16;
+    var m64b = _p384_m64 + _crypto_lane() * 16;
     var sbit = 1 << 63;
     var i = 0;
     while (i < 6) {
@@ -15923,7 +16049,7 @@ fn _p384_long_div_reduce(R, lo): i64 {
 fn _p384_reduce_longdiv(out, val): i64 {
     _p384_init();
     if (_p384_R == 0) { _sigil_lazy_scratch(&_p384_R, 48 * SIGIL_CRYPTO_BANKS); }
-    var _p384_Rb = _p384_R + cbank() * 48;
+    var _p384_Rb = _p384_R + _crypto_lane() * 48;
     # R = high half of val
     memcpy(_p384_Rb, val + 48, 48);
     if (u384_cmp(_p384_Rb, _p384_p) >= 0) { u384_sub(_p384_Rb, _p384_Rb, _p384_p); }
@@ -15978,7 +16104,7 @@ fn _p384_sol_red1(t): i64 {
 fn _p384_solinas_reduce(out, val): i64 {
     _p384_init();
     if (_p384_sol_t == 0) { _sigil_lazy_scratch(&_p384_sol_t, 48 * SIGIL_CRYPTO_BANKS); }
-    var T = _p384_sol_t + cbank() * 48;
+    var T = _p384_sol_t + _crypto_lane() * 48;
 
     var c0 = _p384_wd(val, 0);   var c1 = _p384_wd(val, 1);
     var c2 = _p384_wd(val, 2);   var c3 = _p384_wd(val, 3);
@@ -16082,7 +16208,7 @@ fn fp_p384_neg(r, a): i64 {
 # reduction. r may alias a and/or b (both are consumed before r is written).
 fn fp_p384_mul(r, a, b): i64 {
     _p384_init();
-    var _p384_prodb = _p384_prod + cbank() * 96;
+    var _p384_prodb = _p384_prod + _crypto_lane() * 96;
     u384_mul_full(_p384_prodb, a, b);
     p384_reduce(r, _p384_prodb);
     return 0;
@@ -16117,7 +16243,7 @@ fn _p384_inv_init(): i64 {
 # the multiply schedule does not depend on `a`. a == 0 gives 0; r may alias a.
 fn fp_p384_inv(r, a): i64 {
     _p384_inv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p384_inv_tmpb  = _p384_inv_tmp  + bk * 48;
     var _p384_inv_resb  = _p384_inv_res  + bk * 48;
     var _p384_inv_baseb = _p384_inv_base + bk * 48;
@@ -16171,7 +16297,7 @@ fn _p384_long_div_reduce_n(R, lo): i64 {
 fn n384_reduce(out, val): i64 {
     _p384_init();
     if (_p384_n_R == 0) { _sigil_lazy_scratch(&_p384_n_R, 48 * SIGIL_CRYPTO_BANKS); }
-    var _p384_n_Rb = _p384_n_R + cbank() * 48;
+    var _p384_n_Rb = _p384_n_R + _crypto_lane() * 48;
     memcpy(_p384_n_Rb, val + 48, 48);
     if (u384_cmp(_p384_n_Rb, _p384_n) >= 0) { u384_sub(_p384_n_Rb, _p384_n_Rb, _p384_n); }
     _p384_long_div_reduce_n(_p384_n_Rb, val);
@@ -16195,7 +16321,7 @@ var _p384_n_prod = 0;
 fn fn_p384_mul(r, a, b): i64 {
     _p384_init();
     if (_p384_n_prod == 0) { _sigil_lazy_scratch(&_p384_n_prod, 96 * SIGIL_CRYPTO_BANKS); }
-    var _p384_n_prodb = _p384_n_prod + cbank() * 96;
+    var _p384_n_prodb = _p384_n_prod + _crypto_lane() * 96;
     u384_mul_full(_p384_n_prodb, a, b);
     n384_reduce(r, _p384_n_prodb);
     return 0;
@@ -16225,7 +16351,7 @@ fn _p384_ninv_init(): i64 {
 # exponent n-2 (schedule independent of `a`). a == 0 gives 0; r may alias a.
 fn fn_p384_inv(r, a): i64 {
     _p384_ninv_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _p384_ninv_tmpb  = _p384_ninv_tmp  + bk * 48;
     var _p384_ninv_resb  = _p384_ninv_res  + bk * 48;
     var _p384_ninv_baseb = _p384_ninv_base + bk * 48;
@@ -16273,9 +16399,9 @@ fn _onc384_init(): i64 {
 
 # Returns 1 if affine (x, y) (48-byte LE-limb u384 buffers) is a valid P-384 point: both
 # coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
-fn pt_p384_is_on_curve(x, y): i64 {
+fn _pt_p384_is_on_curve_on_lane(x, y): i64 {
     _onc384_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _onc384_lhsb = _onc384_lhs + bk * 48;
     var _onc384_rhsb = _onc384_rhs + bk * 48;
     var _onc384_tmpb = _onc384_tmp + bk * 48;
@@ -16294,6 +16420,15 @@ fn pt_p384_is_on_curve(x, y): i64 {
     fp_p384_add(_onc384_rhsb, _onc384_rhsb, _p384_b);
     if (u384_eq(_onc384_lhsb, _onc384_rhsb) == 1) { return 1; }
     return 0;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn pt_p384_is_on_curve(x, y): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _pt_p384_is_on_curve_on_lane(x, y);
+    crypto_lane_leave();
+    return rc;
 }
 
 # ================================================================
@@ -16367,12 +16502,12 @@ var _pt384_aff_zinv3 = 0;
 
 # Jacobian -> affine: out_x = X/Z^2, out_y = Y/Z^3 (48-byte LE-limb buffers) via one
 # fp_p384_inv. Returns 1, or 0 with out_x/out_y untouched if `p` is the point at infinity.
-fn pt384_to_affine(out_x, out_y, p): i64 {
+fn _pt384_to_affine_on_lane(out_x, out_y, p): i64 {
     if (pt384_is_infinity(p) == 1) { return 0; }
     if (_pt384_aff_zinv  == 0) { _sigil_lazy_scratch(&_pt384_aff_zinv, 48 * SIGIL_CRYPTO_BANKS); }
     if (_pt384_aff_zinv2 == 0) { _sigil_lazy_scratch(&_pt384_aff_zinv2, 48 * SIGIL_CRYPTO_BANKS); }
     if (_pt384_aff_zinv3 == 0) { _sigil_lazy_scratch(&_pt384_aff_zinv3, 48 * SIGIL_CRYPTO_BANKS); }
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pt384_aff_zinvb  = _pt384_aff_zinv  + bk * 48;
     var _pt384_aff_zinv2b = _pt384_aff_zinv2 + bk * 48;
     var _pt384_aff_zinv3b = _pt384_aff_zinv3 + bk * 48;
@@ -16382,6 +16517,16 @@ fn pt384_to_affine(out_x, out_y, p): i64 {
     fp_p384_mul(out_x, _pt384_x(p), _pt384_aff_zinv2b);
     fp_p384_mul(out_y, _pt384_y(p), _pt384_aff_zinv3b);
     return 1;
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0,
+# out_x / out_y untouched.
+fn pt384_to_affine(out_x, out_y, p): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _pt384_to_affine_on_lane(out_x, out_y, p);
+    crypto_lane_leave();
+    return rc;
 }
 
 # Point doubling (EFD dbl-2001-b, a = -3).
@@ -16418,7 +16563,7 @@ fn pt384_double(out, p): i64 {
     _p384_init();
     _ptd384_init();
     if (pt384_is_infinity(p) == 1) { pt384_set_infinity(out); return 0; }
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ptd384_deltab = _ptd384_delta + bk * 48;
     var _ptd384_gammab = _ptd384_gamma + bk * 48;
     var _ptd384_betab  = _ptd384_beta  + bk * 48;
@@ -16517,7 +16662,7 @@ fn pt384_add(out, p, q): i64 {
     if (pt384_is_infinity(p) == 1) { pt384_copy(out, q); return 0; }
     if (pt384_is_infinity(q) == 1) { pt384_copy(out, p); return 0; }
 
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _pta384_z1z1b = _pta384_z1z1 + bk * 48;
     var _pta384_z2z2b = _pta384_z2z2 + bk * 48;
     var _pta384_u1b   = _pta384_u1   + bk * 48;
@@ -16617,7 +16762,7 @@ fn _ptm384_init(): i64 {
 fn _pt384_ladder(out, k, top, P): i64 {
     _p384_init();
     _ptm384_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ptm384_r0b  = _ptm384_r0  + bk * 144;
     var _ptm384_r1b  = _ptm384_r1  + bk * 144;
     var _ptm384_sumb = _ptm384_sum + bk * 144;
@@ -16737,7 +16882,7 @@ fn _ecq384_init(): i64 {
 fn p384_scalarmul_var(out, k, Q): i64 {
     _p384_init();
     _ecq384_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ecq384_tabb = _ecq384_tab + bk * 2304;
     var _ecq384_accb = _ecq384_acc + bk * 144;
 
@@ -16822,11 +16967,20 @@ fn _ecv384_init(): i64 {
 # Public entry. Hashes msg with SHA-384 internally, then defers to the
 # digest-taking core. The 4-arg signature is preserved byte-for-byte for
 # the sgx/tdx/snp/dist callers.
-fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
+fn _ecdsa_p384_verify_on_lane(pk, msg, msg_len, sig): i64 {
     _ecv384_init();
-    var _ecv384_digestb = _ecv384_digest + cbank() * 48;
+    var _ecv384_digestb = _ecv384_digest + _crypto_lane() * 48;
     sha384(msg, msg_len, _ecv384_digestb);
     return _ecdsa_p384_verify_digest(pk, _ecv384_digestb, 48, sig);
+}
+
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _ecdsa_p384_verify_on_lane(pk, msg, msg_len, sig);
+    crypto_lane_leave();
+    return rc;
 }
 
 # Digest-taking core — the P-384 mirror of _ecdsa_p256_verify_digest.
@@ -16836,9 +16990,9 @@ fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
 # off-diagonal case — a P-384 issuer signing a SHA-256 child) is used
 # whole, left-zero-padded into 48 bytes. Since a sub-384-bit value is
 # already < n, the conditional reduce is then a no-op.
-fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
+fn _ecdsa_p384_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
     _ecv384_init();
-    var bk = cbank();
+    var bk = _crypto_lane();
     var _ecv384_eb_      = _ecv384_e       + bk * 48;
     var _ecv384_rb       = _ecv384_r       + bk * 48;
     var _ecv384_sb       = _ecv384_s       + bk * 48;
@@ -16905,6 +17059,15 @@ fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
     return 0;
 }
 
+# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
+# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
+fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
+    if (crypto_lane_enter() < 0) { return 0; }
+    var rc = _ecdsa_p384_verify_digest_on_lane(pk, digest, digest_len, sig);
+    crypto_lane_leave();
+    return rc;
+}
+
 # --- ec_ct.cyr ---
 
 # ec_ct.cyr — constant-time NIST P-256 / P-384 arithmetic for SECRET scalars (3.13.8)
@@ -16959,7 +17122,9 @@ fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
 #   Working state is per-call stack storage (array locals are per-thread since cyrius 6.3.15;
 #   CLAUDE.md quirk #1, revised). The only globals are the four field contexts and the curve
 #   constants, built once through `_sigil_once_*` and read-only afterwards. Nothing here uses
-#   `cbank()`.
+#   `cbank()`. The public point's affine form comes from `pt_to_affine` / `pt384_to_affine`,
+#   which run in a lane scope (3.13.14): with every crypto lane in use they answer "infinity",
+#   and `pt_scalarmul_secret` / `pt384_scalarmul_secret` then give the point at infinity.
 #
 # ZEROISATION
 #   Buffers that hold a secret or secret-derived value are wiped before every return of the
@@ -19926,9 +20091,21 @@ fn _x509_bytes_eq(a, b, n, ci): i64 {
     return 1;
 }
 
+# The length of the dNSName p[0 .. l) without one trailing '.': "victim.example." and
+# "victim.example" are the same host (RFC 1034 §3.1, absolute and relative forms), so a name
+# and a constraint are matched without it. Matching the bytes literally let "victim.example."
+# escape an excluded victim.example (CHANGELOG [3.13.14]).
+fn _x509_dns_trim(p, l): i64 {
+    if (l <= 0) { return l; }
+    var s: [u8] = 0;
+    slice_set(&s, p, l);
+    if (s[l - 1] == 46) { return l - 1; }
+    return l;
+}
+
 # 1 if the dNSName n[0 .. nl) is inside the dNSName subtree b[0 .. bl): the base itself or the
 # base with labels added on the left; a base with a leading '.' holds its subdomains only; an
-# empty base holds every name. ASCII case-insensitive.
+# empty base holds every name. ASCII case-insensitive. Both arrive trimmed (_x509_dns_trim).
 fn _x509_dns_within(n, nl, b, bl): i64 {
     if (bl == 0) { return 1; }
     if (nl < bl) { return 0; }
@@ -20093,8 +20270,10 @@ fn _x509_nc_match(buf, nc_off, nc_len, which, form, n, nl): i64 {
             if (gl >= 0) {
                 var hit = 0;
                 if (form == X509_GN_DNS) {
-                    if (which == 1) { hit = _x509_dns_excluded(n, nl, buf + gcp, gl); }
-                    else { hit = _x509_dns_within(n, nl, buf + gcp, gl); }
+                    var tnl = _x509_dns_trim(n, nl);
+                    var tgl = _x509_dns_trim(buf + gcp, gl);
+                    if (which == 1) { hit = _x509_dns_excluded(n, tnl, buf + gcp, tgl); }
+                    else { hit = _x509_dns_within(n, tnl, buf + gcp, tgl); }
                 }
                 if (form == X509_GN_IP) { hit = _x509_ip_within(n, nl, buf + gcp, gl); }
                 if (form == X509_GN_DIRNAME) { hit = _x509_dn_within(n, nl, buf + gcp, gl); }
@@ -21747,19 +21926,26 @@ fn _rsa_oid_is_rsaencryption(buf, off, len): i64 {
 
 # Copy a DER INTEGER's magnitude (stripping the leading 0x00 sign byte,
 # if present) from buf[pos .. pos+len) into `out`, left-aligned. Returns
-# the magnitude length, or -1 if it exceeds `out_max`.
-fn _rsa_int_magnitude(buf, pos, len, out, out_max): i64 {
+# the magnitude length, or -1 if it exceeds `out_max`. Reads through a
+# slice over buf[0 .. buf_len) (6.7.18's D1, CHANGELOG [3.13.14]).
+fn _rsa_int_magnitude(buf, buf_len, pos, len, out, out_max): i64 {
+    var s: [u8] = 0;
+    slice_set(&s, buf, buf_len);
     var p = pos;
     var l = len;
     var go = 1;
     while (go == 1) {
         if (l > 1) {
-            if ((load8(buf + p) & 0xFF) == 0) { p = p + 1; l = l - 1; }
+            if (s[p] == 0) { p = p + 1; l = l - 1; }
             else { go = 0; }
         } else { go = 0; }
     }
     if (l > out_max) { return 0 - 1; }
-    memcpy(out, buf + p, l);
+    var i = 0;
+    while (i < l) {
+        store8(out + i, s[p + i]);
+        i = i + 1;
+    }
     return l;
 }
 
@@ -21769,58 +21955,70 @@ fn _rsa_int_magnitude(buf, pos, len, out, out_max): i64 {
 # BIT STRING { RSAPublicKey } }). Writes the modulus magnitude to
 # `n_out` (big-endian, left-aligned) and the exponent to `e_out`;
 # returns the modulus length (> 0) and writes the exponent length to
-# `*e_len_out`. Returns -1 on any tag/length/OID mismatch (every
-# `der_walk` is bounds-checked).
+# `*e_len_out`. Returns -1 on any tag/length/OID mismatch.
+#
+# x509_parse_into hands it every RSA SPKI a peer sends, so it reads like
+# the X.509 / DER parsers (6.7.18's D1, CHANGELOG [3.13.14]): through a
+# fn-local slice over der[0 .. der_len), and every element inside its
+# PARENT — the AlgorithmIdentifier's OID inside the AlgorithmIdentifier,
+# the BIT STRING inside the SPKI, the RSAPublicKey inside the BIT STRING,
+# n and e inside the RSAPublicKey. Through 3.13.13 each walk was bounded
+# by der_len alone, so a child that ran past its parent was accepted.
 fn rsa_pubkey_from_der(der, der_len, n_out, n_max, e_out, e_max, e_len_out): i64 {
     var seq_c = 0;
     var seq_n = 0;
     if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &seq_c, &seq_n) < 0) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, der, der_len);
 
-    # `npos` = position of the INTEGER n (start of the RSAPublicKey body).
+    # `npos` = position of the INTEGER n (start of the RSAPublicKey body),
+    # `body_end` = the end of the RSAPublicKey's contents.
     var npos = 0 - 1;
+    var body_end = seq_n;
 
     # Discriminate by the first inner element: INTEGER -> bare PKCS#1;
     # SEQUENCE -> SPKI (AlgorithmIdentifier).
     var ic = 0;
     var icn = 0;
-    if (der_walk(der, der_len, seq_c, DER_TAG_INTEGER, &ic, &icn) >= 0) {
+    if (der_walk(der, seq_n, seq_c, DER_TAG_INTEGER, &ic, &icn) >= 0) {
         npos = seq_c;
     } else {
         var ac = 0;
         var an = 0;
-        if (der_walk(der, der_len, seq_c, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
+        if (der_walk(der, seq_n, seq_c, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
         var oc = 0;
         var on = 0;
-        var oidlen = der_walk(der, der_len, ac, DER_TAG_OBJECT_ID, &oc, &on);
+        var oidlen = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &oc, &on);
         if (oidlen < 0) { return 0 - 1; }
         if (_rsa_oid_is_rsaencryption(der, oc, oidlen) != 1) { return 0 - 1; }
         # BIT STRING (subjectPublicKey) follows the AlgorithmIdentifier.
         var bc = 0;
         var bn = 0;
-        var bitlen = der_walk(der, der_len, an, DER_TAG_BIT_STRING, &bc, &bn);
+        var bitlen = der_walk(der, seq_n, an, DER_TAG_BIT_STRING, &bc, &bn);
         if (bitlen < 1) { return 0 - 1; }
         # First content byte is the unused-bits count; must be 0 for a
         # byte-aligned key. The RSAPublicKey SEQUENCE follows it.
-        if ((load8(der + bc) & 0xFF) != 0) { return 0 - 1; }
+        if (s[bc] != 0) { return 0 - 1; }
         var rc = 0;
         var rn = 0;
-        if (der_walk(der, der_len, bc + 1, DER_TAG_SEQUENCE, &rc, &rn) < 0) { return 0 - 1; }
+        if (der_walk(der, bn, bc + 1, DER_TAG_SEQUENCE, &rc, &rn) < 0) { return 0 - 1; }
         npos = rc;
+        body_end = rn;
     }
 
     # RSAPublicKey body: INTEGER n, INTEGER e.
     var nc = 0;
     var nn = 0;
-    var nlen = der_walk(der, der_len, npos, DER_TAG_INTEGER, &nc, &nn);
+    var nlen = der_walk(der, body_end, npos, DER_TAG_INTEGER, &nc, &nn);
     if (nlen < 0) { return 0 - 1; }
     var ec2 = 0;
     var en2 = 0;
-    var elen = der_walk(der, der_len, nn, DER_TAG_INTEGER, &ec2, &en2);
+    var elen = der_walk(der, body_end, nn, DER_TAG_INTEGER, &ec2, &en2);
     if (elen < 0) { return 0 - 1; }
 
-    var nmag = _rsa_int_magnitude(der, nc, nlen, n_out, n_max);
+    var nmag = _rsa_int_magnitude(der, der_len, nc, nlen, n_out, n_max);
     if (nmag < 0) { return 0 - 1; }
-    var emag = _rsa_int_magnitude(der, ec2, elen, e_out, e_max);
+    var emag = _rsa_int_magnitude(der, der_len, ec2, elen, e_out, e_max);
     if (emag < 0) { return 0 - 1; }
     store64(e_len_out, emag);
     return nmag;
@@ -21860,7 +22058,7 @@ fn _rsa_take_int(der, der_len, pos_ptr, key, slot_off, slot_max, len_off): i64 {
     var nx = 0;
     var L = der_walk(der, der_len, load64(pos_ptr), DER_TAG_INTEGER, &c, &nx);
     if (L < 0) { return 0 - 1; }
-    var mag = _rsa_int_magnitude(der, c, L, key + slot_off, slot_max);
+    var mag = _rsa_int_magnitude(der, der_len, c, L, key + slot_off, slot_max);
     if (mag < 0) { return 0 - 1; }
     store64(key + len_off, mag);
     store64(pos_ptr, nx);
@@ -32534,14 +32732,13 @@ fn sv_save_trust_store(sv, path): i64 {
 var _SIGIL_BATCH_PARALLEL_THRESHOLD = 4;
 var _SIGIL_BATCH_WORKERS = 4;
 
-# Worker entry (3.2.0 alloc-free). arg is a 56-byte packed record:
+# Worker entry (3.2.0 alloc-free). arg is a 48-byte packed record:
 #   +0   sv
 #   +8   artifacts (packed path/type buffer base)
 #   +16  start_idx
 #   +24  end_idx
 #   +32  result_slots (base of `count * 8` pointer array)
 #   +40  scratch_base (base of `count * _VSC_SIZE` scratch pool)
-#   +48  crypto bank (lane) for this worker
 fn _batch_worker(arg): i64 {
     var sv = load64(arg);
     var artifacts = load64(arg + 8);
@@ -32549,13 +32746,10 @@ fn _batch_worker(arg): i64 {
     var end = load64(arg + 24);
     var slots = load64(arg + 32);
     var scratch_base = load64(arg + 40);
-    # Per-thread crypto bank (3.6): claim this worker's lane in the
-    # banked crypto scratch (src/crypto_scratch.cyr) so sha*/ed25519/
-    # fp_* never collide with sibling workers. thread_create's
-    # CLONE_SETTLS already installed a zeroed TLS block; we only write
-    # the bank index into the slot. This is what lets the inner
-    # `sv_verify_artifact_into` run mutex-free.
-    crypto_bank_set(load64(arg + 48));
+    # No lane pin (3.13.14): a lane-scoped call takes a lane from the pool for
+    # as long as it runs (src/crypto_scratch.cyr), and the function-scope
+    # banked arrays are per-call stack storage. Through 3.13.13 each worker
+    # pinned lane 1..workers for life with crypto_bank_set.
     var i = start;
     while (i < end) {
         var path = load64(artifacts + i * 16);
@@ -32597,17 +32791,11 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
         # Install the main thread's TLS block so the banked crypto
         # scratch (src/crypto_scratch.cyr) is well-defined here and in
         # any serial fallback. Workers get their own block via
-        # CLONE_SETTLS. This — plus the per-worker bank assignment
-        # below — replaces the 3.2-era `_sigil_batch_mutex` that used
-        # to serialise every artifact (dropped in 3.6).
+        # CLONE_SETTLS. This replaces the 3.2-era `_sigil_batch_mutex` that
+        # used to serialise every artifact (dropped in 3.6).
         crypto_tls_main_init();
         var workers = _SIGIL_BATCH_WORKERS;
         if (count < workers) { workers = count; }
-        # Each worker needs a distinct crypto bank (1..workers); bank 0
-        # is reserved for the main/serial path. Clamp so the bank index
-        # can never exceed the scratch width (defence in depth — the
-        # default 4 workers sit well inside SIGIL_CRYPTO_BANKS = 64).
-        if (workers > SIGIL_CRYPTO_BANKS - 1) { workers = SIGIL_CRYPTO_BANKS - 1; }
 
         # Pre-allocate everything on main thread before spawn —
         # stdlib `alloc` / `fl_alloc` is not thread-safe (CLAUDE.md
@@ -32618,7 +32806,7 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
         # heap-allocated path is comparable — same per-artifact
         # struct surface, just in one contiguous block.
         var slots = alloc(count * 8);
-        var args = alloc(workers * 56);   # 7 slots: +48 = crypto bank
+        var args = alloc(workers * 48);   # 6 slots
         var ts = alloc(workers * 8);
         var scratch_pool = alloc(count * _VSC_SIZE);
         var pi = 0;
@@ -32642,14 +32830,13 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
             var pstart = wi * per;
             var pend = pstart + per;
             if (pend > count) { pend = count; }
-            var a = args + wi * 56;
+            var a = args + wi * 48;
             store64(a, sv);
             store64(a + 8, artifacts);
             store64(a + 16, pstart);
             store64(a + 24, pend);
             store64(a + 32, slots);
             store64(a + 40, scratch_pool);
-            store64(a + 48, wi + 1);   # crypto bank (1..workers; bank 0 = main)
             store64(ts + wi * 8, thread_create(&_batch_worker, a));
             wi = wi + 1;
         }
