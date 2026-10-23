@@ -7,8 +7,10 @@
 #   • only ecdsa-with-SHA256 signatures (the algo used by SGX/SEV
 #     attestation chains today)
 #   • only P-256 subjectPublicKeyInfo (id-ecPublicKey + prime256v1)
-#   • no policy mapping, no name constraints, no CRL fetching, no
-#     general TLS chain walk
+#   • no policy mapping, no CRL fetching, no general TLS chain walk
+#   • nameConstraints (3.13.14): dNSName, iPAddress and permitted
+#     directoryName subtrees are enforced down the chain; any other
+#     constrained name form refuses a certificate that carries one
 #   • no support for v1/v2 certs — TBSCertificate version must be
 #     v3 (the integer 2)
 #   • basicConstraints / keyUsage parsed against a small allow-list
@@ -193,6 +195,10 @@ var _oid_sha384_with_rsa   = 0;
 var _oid_sha512_with_rsa   = 0;   # 3.13.6
 var _oid_sha1_with_rsa     = 0;   # 3.13.6 — parsed only, never verified (see X509_SIG_RSA_SHA1)
 var _oid_ed25519           = 0;
+var _oid_name_constraints  = 0;   # CYRIUS-2026-0042: nameConstraints 2.5.29.30
+var _oid_subject_alt_name  = 0;   # CYRIUS-2026-0042: subjectAltName 2.5.29.17
+var _oid_at_common_name    = 0;   # CYRIUS-2026-0042: id-at-commonName 2.5.4.3
+var _oid_at_email          = 0;   # CYRIUS-2026-0042: emailAddress 1.2.840.113549.1.9.1
 var _x509_oids_inited      = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 # Build a small heap buffer holding the OID's content bytes.
@@ -235,6 +241,12 @@ fn _x509_oids_init(): i64 {
     _oid_eku_server_auth   = _build_oid("2b06010505070301", 16);
     # 4-byte content for anyExtendedKeyUsage 2.5.29.37.0: 55 1D 25 00
     _oid_eku_any           = _build_oid("551d2500", 8);
+    # CYRIUS-2026-0042: nameConstraints 2.5.29.30 (55 1D 1E), subjectAltName 2.5.29.17 (55 1D 11),
+    # commonName 2.5.4.3 (55 04 03), emailAddress 1.2.840.113549.1.9.1 (2A 86 48 86 F7 0D 01 09 01)
+    _oid_name_constraints  = _build_oid("551d1e", 6);
+    _oid_subject_alt_name  = _build_oid("551d11", 6);
+    _oid_at_common_name    = _build_oid("550403", 6);
+    _oid_at_email          = _build_oid("2a864886f70d010901", 18);
     _sigil_once_publish(&_x509_oids_inited);
     return 0;
 }
@@ -251,8 +263,11 @@ fn _oid_eq(buf, off, len, ref, ref_len): i64 {
     return 1;
 }
 
+# The X509Cert struct's size in bytes (x509_cert_alloc_into allocates and zeroes this much).
+var X509_CERT_SIZE = 304;
+
 # ================================================================
-# X509Cert struct — 272 bytes (parsed cert metadata + extracted key)
+# X509Cert struct — 304 bytes (parsed cert metadata + extracted key)
 #
 # Offsets (in bytes, all little-endian i64 unless noted):
 #    0  der_ptr           — pointer to the original DER buffer
@@ -294,6 +309,12 @@ fn _oid_eq(buf, off, len, ref, ref_len): i64 {
 #                            affine slot, so they live in a side alloc.
 #  256  key_usage         — keyUsage (x509_cert_key_usage; CYRIUS-2026-0002)
 #  264  eku               — extendedKeyUsage (x509_cert_eku; CYRIUS-2026-0002)
+#  272  nc_off            — offset of the nameConstraints value (its NameConstraints
+#                            SEQUENCE TLV) in the DER, 0 = absent (CYRIUS-2026-0042)
+#  280  nc_len            — that TLV's length
+#  288  san_off           — offset of the subjectAltName value (its GeneralNames
+#                            SEQUENCE TLV) in the DER, 0 = absent (CYRIUS-2026-0042)
+#  296  san_len           — that TLV's length
 # ================================================================
 
 # ================================================================
@@ -317,21 +338,22 @@ fn _x509_scratch(arena, n): i64 {
     return arena_alloc(arena, n);
 }
 
-# x509_cert_alloc_into — allocate a zeroed 272-byte X509Cert from the
+# x509_cert_alloc_into — allocate a zeroed X509_CERT_SIZE-byte X509Cert from the
 # caller's arena (or the global bump heap when arena == 0). Returns the
 # cert pointer, or 0 if the arena is exhausted.
 fn x509_cert_alloc_into(arena): i64 {
     # CYRIUS-2026-0002 (cyrius v6.1.36): struct grown 256 → 272 for keyUsage (+256) and
-    # extendedKeyUsage (+264). The attestation modules (sev_snp/tdx/sgx) all
+    # extendedKeyUsage (+264); CYRIUS-2026-0042 (3.13.14): 272 → 304 for the nameConstraints
+    # and subjectAltName spans (+272 .. +296). The attestation modules (sev_snp/tdx/sgx) all
     # allocate X509Certs through here, so they inherit the larger struct; their
     # raw alloc(256) report/quote buffers are unrelated and stay at 256.
-    var c = _x509_scratch(arena, 272);
+    var c = _x509_scratch(arena, X509_CERT_SIZE);
     if (c == 0) { return 0; }
-    memset(c, 0, 272);
+    memset(c, 0, X509_CERT_SIZE);
     return c;
 }
 
-# Allocate a zeroed 272-byte X509Cert from the global bump heap
+# Allocate a zeroed X509_CERT_SIZE-byte X509Cert from the global bump heap
 # (x509_cert_alloc_into with arena 0; never freed individually). Returns the
 # cert pointer, or 0 on allocation failure.
 fn x509_cert_alloc(): i64 {
@@ -389,6 +411,8 @@ fn _x509_set_curve(c, v): i64             { store64(c + 232, v); return 0; }
 fn _x509_set_pubkey_len(c, v): i64        { store64(c + 240, v); return 0; }
 fn _x509_set_key_usage(c, v): i64         { store64(c + 256, v); return 0; }
 fn _x509_set_eku(c, v): i64               { store64(c + 264, v); return 0; }
+fn _x509_set_nc(c, off, len): i64         { store64(c + 272, off); store64(c + 280, len); return 0; }
+fn _x509_set_san(c, off, len): i64        { store64(c + 288, off); store64(c + 296, len); return 0; }
 
 # ================================================================
 # ASN.1 time decoders
@@ -767,6 +791,109 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
     return spki_np;
 }
 
+# ================================================================
+# GeneralName / nameConstraints shapes (CYRIUS-2026-0042, 3.13.14)
+#
+#   GeneralName ::= CHOICE {                     (context tag = form)
+#       otherName [0], rfc822Name [1], dNSName [2], x400Address [3],
+#       directoryName [4], ediPartyName [5], uniformResourceIdentifier [6],
+#       iPAddress [7], registeredID [8] }
+#   NameConstraints ::= SEQUENCE {
+#       permittedSubtrees [0] GeneralSubtrees OPTIONAL,
+#       excludedSubtrees  [1] GeneralSubtrees OPTIONAL }
+#   GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
+#   GeneralSubtree ::= SEQUENCE { base GeneralName,
+#       minimum [0] BaseDistance DEFAULT 0, maximum [1] BaseDistance OPTIONAL }
+# (RFC 5280 §4.2.1.6 / §4.2.1.10.) Every byte is read through a slice over the bound it was
+# checked against (6.7.18's D1), so an offset past it aborts instead of reading on.
+# ================================================================
+
+# GeneralName forms — the context tag number of each CHOICE arm (x509_nc_subtree reports these).
+var X509_GN_OTHER    = 0;
+var X509_GN_RFC822   = 1;
+var X509_GN_DNS      = 2;
+var X509_GN_X400     = 3;
+var X509_GN_DIRNAME  = 4;
+var X509_GN_EDIPARTY = 5;
+var X509_GN_URI      = 6;
+var X509_GN_IP       = 7;
+var X509_GN_RID      = 8;
+
+# Walk one GeneralName TLV at `p`, inside buf[0 .. end). Its tag must be a context-specific arm
+# 0..8, constructed exactly where the CHOICE makes it so (otherName, x400Address,
+# directoryName, ediPartyName). Stores the content position in *out_cp and returns the content
+# length, or -1 when malformed.
+fn _x509_gn_tlv(buf, end, p, out_cp): i64 {
+    if (p < 0) { return 0 - 1; }
+    if (p >= end) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, end);
+    var t = s[p];
+    if ((t & 0xC0) != 0x80) { return 0 - 1; }
+    var f = t & 0x1F;
+    if (f > 8) { return 0 - 1; }
+    var want_c = 0;
+    if (f == X509_GN_OTHER) { want_c = 1; }
+    if (f == X509_GN_X400) { want_c = 1; }
+    if (f == X509_GN_DIRNAME) { want_c = 1; }
+    if (f == X509_GN_EDIPARTY) { want_c = 1; }
+    if (((t >> 5) & 1) != want_c) { return 0 - 1; }
+    var np = 0;
+    return der_walk(buf, end, p, t, out_cp, &np);
+}
+
+# 1 if buf[p .. end) is exactly one well-formed NameConstraints SEQUENCE, else 0. Refused: an
+# empty one, the two lists out of order or repeated, an empty list, a subtree with a minimum or
+# maximum (RFC 5280: conforming CAs MUST NOT use them), an iPAddress base that is not
+# address + mask (8 or 32 bytes), a directoryName base that is not one Name.
+fn _xp_nc_valid(buf, p, end): i64 {
+    var cp = 0;
+    var np = 0;
+    if (der_walk(buf, end, p, DER_TAG_SEQUENCE, &cp, &np) < 0) { return 0; }
+    if (np != end) { return 0; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, end);
+    var q = cp;
+    var parts = 0;
+    var want = 0xA0;
+    while (q < np) {
+        var t = s[q];
+        if (t < want) { return 0; }
+        if (t > 0xA1) { return 0; }
+        want = t + 1;
+        var lcp = 0;
+        var lnp = 0;
+        if (der_walk(buf, np, q, t, &lcp, &lnp) <= 0) { return 0; }   # SIZE (1..MAX)
+        var r = lcp;
+        while (r < lnp) {
+            var scp = 0;
+            var snp = 0;
+            if (der_walk(buf, lnp, r, DER_TAG_SEQUENCE, &scp, &snp) < 0) { return 0; }
+            var gcp = 0;
+            var gl = _x509_gn_tlv(buf, snp, scp, &gcp);
+            if (gl < 0) { return 0; }
+            if (gcp + gl != snp) { return 0; }                        # minimum / maximum present
+            var f = s[scp] & 0x1F;
+            if (f == X509_GN_IP) {
+                if (gl != 8) {
+                    if (gl != 32) { return 0; }
+                }
+            }
+            if (f == X509_GN_DIRNAME) {
+                var dcp = 0;
+                var dnp = 0;
+                if (der_walk(buf, snp, gcp, DER_TAG_SEQUENCE, &dcp, &dnp) < 0) { return 0; }
+                if (dnp != snp) { return 0; }
+            }
+            r = snp;
+        }
+        parts = parts + 1;
+        q = lnp;
+    }
+    if (parts == 0) { return 0; }
+    return 1;
+}
+
 # Parse extensions. We only look at basicConstraints and keyUsage;
 # everything else is skipped. Critical extensions we don't understand
 # are rejected (RFC 5280 §4.2 — must reject critical unknown).
@@ -901,6 +1028,26 @@ fn _xp_parse_extensions(buf, buf_len, pos, cert): i64 {
             _x509_set_eku(cert, 0x100 | sa);
         }
 
+        # nameConstraints (CYRIUS-2026-0042): validated whole here, recorded, and enforced by the
+        # chain walk (x509_name_constraints_check). Until 3.13.14 it was unrecognised: a critical
+        # one refused the certificate and a non-critical one was ignored, so a name-constrained
+        # intermediate could vouch for any name. A second instance is refused (RFC 5280 §4.2).
+        if (_oid_eq(buf, oid_cp, oid_len, _oid_name_constraints, 3) == 1) {
+            matched = 1;
+            if (load64(cert + 272) != 0) { return 0 - 1; }
+            if (_xp_nc_valid(buf, v_cp, v_cp + v_len) == 0) { return 0 - 1; }
+            _x509_set_nc(cert, v_cp, v_len);
+        }
+
+        # subjectAltName (CYRIUS-2026-0042): only its span is recorded, for the name-constraint
+        # check, which walks it (and refuses it malformed) when an issuer is constrained. Still
+        # unrecognised as a CRITICAL extension, as before 3.13.14. A second instance is refused:
+        # names in it would escape whichever instance a name check reads.
+        if (_oid_eq(buf, oid_cp, oid_len, _oid_subject_alt_name, 3) == 1) {
+            if (load64(cert + 288) != 0) { return 0 - 1; }
+            _x509_set_san(cert, v_cp, v_len);
+        }
+
         # Critical extension we don't recognise → reject.
         if (matched == 0) {
             if (critical == 1) {
@@ -924,7 +1071,7 @@ fn x509_parse(der, der_len, out_cert): i64 {
 # Returns 1 on success, 0 on malformed input or arena exhaustion.
 fn x509_parse_into(der, der_len, out_cert, arena): i64 {
     _x509_oids_init();
-    memset(out_cert, 0, 272);   # CYRIUS-2026-0002: grown struct (keyUsage + EKU at +256/+264)
+    memset(out_cert, 0, X509_CERT_SIZE);   # +256/+264 KU/EKU (CYRIUS-2026-0002), +272..+296 NC/SAN (-0042)
     _x509_set_der(out_cert, der, der_len);
     _x509_set_path_len(out_cert, 0 - 1);
 
@@ -1171,7 +1318,18 @@ fn _x509_dn_eq(buf_a, off_a, len_a, buf_b, off_b, len_b): i64 {
 # concurrent chain verifies could check a signature against each other's
 # digest and accept a forged link (issue 2026-09-23-x509-verify-chain-shared-
 # digest-races, fixed 3.13.1).
+#
+# CYRIUS-2026-0042 (3.13.14): a link also requires the child's names to fit the issuer's
+# nameConstraints (a self-issued CA child exempt, RFC 5280 §6.1.3(b)), so a path walker built
+# on this primitive (cyrius's native TLS verifier is one) enforces at least the DIRECT issuer's
+# constraints. The constraints of a CA further up bind every certificate below it too: a
+# walker checks those with x509_name_constraints_check, as x509_verify_chain does.
 fn _x509_verify_link(child, issuer_cert): i64 {
+    var nc_exempt = 0;
+    if (x509_cert_is_ca(child) == 1) { nc_exempt = _x509_self_issued(child); }
+    if (nc_exempt == 0) {
+        if (x509_name_constraints_check(issuer_cert, child) == 0) { return 0; }
+    }
     var algo = x509_cert_sig_algo(child);
     var der_ptr = load64(child + 0);
     var tbs_off = load64(child + 16);
@@ -1270,6 +1428,504 @@ fn _x509_issuer_matches(child, parent): i64 {
     return _x509_dn_eq(c_buf, c_off, c_len, p_buf, p_off, p_len);
 }
 
+# ================================================================
+# nameConstraints enforcement (CYRIUS-2026-0042, 3.13.14; RFC 5280 §4.2.1.10 / §6.1.4(g))
+#
+# A CA's nameConstraints bind every certificate below it in a path. For each name a
+# subordinate carries — its subjectAltName entries, its subject DN (a directoryName), and,
+# where the extension asks for them, the subject's emailAddress and commonName attributes —
+# of a form the CA constrains:
+#   - dNSName / iPAddress: inside no excluded subtree of that form, and inside at least one
+#     permitted subtree when the CA lists any;
+#   - directoryName: inside a permitted subtree (RDN-by-RDN, byte for byte; a mismatch is a
+#     refusal), and refused outright when the CA EXCLUDES directoryNames (an encoding variant
+#     of an excluded name could compare unequal and slip through);
+#   - every other form (rfc822Name, URI, otherName, x400Address, ediPartyName, registeredID)
+#     is not matched, so a subordinate carrying a constrained name of such a form is refused
+#     (RFC 5280 §6.1: process the constraint or reject the certificate).
+# The commonName is read as a DNS name (as OpenSSL and the CA/B rules do) only when the
+# certificate has no dNSName in its subjectAltName and the value looks like a host name; a
+# commonName in a two-byte or four-byte string type is refused under a dNSName constraint.
+# ================================================================
+
+# ASCII lower-case of one byte.
+fn _x509_lc(c): i64 {
+    if (c >= 65) {
+        if (c <= 90) { return c + 32; }
+    }
+    return c;
+}
+
+# 1 if a[0 .. n) and b[0 .. n) hold the same bytes, ASCII case-insensitively when `ci` is 1.
+fn _x509_bytes_eq(a, b, n, ci): i64 {
+    if (n <= 0) { return 1; }
+    var sa: [u8] = 0;
+    slice_set(&sa, a, n);
+    var sb: [u8] = 0;
+    slice_set(&sb, b, n);
+    var i = 0;
+    while (i < n) {
+        var x = sa[i];
+        var y = sb[i];
+        if (ci == 1) {
+            x = _x509_lc(x);
+            y = _x509_lc(y);
+        }
+        if (x != y) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 if the dNSName n[0 .. nl) is inside the dNSName subtree b[0 .. bl): the base itself or the
+# base with labels added on the left; a base with a leading '.' holds its subdomains only; an
+# empty base holds every name. ASCII case-insensitive.
+fn _x509_dns_within(n, nl, b, bl): i64 {
+    if (bl == 0) { return 1; }
+    if (nl < bl) { return 0; }
+    var off = nl - bl;
+    if (off > 0) {
+        var sb: [u8] = 0;
+        slice_set(&sb, b, bl);
+        var sn: [u8] = 0;
+        slice_set(&sn, n, nl);
+        if (sb[0] != 46) {
+            if (sn[off - 1] != 46) { return 0; }
+        }
+    }
+    return _x509_bytes_eq(n + off, b, bl, 1);
+}
+
+# 1 if the dNSName n[0 .. nl) can name something inside the EXCLUDED subtree b[0 .. bl). A
+# wildcard "*.R" stands for every "x.R", so it is excluded when R is inside the subtree or the
+# subtree is one label on top of R (with a leading '.' read as that label's parent).
+fn _x509_dns_excluded(n, nl, b, bl): i64 {
+    if (_x509_dns_within(n, nl, b, bl) == 1) { return 1; }
+    if (nl < 2) { return 0; }
+    var sn: [u8] = 0;
+    slice_set(&sn, n, nl);
+    if (sn[0] != 42) { return 0; }
+    if (sn[1] != 46) { return 0; }
+    var r = n + 2;
+    var rl = nl - 2;
+    if (_x509_dns_within(r, rl, b, bl) == 1) { return 1; }
+    var b2 = b;
+    var b2l = bl;
+    if (b2l > 0) {
+        var sb: [u8] = 0;
+        slice_set(&sb, b, bl);
+        if (sb[0] == 46) {
+            b2 = b + 1;
+            b2l = bl - 1;
+        }
+    }
+    if (b2l <= rl + 1) { return 0; }
+    var s2: [u8] = 0;
+    slice_set(&s2, b2, b2l);
+    var cut = b2l - rl - 1;                            # b2 = label "." R
+    if (s2[cut] != 46) { return 0; }
+    if (_x509_bytes_eq(b2 + cut + 1, r, rl, 1) == 0) { return 0; }
+    var i = 0;
+    while (i < cut) {
+        if (s2[i] == 46) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 if the iPAddress n[0 .. nl) (4 or 16 bytes) is inside the iPAddress subtree b[0 .. bl)
+# (the address then the mask, 8 or 32 bytes, RFC 5280 §4.2.1.10). Families never mix.
+fn _x509_ip_within(n, nl, b, bl): i64 {
+    if (nl != 4) {
+        if (nl != 16) { return 0; }
+    }
+    if (bl != nl * 2) { return 0; }
+    var sn: [u8] = 0;
+    slice_set(&sn, n, nl);
+    var sb: [u8] = 0;
+    slice_set(&sb, b, bl);
+    var i = 0;
+    while (i < nl) {
+        var m = sb[nl + i];
+        if ((sn[i] & m) != (sb[i] & m)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 if the Name TLV n[0 .. nl) is inside the directoryName subtree whose Name TLV is b[0 .. bl):
+# every RDN of the base, in order, equals the subject's RDN in the same position byte for byte.
+fn _x509_dn_within(n, nl, b, bl): i64 {
+    var ncp = 0;
+    var nnp = 0;
+    if (der_walk(n, nl, 0, DER_TAG_SEQUENCE, &ncp, &nnp) < 0) { return 0; }
+    var bcp = 0;
+    var bnp = 0;
+    if (der_walk(b, bl, 0, DER_TAG_SEQUENCE, &bcp, &bnp) < 0) { return 0; }
+    var qn = ncp;
+    var qb = bcp;
+    while (qb < bnp) {
+        if (qn >= nnp) { return 0; }
+        var a1 = 0;
+        var a2 = 0;
+        if (der_walk(b, bnp, qb, DER_TAG_SET, &a1, &a2) < 0) { return 0; }
+        var c1 = 0;
+        var c2 = 0;
+        if (der_walk(n, nnp, qn, DER_TAG_SET, &c1, &c2) < 0) { return 0; }
+        if (a2 - qb != c2 - qn) { return 0; }
+        if (_x509_bytes_eq(b + qb, n + qn, a2 - qb, 0) == 0) { return 0; }
+        qb = a2;
+        qn = c2;
+    }
+    return 1;
+}
+
+# The permitted ([0], which 0) or excluded ([1], which 1) list of the NameConstraints TLV at
+# buf[nc_off .. nc_off + nc_len): stores its first subtree's position in *out_p and returns
+# the list's end, or -1 when the list is absent (or the TLV malformed).
+fn _x509_nc_list(buf, nc_off, nc_len, which, out_p): i64 {
+    var end = nc_off + nc_len;
+    var cp = 0;
+    var np = 0;
+    if (der_walk(buf, end, nc_off, DER_TAG_SEQUENCE, &cp, &np) < 0) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, end);
+    var q = cp;
+    while (q < np) {
+        var t = s[q];
+        var lcp = 0;
+        var lnp = 0;
+        if (der_walk(buf, np, q, t, &lcp, &lnp) < 0) { return 0 - 1; }
+        if (t == 0xA0 + which) {
+            store64(out_p, lcp);
+            return lnp;
+        }
+        q = lnp;
+    }
+    return 0 - 1;
+}
+
+# Bit (1 << form) set for each GeneralName form the permitted (which 0) or excluded (which 1)
+# list names; 0 when the list is absent.
+fn _x509_nc_forms(buf, nc_off, nc_len, which): i64 {
+    var q = 0;
+    var end = _x509_nc_list(buf, nc_off, nc_len, which, &q);
+    if (end < 0) { return 0; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, end);
+    var mask = 0;
+    while (q < end) {
+        var scp = 0;
+        var snp = 0;
+        if (der_walk(buf, end, q, DER_TAG_SEQUENCE, &scp, &snp) < 0) { return mask; }
+        if (scp >= snp) { return mask; }
+        mask = mask | (1 << (s[scp] & 0x1F));
+        q = snp;
+    }
+    return mask;
+}
+
+# 1 if the name n[0 .. nl) of `form` falls inside some subtree of that form in the permitted
+# (which 0) or excluded (which 1) list, else 0.
+fn _x509_nc_match(buf, nc_off, nc_len, which, form, n, nl): i64 {
+    var q = 0;
+    var end = _x509_nc_list(buf, nc_off, nc_len, which, &q);
+    if (end < 0) { return 0; }
+    var s: [u8] = 0;
+    slice_set(&s, buf, end);
+    while (q < end) {
+        var scp = 0;
+        var snp = 0;
+        if (der_walk(buf, end, q, DER_TAG_SEQUENCE, &scp, &snp) < 0) { return 0; }
+        if (scp >= snp) { return 0; }
+        if ((s[scp] & 0x1F) == form) {
+            var gcp = 0;
+            var gl = _x509_gn_tlv(buf, snp, scp, &gcp);
+            if (gl >= 0) {
+                var hit = 0;
+                if (form == X509_GN_DNS) {
+                    if (which == 1) { hit = _x509_dns_excluded(n, nl, buf + gcp, gl); }
+                    else { hit = _x509_dns_within(n, nl, buf + gcp, gl); }
+                }
+                if (form == X509_GN_IP) { hit = _x509_ip_within(n, nl, buf + gcp, gl); }
+                if (form == X509_GN_DIRNAME) { hit = _x509_dn_within(n, nl, buf + gcp, gl); }
+                if (hit == 1) { return 1; }
+            }
+        }
+        q = snp;
+    }
+    return 0;
+}
+
+# 1 if one name n[0 .. nl) of `form` satisfies the constraints whose permitted / excluded form
+# masks are `perm` / `excl`, else 0 (the rules in the block comment above).
+fn _x509_nc_name_ok(buf, nc_off, nc_len, perm, excl, form, n, nl): i64 {
+    var bit = 1 << form;
+    if (((perm | excl) & bit) == 0) { return 1; }
+    var handled = 0;
+    if (form == X509_GN_DNS) { handled = 1; }
+    if (form == X509_GN_IP) {
+        handled = 1;
+        if (nl != 4) {
+            if (nl != 16) { return 0; }
+        }
+    }
+    if (form == X509_GN_DIRNAME) {
+        handled = 1;
+        if ((excl & bit) != 0) { return 0; }
+    }
+    if (handled == 0) { return 0; }
+    if ((excl & bit) != 0) {
+        if (_x509_nc_match(buf, nc_off, nc_len, 1, form, n, nl) == 1) { return 0; }
+    }
+    if ((perm & bit) != 0) {
+        if (_x509_nc_match(buf, nc_off, nc_len, 0, form, n, nl) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# 1 if v[0 .. vl) reads as a host name: letters, digits, '-', '_', '*' and '.', with at least
+# one '.' and no empty label before one (a trailing '.' is allowed).
+fn _x509_hostname_shaped(v, vl): i64 {
+    if (vl <= 0) { return 0; }
+    var s: [u8] = 0;
+    slice_set(&s, v, vl);
+    var dots = 0;
+    var prev = 46;
+    var i = 0;
+    while (i < vl) {
+        var c = s[i];
+        var ok = 0;
+        if (c == 46) {
+            if (prev == 46) { return 0; }
+            dots = dots + 1;
+            ok = 1;
+        }
+        if (c >= 48) {
+            if (c <= 57) { ok = 1; }
+        }
+        var lc = _x509_lc(c);
+        if (lc >= 97) {
+            if (lc <= 122) { ok = 1; }
+        }
+        if (c == 45) { ok = 1; }
+        if (c == 95) { ok = 1; }
+        if (c == 42) { ok = 1; }
+        if (ok == 0) { return 0; }
+        prev = c;
+        i = i + 1;
+    }
+    if (dots == 0) { return 0; }
+    return 1;
+}
+
+# 1 if every name `cert` carries is allowed by the nameConstraints of `ca` (or `ca` has none),
+# else 0 — RFC 5280 §4.2.1.10 for one issuer over one subordinate, per the rules above. A
+# path validator calls it for each CA in the path against every certificate below that CA
+# (x509_verify_chain does; a self-issued intermediate other than the leaf is exempt, RFC 5280
+# §6.1.3(b)). A malformed subjectAltName under a constrained CA is refused.
+fn x509_name_constraints_check(ca, cert): i64 {
+    _x509_oids_init();
+    var nco = load64(ca + 272);
+    if (nco == 0) { return 1; }
+    var cb = load64(ca + 0);
+    var ncl = load64(ca + 280);
+    var perm = _x509_nc_forms(cb, nco, ncl, 0);
+    var excl = _x509_nc_forms(cb, nco, ncl, 1);
+    var both = perm | excl;
+    var d = load64(cert + 0);
+
+    # (1) the subjectAltName entries
+    var dns_seen = 0;
+    var sano = load64(cert + 288);
+    if (sano != 0) {
+        var send = sano + load64(cert + 296);
+        var gcp = 0;
+        var gnp = 0;
+        if (der_walk(d, send, sano, DER_TAG_SEQUENCE, &gcp, &gnp) < 0) { return 0; }
+        if (gnp != send) { return 0; }
+        var ss: [u8] = 0;
+        slice_set(&ss, d, send);
+        var q = gcp;
+        while (q < gnp) {
+            var ncp = 0;
+            var nl = _x509_gn_tlv(d, gnp, q, &ncp);
+            if (nl < 0) { return 0; }
+            var f = ss[q] & 0x1F;
+            if (f == X509_GN_DNS) { dns_seen = 1; }
+            if (_x509_nc_name_ok(cb, nco, ncl, perm, excl, f, d + ncp, nl) == 0) { return 0; }
+            q = ncp + nl;
+        }
+    }
+
+    # (2) the subject DN, a directoryName when it is not empty
+    var so = load64(cert + 64);
+    var send2 = so + load64(cert + 72);
+    var scp = 0;
+    var snp = 0;
+    var slen = der_walk(d, send2, so, DER_TAG_SEQUENCE, &scp, &snp);
+    if (slen < 0) { return 0; }
+    if (slen == 0) { return 1; }
+    if (_x509_nc_name_ok(cb, nco, ncl, perm, excl, X509_GN_DIRNAME, d + so, send2 - so) == 0) { return 0; }
+
+    # (3) its emailAddress attributes (an rfc822Name constraint) and its commonName attributes
+    # (a dNSName constraint, when no dNSName came from the subjectAltName)
+    var want_email = both & (1 << X509_GN_RFC822);
+    var want_cn = 0;
+    if ((both & (1 << X509_GN_DNS)) != 0) {
+        if (dns_seen == 0) { want_cn = 1; }
+    }
+    if (want_email == 0) {
+        if (want_cn == 0) { return 1; }
+    }
+    var sd: [u8] = 0;
+    slice_set(&sd, d, snp);
+    var r = scp;
+    while (r < snp) {
+        var r1 = 0;
+        var r2 = 0;
+        if (der_walk(d, snp, r, DER_TAG_SET, &r1, &r2) < 0) { return 0; }
+        var a = r1;
+        while (a < r2) {
+            var a1 = 0;
+            var a2 = 0;
+            if (der_walk(d, r2, a, DER_TAG_SEQUENCE, &a1, &a2) < 0) { return 0; }
+            var o1 = 0;
+            var o2 = 0;
+            var ol = der_walk(d, a2, a1, DER_TAG_OBJECT_ID, &o1, &o2);
+            if (ol < 0) { return 0; }
+            if (o2 >= a2) { return 0; }
+            var vt = sd[o2];
+            var v1 = 0;
+            var v2 = 0;
+            var vl = der_walk(d, a2, o2, vt, &v1, &v2);
+            if (vl < 0) { return 0; }
+            if (want_email != 0) {
+                if (_oid_eq(d, o1, ol, _oid_at_email, 9) == 1) { return 0; }
+            }
+            if (want_cn == 1) {
+                if (_oid_eq(d, o1, ol, _oid_at_common_name, 3) == 1) {
+                    var narrow = 0;
+                    if (vt == DER_TAG_UTF8STRING) { narrow = 1; }
+                    if (vt == DER_TAG_PRINTABLESTRING) { narrow = 1; }
+                    if (vt == DER_TAG_TELETEXSTRING) { narrow = 1; }
+                    if (vt == DER_TAG_IA5STRING) { narrow = 1; }
+                    if (narrow == 0) { return 0; }
+                    if (_x509_hostname_shaped(d + v1, vl) == 1) {
+                        if (_x509_nc_name_ok(cb, nco, ncl, perm, excl, X509_GN_DNS, d + v1, vl) == 0) { return 0; }
+                    }
+                }
+            }
+            a = a2;
+        }
+        r = r2;
+    }
+    return 1;
+}
+
+# 1 if the cert carries a nameConstraints extension (CYRIUS-2026-0042), else 0.
+fn x509_cert_has_name_constraints(c): i64 {
+    if (load64(c + 272) == 0) { return 0; }
+    return 1;
+}
+
+# The number of subtrees in the cert's nameConstraints, permitted and excluded together (0
+# when it has none). Index them with x509_nc_subtree: permitted first, then excluded.
+fn x509_nc_subtree_count(c): i64 {
+    var nco = load64(c + 272);
+    if (nco == 0) { return 0; }
+    var buf = load64(c + 0);
+    var ncl = load64(c + 280);
+    var n = 0;
+    var which = 0;
+    while (which < 2) {
+        var q = 0;
+        var end = _x509_nc_list(buf, nco, ncl, which, &q);
+        if (end >= 0) {
+            while (q < end) {
+                var scp = 0;
+                var snp = 0;
+                if (der_walk(buf, end, q, DER_TAG_SEQUENCE, &scp, &snp) < 0) { return n; }
+                n = n + 1;
+                q = snp;
+            }
+        }
+        which = which + 1;
+    }
+    return n;
+}
+
+# Subtree `i` (0 .. x509_nc_subtree_count - 1) of the cert's nameConstraints, written to the
+# 32-byte `out`: +0 excluded (0 = a permitted subtree, 1 = excluded), +8 the base's form
+# (X509_GN_*), +16 a pointer to the base's content in the cert's DER (a dNSName's bytes, an
+# iPAddress's address-then-mask, a directoryName's Name TLV, ...), +24 that content's length.
+# Returns 1, or 0 when `i` is out of range.
+fn x509_nc_subtree(c, i, out): i64 {
+    var nco = load64(c + 272);
+    if (nco == 0) { return 0; }
+    if (i < 0) { return 0; }
+    var buf = load64(c + 0);
+    var ncl = load64(c + 280);
+    var k = 0;
+    var which = 0;
+    while (which < 2) {
+        var q = 0;
+        var end = _x509_nc_list(buf, nco, ncl, which, &q);
+        if (end >= 0) {
+            var s: [u8] = 0;
+            slice_set(&s, buf, end);
+            while (q < end) {
+                var scp = 0;
+                var snp = 0;
+                if (der_walk(buf, end, q, DER_TAG_SEQUENCE, &scp, &snp) < 0) { return 0; }
+                if (scp >= snp) { return 0; }
+                if (k == i) {
+                    var gcp = 0;
+                    var gl = _x509_gn_tlv(buf, snp, scp, &gcp);
+                    if (gl < 0) { return 0; }
+                    store64(out, which);
+                    store64(out + 8, s[scp] & 0x1F);
+                    store64(out + 16, buf + gcp);
+                    store64(out + 24, gl);
+                    return 1;
+                }
+                k = k + 1;
+                q = snp;
+            }
+        }
+        which = which + 1;
+    }
+    return 0;
+}
+
+# 1 if the cert is self-issued (issuer DN == subject DN, byte for byte), else 0.
+fn _x509_self_issued(c): i64 {
+    return _x509_dn_eq(load64(c + 0), load64(c + 48), load64(c + 56), load64(c + 0), load64(c + 64), load64(c + 72));
+}
+
+# 1 if every CA's nameConstraints in the path root → intermediates[0 .. n) → leaf allows every
+# certificate below that CA (a self-issued intermediate exempt, RFC 5280 §6.1.3(b)), else 0.
+fn _x509_nc_path_ok(root, intermediates, n, leaf): i64 {
+    var k = 0 - 1;
+    while (k < n) {
+        var ca = root;
+        if (k >= 0) { ca = load64(intermediates + k * 8); }
+        if (x509_cert_has_name_constraints(ca) == 1) {
+            var j = k + 1;
+            while (j < n) {
+                var sub = load64(intermediates + j * 8);
+                if (_x509_self_issued(sub) == 0) {
+                    if (x509_name_constraints_check(ca, sub) == 0) { return 0; }
+                }
+                j = j + 1;
+            }
+            if (x509_name_constraints_check(ca, leaf) == 0) { return 0; }
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+
 # `intermediates` is a contiguous array of `intermediates_len` cert
 # pointers, in issuer-towards-leaf order.
 fn x509_verify_chain(leaf, intermediates, intermediates_len, root, now_unix): i64 {
@@ -1318,6 +1974,10 @@ fn x509_verify_chain(leaf, intermediates, intermediates_len, root, now_unix): i6
     # Final link: parent signs leaf.
     if (_x509_issuer_matches(leaf, parent) == 0) { return 0; }
     if (_x509_verify_link(leaf, parent) == 0) { return 0; }
+
+    # 4. nameConstraints (CYRIUS-2026-0042, RFC 5280 §6.1.4(g)): each CA's constraints, the
+    #    root's included, bind every certificate below it. Until 3.13.14 they were never read.
+    if (_x509_nc_path_ok(root, intermediates, intermediates_len, leaf) == 0) { return 0; }
 
     return 1;
 }

@@ -1,0 +1,174 @@
+# x509_name_constraints.tcyr — 3.13.14 (CYRIUS-2026-0042). X.509 nameConstraints are parsed
+# and enforced down the chain (RFC 5280 §4.2.1.10 / §6.1.4).
+#
+# WHY THIS EXISTS. Through 3.13.13 sigil never read the nameConstraints extension (2.5.29.30).
+# A CRITICAL one refused the certificate outright (an unrecognised critical extension); a
+# NON-critical one was dropped, so an intermediate constrained to DNS:allowed.test could issue
+# a leaf for victim.example and x509_verify_chain (and cyrius's native TLS verifier, which
+# shares the parser) accepted it. OpenSSL refuses that chain: error 47, permitted subtree
+# violation. Non-critical constraints are not merely non-conformant: the CA/B Baseline
+# Requirements long allowed them on technically constrained sub-CAs.
+#
+# Fixtures: tests/data/name_constraints/ (README.md there has the generator and OpenSSL's
+# verdict on each chain).
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+
+var NOW = 1800000000;   # 2027-01-15, inside every fixture's window
+
+# Parse tests/data/name_constraints/<name>.hex into a fresh cert; 0 when it does not parse.
+fn _load(name): i64 {
+    var dir = "tests/data/name_constraints/";
+    var dl = strlen(dir);
+    var nl = strlen(name);
+    var path = alloc(dl + nl + 5);
+    memcpy(path, dir, dl);
+    memcpy(path + dl, name, nl);
+    memcpy(path + dl + nl, ".hex", 4);
+    store8(path + dl + nl + 4, 0);
+    var hl = 0;
+    var hex = file_read_whole(path, &hl);
+    if (hex == 0) { return 0; }
+    while (hl > 0) {
+        var c = load8(hex + hl - 1) & 0xFF;
+        if (c != 10) {
+            if (c != 13) { break; }
+        }
+        hl = hl - 1;
+    }
+    var der = hex_decode(hex, hl);
+    var cert = x509_cert_alloc();
+    if (x509_parse(der, hl / 2, cert) != 1) { return 0; }
+    return cert;
+}
+
+# x509_verify_chain(leaf, [inter], 1, root, NOW)
+fn _chain(leaf, inter, root): i64 {
+    var arr[8];
+    store64(&arr, inter);
+    return x509_verify_chain(leaf, &arr, 1, root, NOW);
+}
+
+fn main(): i64 {
+    alloc_init();
+    var root = _load("root");
+    assert(root != 0, "root parses");
+
+    test_group("nameConstraints parse");
+    var i_dns = _load("i_dns");
+    var i_dnsc = _load("i_dnsc");
+    var i_excl = _load("i_excl");
+    var i_ip = _load("i_ip");
+    var i_dir = _load("i_dir");
+    var i_mail = _load("i_mail");
+    assert(i_dns != 0, "permitted DNS (non-critical) parses");
+    assert(i_dnsc != 0, "permitted DNS (CRITICAL) parses — 3.13.13 refused it as unrecognised");
+    assert(i_excl != 0, "permitted + excluded DNS parses");
+    assert(i_ip != 0, "critical permitted + excluded IP parses");
+    assert(i_dir != 0, "critical permitted dirName parses");
+    assert(i_mail != 0, "critical permitted email parses");
+    assert_eq(x509_cert_has_name_constraints(i_dns), 1, "i_dns carries nameConstraints");
+    assert_eq(x509_cert_has_name_constraints(root), 0, "the root carries none");
+    assert_eq(x509_cert_has_name_constraints(_load("l_in")), 0, "a leaf carries none");
+
+    test_group("nameConstraints export (x509_nc_subtree)");
+    assert_eq(x509_nc_subtree_count(i_dns), 1, "i_dns: one subtree");
+    var st[32];
+    assert_eq(x509_nc_subtree(i_dns, 0, &st), 1, "subtree 0 reads");
+    assert_eq(load64(&st), 0, "  permitted");
+    assert_eq(load64(&st + 8), X509_GN_DNS, "  a dNSName");
+    assert_eq(load64(&st + 24), 12, "  12 bytes");
+    assert_eq(memeq(load64(&st + 16), "allowed.test", 12), 1, "  allowed.test");
+    assert_eq(x509_nc_subtree(i_dns, 1, &st), 0, "subtree 1 is out of range");
+    assert_eq(x509_nc_subtree_count(i_ip), 2, "i_ip: two subtrees");
+    assert_eq(x509_nc_subtree(i_ip, 1, &st), 1, "i_ip subtree 1 reads");
+    assert_eq(load64(&st), 1, "  excluded");
+    assert_eq(load64(&st + 8), X509_GN_IP, "  an iPAddress");
+    assert_eq(load64(&st + 24), 8, "  address + mask, 8 bytes");
+    assert_eq(x509_nc_subtree_count(root), 0, "the root: none");
+
+    test_group("permitted dNSName (non-critical, the audit's shape)");
+    assert_eq(_chain(_load("l_in"), i_dns, root), 1, "www.allowed.test inside allowed.test: verifies");
+    assert_eq(_chain(_load("l_eq"), i_dns, root), 1, "allowed.test itself: verifies");
+    assert_eq(_chain(_load("l_case"), i_dns, root), 1, "WWW.ALLOWED.TEST (case-insensitive): verifies");
+    assert_eq(_chain(_load("l_wild"), i_dns, root), 1, "*.allowed.test: verifies");
+    assert_eq(_chain(_load("l_out"), i_dns, root), 0, "victim.example outside allowed.test: REFUSED (3.13.13 accepted)");
+    assert_eq(_chain(_load("l_lbl"), i_dns, root), 0, "notallowed.test (no label boundary): REFUSED");
+    assert_eq(_chain(_load("l_mixed"), i_dns, root), 0, "one inside + one outside SAN: REFUSED");
+    assert_eq(_chain(_load("l_cnout"), i_dns, root), 0, "no SAN, CN=victim.example: REFUSED (CN read as a host)");
+    assert_eq(_chain(_load("l_cnin"), i_dns, root), 1, "no SAN, CN=www.allowed.test: verifies");
+    assert_eq(_chain(_load("l_ipdns"), i_dns, root), 1, "an IP SAN under a DNS-only constraint: verifies");
+
+    test_group("permitted dNSName, critical");
+    assert_eq(_chain(_load("l_cin"), i_dnsc, root), 1, "inside: verifies");
+    assert_eq(_chain(_load("l_cout"), i_dnsc, root), 0, "outside: REFUSED");
+
+    test_group("excluded dNSName");
+    assert_eq(_chain(_load("l_xok"), i_excl, root), 1, "www.allowed.test: verifies");
+    assert_eq(_chain(_load("l_xbad"), i_excl, root), 0, "db.secret.allowed.test (excluded subtree): REFUSED");
+    assert_eq(_chain(_load("l_xwild"), i_excl, root), 0, "*.allowed.test names secret.allowed.test: REFUSED");
+
+    test_group("iPAddress");
+    assert_eq(_chain(_load("l_ipin"), i_ip, root), 1, "10.1.2.3 in 10/8: verifies");
+    assert_eq(_chain(_load("l_ipout"), i_ip, root), 0, "192.168.1.1 outside 10/8: REFUSED");
+    assert_eq(_chain(_load("l_ipexcl"), i_ip, root), 0, "10.9.1.1 in the excluded 10.9/16: REFUSED");
+    assert_eq(_chain(_load("l_ip6"), i_ip, root), 0, "::1 under IPv4-only subtrees: REFUSED");
+
+    test_group("directoryName");
+    assert_eq(_chain(_load("l_dirin"), i_dir, root), 1, "C=US, O=Good Org, CN=..: verifies");
+    assert_eq(_chain(_load("l_dirout"), i_dir, root), 0, "C=US, O=Evil Org: REFUSED");
+
+    test_group("a constrained form sigil does not match (rfc822Name)");
+    assert_eq(_chain(_load("l_mailno"), i_mail, root), 1, "no email name: verifies");
+    assert_eq(_chain(_load("l_mailyes"), i_mail, root), 0, "an email SAN: REFUSED (not matched, so not trusted)");
+
+    test_group("the anchor's own constraints bind");
+    # i_dns used as the trust anchor: its constraint binds the leaf directly below it.
+    assert_eq(x509_verify_chain(_load("l_in"), 0, 0, i_dns, NOW), 1, "inside, anchored at i_dns: verifies");
+    assert_eq(x509_verify_chain(_load("l_out"), 0, 0, i_dns, NOW), 0, "outside, anchored at i_dns: REFUSED");
+
+    test_group("x509_name_constraints_check (the export cyrius's verifier calls)");
+    assert_eq(x509_name_constraints_check(i_dns, _load("l_in")), 1, "inside: 1");
+    assert_eq(x509_name_constraints_check(i_dns, _load("l_out")), 0, "outside: 0");
+    assert_eq(x509_name_constraints_check(root, _load("l_out")), 1, "an unconstrained CA: 1");
+
+    test_group("_x509_verify_link enforces the direct issuer (a path walker built on it)");
+    # cyrius's native TLS verifier walks its own path with _x509_verify_link: the link alone
+    # must already refuse a child outside its issuer's constraints.
+    assert_eq(_x509_verify_link(_load("l_in"), i_dns), 1, "inside: the link verifies");
+    assert_eq(_x509_verify_link(_load("l_out"), i_dns), 0, "outside: the link is refused");
+    assert_eq(_x509_verify_link(i_dns, root), 1, "the unconstrained root over i_dns: verifies");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
