@@ -1,0 +1,187 @@
+# chacha20poly1305_lane_race.tcyr — 3.13.14 (CYRIUS-2026-0040). ChaCha20-Poly1305 and the
+# streaming Poly1305 API are correct under LANE ALIASING.
+#
+# WHY THIS EXISTS. `cbank()` hands out 63 lanes and never releases one, so a process with more
+# than 63 lifetime crypto threads has threads that share a lane. Through 3.13.13 the AEAD's tag
+# ran through the streaming Poly1305 state, ONE process-global array indexed by lane
+# (`_p1305_state`), and `poly1305_finalize` ends by zeroing its lane. A sibling's finalize
+# therefore wiped r and s out from under an in-flight tag: the tag came out as 16 zero bytes, and
+# a record carrying an all-zero tag decrypted as authentic. cyrius's 2026-10-22 audit measured
+# 14,991 forged records accepted out of 300,000, each returning the attacker's chosen bit flip.
+#
+# ⚠ DETERMINISTIC LANE, NOT A WRAP RACE. Every worker pins lane 1 with `crypto_bank_set(1)`,
+# reproducing by construction what 64 workers over 63 lanes reach by wrap (the shape of
+# rsa_lane_race.tcyr). The invariants must hold under EVERY interleaving:
+#   - a forged record (chosen ciphertext flip, all-zero tag) is NEVER accepted;
+#   - a genuine record ALWAYS decrypts to its plaintext;
+#   - encryption is deterministic, so every ciphertext + tag equals the serial reference;
+#   - the handle-less streaming API (poly1305_init / _update / _finalize) gives every thread
+#     the one-shot tag of ITS key and message.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/crypto_scratch.cyr"
+include "src/hex.cyr"
+include "src/poly1305.cyr"
+include "src/chacha20.cyr"
+include "src/chacha20poly1305.cyr"
+
+var _iters = 20000;
+
+var _kA[32]; var _nA[16]; var _ptA[64]; var _ctA[64]; var _tgA[16];
+var _kB[32]; var _nB[16]; var _ptB[64]; var _ctB[64]; var _tgB[16];
+
+var _forged = 0;      # A: forged records accepted (must stay 0)
+var _flip = 0;        # A: ...of which returned the attacker's chosen flip
+var _goodA = 0;       # A: genuine records that decrypted correctly
+var _badA = 0;        # A: genuine records rejected or mis-decrypted
+var _okB = 0;         # B: encryptions byte-identical to the serial reference
+var _badB = 0;        # B: encryptions that differed
+
+fn _wA(arg): i64 {
+    cbank();
+    crypto_bank_set(1);                      # pin: same lane as _wB
+    var fct[64]; var ftg[16]; var out[64];
+    var i = 0;
+    while (i < _iters) {
+        memcpy(&fct, &_ctA, 64);
+        store8(&fct, (load8(&fct) & 0xFF) ^ 0x20);   # the attacker's chosen flip
+        memset(&ftg, 0, 16);                         # ...and an all-zero tag
+        if (chacha20poly1305_decrypt(&_kA, &_nA, 0, 0, &fct, 64, &ftg, &out) == SIGIL_ERR_NONE) {
+            _forged = _forged + 1;
+            if ((load8(&out) & 0xFF) == ((load8(&_ptA) & 0xFF) ^ 0x20)) { _flip = _flip + 1; }
+        }
+        if (chacha20poly1305_decrypt(&_kA, &_nA, 0, 0, &_ctA, 64, &_tgA, &out) == SIGIL_ERR_NONE) {
+            if (memeq(&out, &_ptA, 64) == 1) { _goodA = _goodA + 1; }
+            else { _badA = _badA + 1; }
+        } else { _badA = _badA + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _wB(arg): i64 {
+    cbank();
+    crypto_bank_set(1);                      # pin: same lane as _wA
+    var ct[64]; var tg[16];
+    var i = 0;
+    while (i < _iters) {
+        chacha20poly1305_encrypt(&_kB, &_nB, 0, 0, &_ptB, 64, &ct, &tg);
+        if (memeq(&ct, &_ctB, 64) == 1) {
+            if (memeq(&tg, &_tgB, 16) == 1) { _okB = _okB + 1; }
+            else { _badB = _badB + 1; }
+        } else { _badB = _badB + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ---- the handle-less streaming API, two threads on one lane ----
+var _smsgA = 0; var _smsgB = 0;
+var _srefA[16]; var _srefB[16];
+var _sokA = 0; var _sbadA = 0; var _sokB = 0; var _sbadB = 0;
+
+fn _stream_worker(which): i64 {
+    cbank();
+    crypto_bank_set(1);
+    var key = &_kA; var msg = _smsgA; var ref = &_srefA;
+    if (which == 1) { key = &_kB; msg = _smsgB; ref = &_srefB; }
+    var tag[16];
+    var i = 0;
+    while (i < _iters) {
+        poly1305_init(key);
+        poly1305_update(msg, 20);
+        poly1305_update(msg + 20, 43);
+        poly1305_finalize(&tag);
+        var good = memeq(&tag, ref, 16);
+        if (which == 0) {
+            if (good == 1) { _sokA = _sokA + 1; } else { _sbadA = _sbadA + 1; }
+        } else {
+            if (good == 1) { _sokB = _sokB + 1; } else { _sbadB = _sbadB + 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    cbank();
+    var i = 0;
+    while (i < 32) {
+        store8(&_kA + i, (i * 7 + 1) & 0xFF);
+        store8(&_kB + i, (i * 13 + 5) & 0xFF);
+        i = i + 1;
+    }
+    memset(&_nA, 0, 16); memset(&_nB, 0, 16);
+    store8(&_nA, 1); store8(&_nB, 2);
+    i = 0;
+    while (i < 64) {
+        store8(&_ptA + i, 0x41 + (i % 26));
+        store8(&_ptB + i, (i * 31 + 3) & 0xFF);
+        i = i + 1;
+    }
+    # Serial references, on the main thread's own lane before any worker runs.
+    chacha20poly1305_encrypt(&_kA, &_nA, 0, 0, &_ptA, 64, &_ctA, &_tgA);
+    chacha20poly1305_encrypt(&_kB, &_nB, 0, 0, &_ptB, 64, &_ctB, &_tgB);
+
+    test_group("ChaCha20-Poly1305 under lane aliasing (both threads pinned to lane 1)");
+    var ta = thread_create(&_wA, 0);
+    var tb = thread_create(&_wB, 0);
+    thread_join(ta); thread_join(tb);
+    # 3.13.13: 300 to 1,900 of 20,000 forged records accepted here, every one carrying the flip.
+    assert_eq(_forged, 0, "NO forged record (chosen flip, all-zero tag) is ever accepted");
+    assert_eq(_flip, 0, "NO attacker-chosen plaintext flip is ever released");
+    assert_eq(_badA, 0, "EVERY genuine record decrypts to its plaintext");
+    assert_eq(_goodA, _iters, "  ...all of them");
+    assert_eq(_badB, 0, "EVERY encryption equals the serial ciphertext + tag");
+    assert_eq(_okB, _iters, "  ...all of them");
+
+    test_group("Streaming Poly1305 (handle-less API) under lane aliasing");
+    _smsgA = alloc(63); _smsgB = alloc(63);
+    i = 0;
+    while (i < 63) {
+        store8(_smsgA + i, (i * 3 + 11) & 0xFF);
+        store8(_smsgB + i, (i * 5 + 17) & 0xFF);
+        i = i + 1;
+    }
+    poly1305_mac(&_kA, _smsgA, 63, &_srefA);
+    poly1305_mac(&_kB, _smsgB, 63, &_srefB);
+    var sa = thread_create(&_stream_worker, 0);
+    var sb = thread_create(&_stream_worker, 1);
+    thread_join(sa); thread_join(sb);
+    assert_eq(_sbadA + _sbadB, 0, "EVERY streamed tag equals its one-shot tag");
+    assert_eq(_sokA + _sokB, 2 * _iters, "  ...all of them");
+
+    test_group("Streaming Poly1305 over a caller-owned state");
+    var st[168];
+    var t1[16];
+    poly1305_init_into(&st, &_kA);
+    poly1305_update_into(&st, _smsgA, 5);
+    poly1305_update_into(&st, _smsgA + 5, 58);
+    poly1305_finalize_into(&st, &t1);
+    assert_eq(memeq(&t1, &_srefA, 16), 1, "init_into / update_into / finalize_into == one-shot");
+    var z = 0;
+    var k = 0;
+    while (k < 168) { z = z | (load8(&st + k) & 0xFF); k = k + 1; }
+    assert_eq(z, 0, "finalize_into wipes the caller's state");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

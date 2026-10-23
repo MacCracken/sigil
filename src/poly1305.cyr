@@ -23,11 +23,12 @@
 # on the key-derived accumulator) per sigil's constant-time-on-
 # secret-data rule (CLAUDE.md Key Principles).
 #
-# THREAD-SAFETY: `_p1305_block` scratch is a single-call buffer;
-# `poly1305_mac` fully writes it before reading (CLAUDE.md quirk
-# #1). Serial use is correct. Parallel-batch callers must follow
-# the per-worker-scratch discipline coming in the v3.6 cycle —
-# until then this MAC is not on a multi-threaded path.
+# THREAD-SAFETY: every working buffer is per call. `poly1305_mac` /
+# `poly1305_verify` keep theirs on the stack, and the streaming API runs
+# on a state the CALLER owns (`poly1305_init_into` and its two siblings,
+# 3.13.14). The handle-less `poly1305_init` / `_update` / `_finalize`
+# trio keeps one state per crypto lane and holds that lane for the
+# whole stream (see the streaming section below).
 #
 # Citation: RFC 8439 §2.5 (algorithm), §2.5.2 (worked example),
 # Appendix A.3 (test vectors). See docs/sources.md.
@@ -91,13 +92,11 @@ fn poly1305_mac(key, msg, msg_len, out): i64 {
     # ---- Accumulator (5×26-bit limbs), starts at 0.
     var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0; var h4 = 0;
 
-    # Scratch for the final partial block. Banked (3.9.6): was a
-    # function-scope static (quirk #1) raced under concurrent
-    # ChaCha20-Poly1305 (the TLS_CHACHA20_POLY1305_SHA256 suite — the
-    # issue confirmed both AEAD suites crash). Plain `var` + per-lane
-    # wipe (it transiently holds message bytes).
-    var bk = cbank();
-    var block[1024];   var blockb = &block + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
+    # Scratch for the final partial block: a per-call stack local, wiped
+    # before return (it transiently holds message bytes). Until 3.13.14
+    # it was carved per cbank() lane; a function-scope array is per call
+    # anyway (cyrius 6.3.15+, CLAUDE.md quirk #1), so the lane bought nothing.
+    var block[16];   var blockb = &block;
 
     var done = 0;
     while (done < msg_len) {
@@ -196,7 +195,7 @@ fn poly1305_mac(key, msg, msg_len, out): i64 {
     s1 = 0; s2 = 0; s3 = 0; s4 = 0;
     pad0 = 0; pad1 = 0; pad2 = 0; pad3 = 0;
     t0 = 0; t1 = 0; t2 = 0; t3 = 0;
-    memset(blockb, 0, 16);   # wipe this worker's lane (was `secret var`)
+    memset(blockb, 0, 16);   # wipe the partial-block copy of the message
     return 0;
 }
 
@@ -207,10 +206,8 @@ fn poly1305_mac(key, msg, msg_len, out): i64 {
 #   forgery attempt learns nothing from comparison timing.
 # ================================================================
 fn poly1305_verify(key, msg, msg_len, tag): i64 {
-    # Banked (3.9.6): was a function-scope static (quirk #1) raced under
-    # concurrent ChaCha20-Poly1305. Plain `var` + per-lane wipe.
-    var bk = cbank();
-    var computed[1024];   var computedb = &computed + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
+    # A per-call stack local (3.13.14; it was carved per cbank() lane).
+    var computed[16];   var computedb = &computed;
     poly1305_mac(key, msg, msg_len, computedb);
     var ok = ct_eq_bytes(computedb, tag, 16);
     memset(computedb, 0, 16);
@@ -235,19 +232,26 @@ fn poly1305_verify(key, msg, msg_len, tag): i64 {
 # one-shot's per-block body exactly (the streaming-equivalence test in
 # poly1305.tcyr pins them together across arbitrary chunk splits).
 #
-# THREAD-SAFETY / quirk #9: the state holds key-derived secret scalars
-# (r/s/h) plus buffered message bytes, so it is a PLAIN banked `var` +
-# per-lane `memset` in finalize — NEVER `secret var` (a whole-array wipe
-# would clobber a concurrent worker's lane — the 3.8.0 banking bug; see
-# ADR 0004). `cbank()` auto-assigns the lane.
+# THREAD-SAFETY (3.13.14, CYRIUS-2026-0040): the state is CALLER-OWNED.
+# `poly1305_init_into` / `poly1305_update_into` / `poly1305_finalize_into`
+# run on a POLY1305_STATE_SIZE-byte buffer the caller supplies — the AEAD
+# (`_cp_tag`) keeps it on its own stack frame. Through 3.13.13 the only
+# streaming API ran on one process-global array indexed by cbank() lane,
+# and finalize ends by zeroing that lane; once two threads shared a lane
+# (63 lifetime crypto threads, or a crypto_bank_set pin), a sibling's
+# finalize zeroed r and s under an in-flight tag, the tag came out as 16
+# zero bytes, and ChaCha20-Poly1305 accepted a forged record carrying an
+# all-zero tag. The handle-less `poly1305_init` / `_update` / `_finalize`
+# trio is kept for its callers, and now holds its lane for the whole
+# stream (see `_p1305_lane_take` below).
 #
-# State layout (per lane, 168 bytes): h0..h4 (i64 @0,8,16,24,32),
+# The state holds key-derived secret scalars (r/s/h) plus buffered message
+# bytes; `poly1305_finalize_into` wipes all of it.
+#
+# State layout (168 bytes): h0..h4 (i64 @0,8,16,24,32),
 # r0..r4 (@40,48,56,64,72), s1..s4=5·r (@80,88,96,104),
 # pad0..pad3 (@112,120,128,136), buf_len (@144), partial buf[16] (@152).
-var _p1305_state[10752];   # 168 * SIGIL_CRYPTO_BANKS (64)
-
-# Base of the calling thread's 168-byte state lane.
-fn _p1305_lane(): i64 { return &_p1305_state + cbank() * 168; }
+var POLY1305_STATE_SIZE = 168;
 
 # Absorb one full 16-byte block at `mp` into the lane's accumulator.
 # `hibit` is 1<<24 for a real 16-byte block, 0 for the padded final
@@ -298,10 +302,11 @@ fn _p1305_absorb(st, mp, hibit): i64 {
     return 0;
 }
 
-# poly1305_init — load+clamp r, precompute 5·r, split s (pad), zero the
-# accumulator and partial buffer. `key` is the 32-byte one-time key.
-fn poly1305_init(key): i64 {
-    var st = _p1305_lane();
+# Start a streaming Poly1305 on the caller-owned state `st`
+# (POLY1305_STATE_SIZE bytes): load and clamp r, precompute 5·r, split s,
+# zero the accumulator and the partial buffer. `key` is the 32-byte
+# one-time key. Returns 0.
+fn poly1305_init_into(st, key): i64 {
     var t0 = _p1305_u8to32(key);
     var t1 = _p1305_u8to32(key + 4);
     var t2 = _p1305_u8to32(key + 8);
@@ -328,12 +333,11 @@ fn poly1305_init(key): i64 {
     return 0;
 }
 
-# poly1305_update — absorb `len` bytes at `ptr`. Buffers any sub-16-byte
-# remainder across calls (so segment boundaries need not be 16-aligned);
-# the 0x01 partial-pad is applied only at finalize, never at a boundary.
-fn poly1305_update(ptr, len): i64 {
+# Absorb `len` bytes at `ptr` into the caller-owned state `st`. Buffers
+# any sub-16-byte remainder across calls (segment boundaries need not be
+# 16-aligned); the 0x01 partial pad is applied only at finalize. Returns 0.
+fn poly1305_update_into(st, ptr, len): i64 {
     if (len <= 0) { return 0; }
-    var st = _p1305_lane();
     var buf_len = load64(st + 144);
     var buf = st + 152;
     var pos = 0;
@@ -368,12 +372,11 @@ fn poly1305_update(ptr, len): i64 {
     return 0;
 }
 
-# poly1305_finalize — pad+absorb any buffered remainder, then freeze the
-# accumulator (constant-time, no branch on the secret h) and add s,
-# writing the 16-byte tag to `out`. Scrubs the calling lane (secret r/s/h
-# + buffered bytes) before return — per-lane only (quirk #9).
-fn poly1305_finalize(out): i64 {
-    var st = _p1305_lane();
+# Finish the stream on the caller-owned state `st`: pad and absorb any
+# buffered remainder, freeze the accumulator (constant-time, no branch on
+# the secret h), add s and write the 16-byte tag to `out`. Wipes all of
+# `st` (secret r/s/h and the buffered bytes) before return. Returns 0.
+fn poly1305_finalize_into(st, out): i64 {
     var buf_len = load64(st + 144);
     var buf = st + 152;
     if (buf_len > 0) {
@@ -434,6 +437,93 @@ fn poly1305_finalize(out): i64 {
     _p1305_u32to8(out + 8,  h2);
     _p1305_u32to8(out + 12, h3);
 
-    memset(st, 0, 168);   # scrub THIS lane's secret state (quirk #9)
+    memset(st, 0, 168);   # scrub the secret state (r/s/h + buffered bytes)
+    return 0;
+}
+
+# ================================================================
+# The handle-less streaming API — poly1305_init / _update / _finalize
+# ================================================================
+# Kept for the callers of the 3.9.7 API. It has no state argument, so the
+# state lives in a per-lane slot of `_p1305_state`. Lanes are shared once
+# 64 lifetime crypto threads have run (or two threads pin one with
+# crypto_bank_set), so since 3.13.14 a stream HOLDS its lane from init to
+# finalize: `_p1305_owner` names the thread that owns each lane's state,
+# a second thread's init waits until the owner's finalize releases it, and
+# update / finalize from a thread that does not own the lane touch nothing.
+# A thread is named by a process-unique id in its own thread-local slot,
+# never by its lane (the lane is exactly what two threads can share).
+# New code should own its state instead: `poly1305_init_into`.
+var _p1305_state[10752];   # 168 * SIGIL_CRYPTO_BANKS (64)
+var _p1305_owner[64];      # per lane: the owning thread's _p1305_self_id(), 0 = free
+var _P1305_ID_SLOT = 0 - 1;
+var _p1305_id_gate = 0;
+var _p1305_next_id = 0;
+
+# The calling thread's process-unique stream id (1, 2, ...), drawn on its
+# first use and kept in a thread-local slot of its own.
+fn _p1305_self_id(): i64 {
+    if (atomic_load(&_P1305_ID_SLOT) < 0) {
+        if (atomic_cas(&_p1305_id_gate, 0, 1) != 0) { atomic_store(&_P1305_ID_SLOT, thread_local_alloc()); }
+        while (atomic_load(&_P1305_ID_SLOT) < 0) { }   # a loser waits for the winner to publish
+    }
+    var id = thread_local_get(_P1305_ID_SLOT);
+    if (id == 0) {
+        id = atomic_fetch_add(&_p1305_next_id, 1) + 1;
+        thread_local_set(_P1305_ID_SLOT, id);
+    }
+    return id;
+}
+
+# Take the calling thread's lane for a stream: spin until the lane is free
+# (or already ours), then own it. Returns the lane's state base.
+fn _p1305_lane_take(): i64 {
+    var bk = cbank();
+    var me = _p1305_self_id();
+    var own = &_p1305_owner + bk * 8;
+    var held = 0;
+    while (held == 0) {
+        var cur = atomic_load(own);
+        if (cur == me) { held = 1; }
+        if (cur == 0) {
+            if (atomic_cas(own, 0, me) != 0) { held = 1; }
+        }
+    }
+    return &_p1305_state + bk * 168;
+}
+
+# The calling thread's lane state if this thread owns it, else 0.
+fn _p1305_lane_owned(): i64 {
+    var bk = cbank();
+    if (atomic_load(&_p1305_owner + bk * 8) != _p1305_self_id()) { return 0; }
+    return &_p1305_state + bk * 168;
+}
+
+# Start a stream on the calling thread's lane (the handle-less form of
+# poly1305_init_into); waits while another thread's stream holds the lane.
+# `key` is the 32-byte one-time key. Returns 0.
+fn poly1305_init(key): i64 {
+    return poly1305_init_into(_p1305_lane_take(), key);
+}
+
+# Absorb `len` bytes at `ptr` into the calling thread's stream. Returns 0,
+# or -1 (absorbing nothing) when this thread has no stream open.
+fn poly1305_update(ptr, len): i64 {
+    var st = _p1305_lane_owned();
+    if (st == 0) { return 0 - 1; }
+    return poly1305_update_into(st, ptr, len);
+}
+
+# Finish the calling thread's stream: write the 16-byte tag to `out`, wipe
+# the lane state and release the lane. Returns 0, or -1 with `out` zeroed
+# when this thread has no stream open.
+fn poly1305_finalize(out): i64 {
+    var st = _p1305_lane_owned();
+    if (st == 0) {
+        memset(out, 0, 16);
+        return 0 - 1;
+    }
+    poly1305_finalize_into(st, out);
+    atomic_store(&_p1305_owner + cbank() * 8, 0);
     return 0;
 }

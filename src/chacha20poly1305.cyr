@@ -45,44 +45,49 @@ fn _cp_store_le64(p, v): i64 {
 # Derive the one-time Poly1305 key: first 32 bytes of the ChaCha20
 # keystream block at counter 0.
 fn _cp_keygen(key, nonce, otk_out): i64 {
-    # Banked (3.9.6): function-scope static (quirk #1) raced under
-    # concurrent ChaCha20-Poly1305. Plain `var` + per-lane wipe.
-    var bk = cbank();
-    var block[4096];   var blockb = &block + bk * 64;   # 64 * SIGIL_CRYPTO_BANKS
+    # A per-call stack local, wiped below (3.13.14; it was carved per cbank()
+    # lane, which a function-scope array never needed — CLAUDE.md quirk #1).
+    var block[64];   var blockb = &block;
     chacha20_block(key, nonce, 0, blockb);
     memcpy(otk_out, blockb, 32);
     memset(blockb, 0, 64);
     return 0;
 }
 
-# Compute the Poly1305 tag over the RFC 8439 §2.8 mac_data layout.
-# 3.9.7: streams the segments — AAD || pad16(AAD) || ct || pad16(ct)
-# || le64(aad_len) || le64(ct_len) — through the streaming Poly1305 API
-# (src/poly1305.cyr) IN PLACE, so the tag is computed WITHOUT the
-# per-call `fl_alloc`'d concat buffer that used to assemble mac_data
-# (the last concurrent-path heap allocation on the AEAD record path).
-# The two pad16 regions feed zero bytes; the trailing 16-byte length
-# block is one full block, so mac_data is always a multiple of 16 (no
-# partial). The zero-pad + length scratch hold only PUBLIC data (banked
-# per lane for race-freedom; no secret, so no wipe).
+# Compute the Poly1305 tag over the RFC 8439 §2.8 mac_data layout,
+# streaming the segments — AAD || pad16(AAD) || ct || pad16(ct)
+# || le64(aad_len) || le64(ct_len) — through the streaming Poly1305 API IN
+# PLACE (3.9.7: no concat buffer, no fl_alloc on the record path). The two
+# pad16 regions feed zero bytes; the trailing 16-byte length block is one
+# full block, so mac_data is always a multiple of 16.
+#
+# ⛔ 3.13.14 (CYRIUS-2026-0040): the Poly1305 state is THIS FRAME'S OWN
+# (`var st[168]`, wiped by poly1305_finalize_into). Through 3.13.13 the tag
+# streamed through poly1305_init / _update / _finalize, whose state was one
+# process-global array indexed by cbank() lane. Two threads on one lane (the
+# 64th lifetime crypto thread wraps onto lane 1) let a sibling's finalize
+# zero r and s under this tag, which then came out as 16 zero bytes — and
+# chacha20poly1305_decrypt accepted a forged record carrying an all-zero tag,
+# releasing the attacker's chosen ciphertext flip as plaintext.
+# tests/tcyr/chacha20poly1305_lane_race.tcyr pins two threads to one lane.
 fn _cp_tag(otk, aad, aad_len, ct, ct_len, tag_out): i64 {
     var aad_pad = _cp_pad16len(aad_len);
     var ct_pad = _cp_pad16len(ct_len);
 
-    var bk = cbank();
-    var zero16[1024];   var zb = &zero16 + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS (zero pad source)
-    var lenblk[1024];   var lb = &lenblk + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS (public lengths)
+    var zero16[16];   var zb = &zero16;   # the zero pad source (public)
+    var lenblk[16];   var lb = &lenblk;   # le64(aad_len) || le64(ct_len) (public)
     memset(zb, 0, 16);
     _cp_store_le64(lb, aad_len);
     _cp_store_le64(lb + 8, ct_len);
 
-    poly1305_init(otk);
-    poly1305_update(aad, aad_len);
-    poly1305_update(zb, aad_pad);
-    poly1305_update(ct, ct_len);
-    poly1305_update(zb, ct_pad);
-    poly1305_update(lb, 16);
-    poly1305_finalize(tag_out);
+    var st[168];                          # POLY1305_STATE_SIZE, this call's own
+    poly1305_init_into(&st, otk);
+    poly1305_update_into(&st, aad, aad_len);
+    poly1305_update_into(&st, zb, aad_pad);
+    poly1305_update_into(&st, ct, ct_len);
+    poly1305_update_into(&st, zb, ct_pad);
+    poly1305_update_into(&st, lb, 16);
+    poly1305_finalize_into(&st, tag_out);  # wipes st
     return 0;
 }
 
@@ -100,10 +105,8 @@ fn chacha20poly1305_encrypt(key, nonce, aad, aad_len, pt, pt_len, ct_out, tag_ou
     if (aad_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
     if (pt_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
 
-    # Banked (3.9.6): function-scope static (quirk #1) raced under
-    # concurrent ChaCha20-Poly1305. Plain `var` + per-lane wipe.
-    var bk = cbank();
-    var otk[2048];   var otkb = &otk + bk * 32;   # 32 * SIGIL_CRYPTO_BANKS
+    # The one-time key: a per-call stack local, wiped below (3.13.14).
+    var otk[32];   var otkb = &otk;
     _cp_keygen(key, nonce, otkb);
 
     chacha20_xor(key, nonce, 1, pt, pt_len, ct_out);
@@ -127,11 +130,10 @@ fn chacha20poly1305_decrypt(key, nonce, aad, aad_len, ct, ct_len, tag, pt_out): 
     if (aad_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
     if (ct_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
 
-    # Banked (3.9.6): function-scope statics (quirk #1) raced under
-    # concurrent ChaCha20-Poly1305. Plain `var` + per-lane wipe.
-    var bk = cbank();
-    var otk[2048];      var otkb      = &otk      + bk * 32;   # 32 * SIGIL_CRYPTO_BANKS
-    var expected[1024]; var expectedb = &expected + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
+    # The one-time key and the expected tag: per-call stack locals, wiped
+    # below (3.13.14).
+    var otk[32];        var otkb      = &otk;
+    var expected[16];   var expectedb = &expected;
     _cp_keygen(key, nonce, otkb);
 
     # Verify the tag over the received ciphertext BEFORE deriving
