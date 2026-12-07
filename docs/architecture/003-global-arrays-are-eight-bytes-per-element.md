@@ -58,10 +58,10 @@ right for a reason nobody had identified.
   [001](001-var-array-static-semantics.md)), so it is both correct under
   concurrency *and* eight times cheaper per declared unit. 3.12.9 took this
   route for all of `rsa.cyr` and `bignum.cyr`.
-- **Do not "fix" this by dividing the declared size by 8.** The index
-  arithmetic in banked code (`&X + cbank() * N`) is written in bytes and is
-  correct as it stands; shrinking the declaration would produce out-of-bounds
-  lanes. Either leave the global sized as it is, or localise it.
+- **Do not "fix" this by dividing the declared size by 8.** Declare a byte
+  buffer as `var g: u8[N]` (N bytes, 16-byte aligned — what 3.14.0 did for the
+  AES-NI / SHA-NI self-test buffers), or localise it. (The banked code this
+  warning was written for, `&X + cbank() * N`, was retired at 3.14.0.)
 
 ## Remaining exposure
 

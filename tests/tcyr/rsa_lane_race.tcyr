@@ -1,18 +1,19 @@
-# rsa_lane_race.tcyr — 3.12.5. The RSA verify path is correct under LANE ALIASING.
+# rsa_lane_race.tcyr — 3.12.5. The RSA verify path is correct when threads run it at once
+# (under LANE ALIASING until 3.14.0; the name is historical).
 #
-# WHY THIS EXISTS. `cbank()` hands out 63 lanes and never releases one, so any tree
-# with more than 63 lifetime crypto-touching threads has colliding pairs. The banked
+# WHY THIS EXISTS. Through 3.13.13 `cbank()` handed out 63 lanes and never released one, so any
+# tree with more than 63 lifetime crypto-touching threads had colliding pairs. The banked
 # verify workspace then let a sibling corrupt this thread's operands. 3.12.2 accepted
 # 888 of 400,000 FORGED signatures; 3.12.3 closed that but verified only 1 of 2,000
 # VALID ones; 3.12.4 localised the Montgomery scratch and reached 712 of 2,000.
 # 3.12.5 localises the last shared buffer (`bn_mod`).
 #
-# ⚠ DETERMINISTIC, NOT A RACE TEST. Both threads pin to lane 1 with
-# `_crypto_lane_alias(1)` (`crypto_bank_set(1)` until 3.13.14 made lanes exclusive), reproducing
-# by construction the aliasing that 100 workers over 63 lanes reached by wrap. Three earlier
-# harness attempts failed precisely because they waited for the counter to wrap and the workers
-# landed on lanes 0 and 1 — a test that cannot collide proves nothing. The gate is an invariant
-# that must hold under EVERY interleaving: a valid signature ALWAYS verifies, a forged one NEVER does.
+# Until 3.14.0 both threads pinned lane 1 with `_crypto_lane_alias(1)`, reproducing by
+# construction the aliasing that 100 workers over 63 lanes reached by wrap (three earlier
+# harness attempts that waited for the counter to wrap landed on lanes 0 and 1 and proved
+# nothing). 3.14.0 removed the lanes, so the threads now just run at once. The gate is an
+# invariant that must hold under EVERY interleaving: a valid signature ALWAYS verifies, a forged
+# one NEVER does.
 # Shape borrowed from agnosai/tests/server_auth_lane_race.tcyr.
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -24,7 +25,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 include "lib/ct.cyr"
@@ -39,6 +39,7 @@ include "src/sha256.cyr"
 include "src/hex.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
+include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
@@ -58,7 +59,7 @@ var _pssgood = 0; var _pssbad = 0;
 var _pokA = 0; var _pbadA = 0;
 var _pokB = 0; var _pbadB = 0;
 
-# 3.12.9 — the SIGN path, same pinned-lane construction. Until this release
+# 3.12.9 — the SIGN path, the same two-thread construction. Until 3.12.9
 # the whole sign / blind / CRT workspace was 23 banked globals, so this pair
 # could not have passed. It was never covered before because the banking was
 # "by design" (secret residue + per-lane wipe) — but the Bellcore
@@ -76,8 +77,6 @@ var _ssokB = 0; var _ssbadB = 0;
 var _siters = 40;
 
 fn _wA(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _wB
     var i = 0;
     while (i < _iters) {
         if (rsa_pkcs1v15_verify_sha256(_n, 256, _e, 3, _msg, 33, _good, 256) == 1) { _okA = _okA + 1; }
@@ -87,8 +86,6 @@ fn _wA(arg): i64 {
     return 0;
 }
 fn _wB(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _wA
     var i = 0;
     while (i < _iters) {
         if (rsa_pkcs1v15_verify_sha256(_n, 256, _e, 3, _msg, 33, _good, 256) == 1) { _okB = _okB + 1; }
@@ -99,8 +96,6 @@ fn _wB(arg): i64 {
 }
 
 fn _pA(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _pB
     var i = 0;
     while (i < _iters) {
         if (rsa_pss_verify_sha256(_n, 256, _e, 3, _msg, 33, _pssgood, 256) == 1) { _pokA = _pokA + 1; }
@@ -110,8 +105,6 @@ fn _pA(arg): i64 {
     return 0;
 }
 fn _pB(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _pA
     var i = 0;
     while (i < _iters) {
         if (rsa_pss_verify_sha256(_n, 256, _e, 3, _msg, 33, _pssgood, 256) == 1) { _pokB = _pokB + 1; }
@@ -122,8 +115,6 @@ fn _pB(arg): i64 {
 }
 
 fn _sA(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _sB
     var sigbuf[256];
     var i = 0;
     while (i < _siters) {
@@ -138,8 +129,6 @@ fn _sA(arg): i64 {
 }
 
 fn _sB(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _sA
     var sigbuf[256];
     var i = 0;
     while (i < _siters) {
@@ -161,7 +150,7 @@ fn main(): i64 {
     _good = hex_decode("1deecf28b83e745e556f3d3799d17707f5e4960bcc5dbeeb2cb2ac586bbc51dac76ea3d1579915fd1b1640d73f7a657059ef17325c4e0aa7c69acece7ce64b8ad74c8dc2b564b806f6b8ee3969d0ddbe7d41fbba2761f10f97e9d589bfe55720a0221ddfed24815be862ee6e6907395e88737c43b0c731ced78bf3512b4c5c421e00d1fa1389ae9983adf8e7115f19223f409885c79e7895ba7daffb89bcb5111c8045391d2c374ede6da84297d12b8dea99f79a0d502b80f806a5e0dce5b17b4dfef7971204d85ad040941ece7f77f46c6d4a8bd8df5211c1fd48e95f7eb6748ead5867c0bc8e0e2e521810c7dc788aec537362d3cfbfd79d37e5aa5159ce0a", 512);
     _forged = hex_decode("1deecf28b83e745e556f3d3799d17707f5e4960bcc5dbeeb2cb2ac586bbc51dac76ea3d1579915fd1b1640d73f7a657059ef17325c4e0aa7c69acece7ce64b8ad74c8dc2b564b806f6b8ee3969d0ddbe7d41fbba2761f10f97e9d589bfe55720a0221ddfed24815be862ee6e6907395e88737c43b0c731ced78bf3512b4c5c421e00d1fa1389ae9983adf8e7115f19223f409885c79e7895ba7daffb89bcb5111c8045391d2c374ede6da84297d12b8dea99f79a0d502b80f806a5e0dce5b17b4dfef7971204d85ad040941ece7f77f46c6d4a8bd8df5211c1fd48e95f7eb6748ead5867c0bc8e0e2e521810c7dc788aec537362d3cfbfd79d37e5aa5159ce0b", 512);
 
-    test_group("RSA verify under lane aliasing (both threads pinned to lane 1)");
+    test_group("RSA verify two threads at once (pinned to one lane until 3.14.0)");
     var ta = thread_create(&_wA, 0);
     var tb = thread_create(&_wB, 0);
     thread_join(ta); thread_join(tb);
@@ -169,8 +158,8 @@ fn main(): i64 {
     assert_eq(_badA + _badB, 0, "NO forged signature ever verified");
     assert_eq(_okA + _okB, 800, "EVERY valid signature verified (3.12.3: 1/2000, .4: 712/2000)");
 
-    # ---- PSS, same pinned-lane construction (3.12.6) ----
-    test_group("RSA-PSS verify under lane aliasing (both threads pinned to lane 1)");
+    # ---- PSS, the same two-thread construction (3.12.6) ----
+    test_group("RSA-PSS verify two threads at once (pinned to one lane until 3.14.0)");
     _pssgood = hex_decode("712ab16b81d204ca44a45bcb3c117ea8f226d50785cd32f316dbc16b56492ec4f01d9213644a4f22e37c142298131c7f3e5b2be4a4d3bd3cd92b81451f304b639b1671bd4ae86c90c7fc54d00b4a57479692bff328c44af2d10b58c58f846379f57d52ea5d6ae0db86d4eb68db8832360f276a28cb471b08d25cf2cdb80a623935a06d3a4321507adc8eafe48e736136afc9e5ecdd113bb010b2d914f8ad70bdb7759e9c92968a1e1c59fec7d84ca5413e4dc949d8eff72ee0a2397da61a7a38a48cda1198b8317f2b275e446dff9313f03cda9fd010a76e3b4c3d712ee4ce152405502e91dfce3b4b07e9f97e5a4b872169726dd05ae1a39a57294e33beef5e", 512);
     _pssbad  = hex_decode("712ab16b81d204ca44a45bcb3c117ea8f226d50785cd32f316dbc16b56492ec4f01d9213644a4f22e37c142298131c7f3e5b2be4a4d3bd3cd92b81451f304b639b1671bd4ae86c90c7fc54d00b4a57479692bff328c44af2d10b58c58f846379f57d52ea5d6ae0db86d4eb68db8832360f276a28cb471b08d25cf2cdb80a623935a06d3a4321507adc8eafe48e736136afc9e5ecdd113bb010b2d914f8ad70bdb7759e9c92968a1e1c59fec7d84ca5413e4dc949d8eff72ee0a2397da61a7a38a48cda1198b8317f2b275e446dff9313f03cda9fd010a76e3b4c3d712ee4ce152405502e91dfce3b4b07e9f97e5a4b872169726dd05ae1a39a57294e33beef5f", 512);
     var pa = thread_create(&_pA, 0);
@@ -186,8 +175,8 @@ fn main(): i64 {
     assert_eq(_pbadA + _pbadB, 0, "NO forged PSS signature ever verified");
     assert_eq(_pokA + _pokB, 800, "EVERY valid PSS signature verified (banked: 791/800)");
 
-    # ---- SIGN, same pinned-lane construction (3.12.9) ----
-    test_group("RSA v1.5 sign under lane aliasing (both threads pinned to lane 1)");
+    # ---- SIGN, the same two-thread construction (3.12.9) ----
+    test_group("RSA v1.5 sign two threads at once (pinned to one lane until 3.14.0)");
     # Parse the key on the MAIN thread before spawning: `alloc`/`hashmap`/`vec`
     # are not thread-safe (CLAUDE.md quirk #7), and `rsa_privkey_from_der`
     # allocates. The workers only read `_skey`.

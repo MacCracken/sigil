@@ -68,16 +68,16 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 - **Cryptographic RNG** — kernel CSPRNG via the stdlib `random_bytes`
   (getrandom / getentropy / ProcessPrng), fail-closed (no weak fallback)
 
-> **Concurrency (since 3.9.7):** every reachable concurrent crypto path is
-> race-free — per-thread `cbank()` lanes back all banked scratch (no caller
-> mutex). **Since 3.13.6 first use is race-free too**: every lazily-built table
-> is claimed and published atomically, and a worker that makes the process's
-> first crypto call no longer leaves the main thread without its thread-local
-> block. Calling `crypto_tls_main_init()` (and, for ECDSA, `ecdsa_p256_warm()` /
-> `ecdsa_p384_warm()`) once on the main thread before spawning workers is
-> optional now: it moves the one-time table builds off the first request and
-> skips a per-call thread-pointer check while the main thread has done no
-> crypto (ADR 0007).
+> **Concurrency (since 3.14.0):** every crypto working buffer is a stack array
+> of the call that uses it, so any number of threads can run any primitive at
+> once — no caller mutex, no per-thread lane, no ceiling, nothing refused
+> ([ADR 0010](docs/adr/0010-retire-the-crypto-lanes.md); 3.9.7 to 3.13.15 used
+> per-thread `cbank()` lanes, retired at 3.14.0). **Since 3.13.6 first use is
+> race-free too**: every lazily-built table is claimed and published
+> atomically. Calling `crypto_tls_main_init()` (and, for ECDSA,
+> `ecdsa_p256_warm()` / `ecdsa_p384_warm()`) once on the main thread before
+> spawning workers is optional: it moves the one-time table builds off the
+> first request.
 
 ## Modules
 
@@ -205,14 +205,14 @@ snapshot:
 
 - **Auto-included** (cyrius pulls these on symbol reference — nothing for a
   consumer to do): `syscalls`, `alloc`, `freelist`, `assert`, `str`,
-  `string`, `vec`, `hashmap`, `io`, `fs`, `fmt`, `result`, `fnptr`, `bayan`,
+  `string`, `vec`, `hashmap`, `io`, `fs`, `fmt`, `result`, `fnptr`,
   `chrono`, `tagged`, `process`, `slice` (`bench` for the benchmark harness).
-  (`json` + `bigint` were carved into `bayan` at cyrius 6.1.25; 6.2.x ships
-  neither standalone. The snapshot sigil pins at 3.13.0 carries **bayan 1.5.6**,
-  whose `u256_*` compat aliases back sigil's big-integer arithmetic — bayan is a
-  *stdlib module*, not a pinned `[deps.*]` entry, so its only machine-visible
-  trace is the `lib/bayan.cyr` hash in `cyrius.lock`. `sys` (for `sys_uname`)
-  joined the set at 3.12.18.)
+  `sys` (for `sys_uname`) joined the set at 3.12.18. **bayan left at 3.14.0**
+  ([ADR 0011](docs/adr/0011-own-the-u256-helpers-drop-bayan.md)): sigil's 256-bit
+  helpers are its own (`src/u256.cyr`), so no sigil bundle requires
+  `lib/bayan.cyr` and its ~300 KB of Unicode tables any more. A consumer that
+  called bayan itself and got it through sigil's Requires block must now
+  include it.
 - **Opt-in** (*not* in the cyrius auto-prepend union). Since **3.13.10**
   `dist/sigil.cyr` includes them itself, in the compile-verified `# Requires`
   block the cyrius 6.6.18 `distlib` writes at its top (the leaves of
@@ -221,15 +221,16 @@ snapshot:
     every verify path
   - `lib/keccak.cyr` — `shake256` for ML-DSA-65 (default-on since 3.7.6)
   - `lib/thread.cyr` — `thread_create` / `thread_join`, parallel batch verify
-  - `lib/thread_local.cyr` — per-thread crypto banks (`cbank()`), every banked
-    primitive
+  - `lib/thread_local.cyr` — sigil's one per-thread slot (the handle-less
+    Poly1305 stream, and `crypto_tls_main_init`'s main-thread block; the
+    per-thread crypto lanes until 3.14.0)
   - `lib/random.cyr` — `random_bytes` (kernel CSPRNG: getrandom / getentropy /
     ProcessPrng), every keygen / nonce / blinding draw (since 3.7.15)
 
   See [Usage](#usage--stdlib-include-order-36) below for the include order and
   why omitting these is a **runtime** crash under cyrius 6.1.x. Requires
   **cyrius ≥ 6.4.65** — `lib/thread_local.cyr` itself shipped in 6.0.52, but
-  since 3.12.1 `src/crypto_scratch.cyr` claims its bank slot from the
+  since 3.12.1 `src/crypto_scratch.cyr` claims its slot from the
   `thread_local_alloc` slot allocator, which landed in 6.4.65.
 
 ### AGNOS first-party libraries — no git deps
@@ -276,7 +277,7 @@ modules, leaving lib selection to you). This is the same opt-in pattern as
 include "lib/ct.cyr"             # ct_eq_bytes / ct_eq_bytes_lens / ct_select — every constant-time compare (all verify paths)
 include "lib/keccak.cyr"         # shake256 / _keccak_* — ML-DSA-65 post-quantum signing (default-on since 3.7.6)
 include "lib/thread.cyr"         # thread_create / thread_join — parallel-batch verify
-include "lib/thread_local.cyr"   # thread_local_init/get/set — per-thread crypto banks
+include "lib/thread_local.cyr"   # thread_local_init/get/set — sigil's per-thread slot
 include "lib/random.cyr"         # random_bytes — kernel CSPRNG for keygen/nonce/blinding (getrandom/getentropy/ProcessPrng)
 include "lib/sigil.cyr"          # sigil itself — MUST come last
 
@@ -304,14 +305,13 @@ fn main(): i64 {
 - **`lib/keccak.cyr`** — `shake256` drives ML-DSA-65, which is **default-on since
   3.7.6** (the `-D SIGIL_PQC` gate was dropped). Required even if you never call
   the PQC surface, unless you DCE it out (`CYRIUS_DCE=1`).
-- **`lib/thread.cyr` / `lib/thread_local.cyr`** — 3.6 replaced the
-  `_sigil_batch_mutex` with per-thread crypto-scratch *banks* backed by
-  thread-local storage. `cbank()` is on the hot path of **every** banked
-  primitive (`sha_ni` onward) and lazily calls `thread_local_init()` — plus,
-  since 3.12.1, `thread_local_alloc()` to claim sigil's bank slot instead of
-  squatting a hardcoded index — so even a single *serial* `sha256` /
-  `ed25519_verify` / `sv_verify_*` reaches it: the dependency is
-  unconditional, not parallel-batch-only.
+- **`lib/thread.cyr` / `lib/thread_local.cyr`** — `thread_create` /
+  `thread_join` run `sv_verify_batch`'s parallel workers; thread-local storage
+  holds sigil's one slot, which the handle-less Poly1305 stream and
+  `crypto_tls_main_init` (called by `sv_verify_batch` and cyrius's
+  `lib/tls.cyr`) reach. Until 3.14.0 every banked primitive read its crypto
+  lane from that slot, so even a serial `sha256` needed it; since 3.14.0 the
+  hashes, MACs, AEADs and curves do not touch it.
 
 > ⚠️ **Omitting any of these is a runtime crash, not a build failure.** Cyrius
 > only *warns* on an undefined function (`undefined function 'thread_local_init'`,
@@ -442,6 +442,13 @@ fixed a **shipped-code signing bug**: the signer hashed `pe[0, pe_len)` while
 firmware hashes through the 8-byte pad up to the certificate table, so any image
 whose length was not 8-aligned got a structurally valid signature that firmware
 would reject.
+
+**v3.13.x — cyrius 6.6.6 → 6.7.9, security fixes, constant-time EC (3.13.8:
+ECDH and ECDSA signing on `src/ec_ct.cyr`).** **v3.14.0 — no crypto lanes.**
+`cbank()` and its lane pool are retired (every working buffer is per call; ADR
+0010), sigil owns its u256 helpers and no bundle requires bayan (ADR 0011),
+RSA verify takes 8,192-bit keys, SHA-512 is about 4× faster, and the pin is
+cyrius 6.7.18. See [CHANGELOG `[3.14.0]`](CHANGELOG.md).
 
 See [`docs/development/roadmap.md`](docs/development/roadmap.md) for the full
 forward-looking work + backlog, and [`CHANGELOG.md`](CHANGELOG.md) for

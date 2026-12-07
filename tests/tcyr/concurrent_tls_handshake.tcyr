@@ -28,9 +28,10 @@
 # `fl_alloc` mac_data buffer is deferred to 3.9.7 (the underlying ChaCha20 +
 # Poly1305 primitives it composes ARE banked + tested here). If any two threads
 # aliased a lane (a banking bug, or the old bank-0 collision) the concurrent
-# results would be corrupted and differ from the serial (bank-0) reference. The
-# byte-for-byte equality check is the race detector; a separate assertion
-# confirms auto-banking handed out lanes beyond the old 8-bank cap.
+# results would be corrupted and differ from the serial reference. The
+# byte-for-byte equality check is the race detector. (3.14.0 retired the lanes:
+# every buffer on these paths is per-call stack storage, so the 3.13.14 check
+# that no worker held a lane went with them.)
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -42,7 +43,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 include "lib/ct.cyr"
@@ -64,6 +64,7 @@ include "src/sha512.cyr"
 include "src/sha384.cyr"
 include "src/hmac_sha384.cyr"
 include "src/hkdf_sha384.cyr"
+include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 
@@ -88,7 +89,6 @@ var _h_gct    = 0;       # N × 32  AES-256-GCM ciphertext
 var _h_gtag   = 0;       # N × 16  AES-256-GCM tag
 var _h_cct    = 0;       # N × 32  ChaCha20 keystream-XOR output
 var _h_ctag   = 0;       # N × 16  Poly1305 MAC
-var _h_bank   = 0;       # N × 8   the auto-assigned cbank() each worker saw
 
 # Serial (bank-0) reference outputs.
 var _e_sig    = 0;
@@ -123,11 +123,10 @@ fn _h_compute(idx, sig, okm384, okm256, th, gct, gtag, cct, ctag): i64 {
     return 0;
 }
 
-# One worker: deliberately does NOT call crypto_bank_set. Records the lane it holds (3.13.14:
-# none — these paths take no lane), then hammers its slot to widen the race window.
+# One worker: deliberately does NOT call crypto_bank_set (a no-op since 3.13.14). Hammers its
+# slot to widen the race window.
 fn _h_worker(arg): i64 {
     var idx = load64(arg);
-    store64(_h_bank + idx * 8, cbank());
     var rep = 0;
     while (rep < 50) {
         _h_compute(idx, _h_sig + idx * 64, _h_okm384 + idx * 48,
@@ -161,7 +160,6 @@ fn main() {
     _h_gtag   = alloc(N * 16);
     _h_cct    = alloc(N * 32);
     _h_ctag   = alloc(N * 16);
-    _h_bank   = alloc(N * 8);
     _e_sig    = alloc(N * 64);
     _e_okm384 = alloc(N * 48);
     _e_okm256 = alloc(N * 32);
@@ -233,7 +231,6 @@ fn main() {
     var th_bad = 0;
     var gcm_bad = 0;
     var cp_bad = 0;
-    var max_bank = 0;
     i = 0;
     while (i < N) {
         if (ct_eq_bytes(_h_sig + i * 64, _e_sig + i * 64, 64) == 0) { sig_bad = sig_bad + 1; }
@@ -244,8 +241,6 @@ fn main() {
         if (ct_eq_bytes(_h_gtag + i * 16, _e_gtag + i * 16, 16) == 0) { gcm_bad = gcm_bad + 1; }
         if (ct_eq_bytes(_h_cct + i * 32, _e_cct + i * 32, 32) == 0) { cp_bad = cp_bad + 1; }
         if (ct_eq_bytes(_h_ctag + i * 16, _e_ctag + i * 16, 16) == 0) { cp_bad = cp_bad + 1; }
-        var b = load64(_h_bank + i * 8);
-        if (b > max_bank) { max_bank = b; }
         i = i + 1;
     }
     assert_eq(sig_bad, 0, "16 concurrent ed25519_sign workers match serial");
@@ -254,10 +249,6 @@ fn main() {
     assert_eq(th_bad, 0, "16 concurrent SHA-384 transcript workers match serial");
     assert_eq(gcm_bad, 0, "16 concurrent AES-256-GCM workers match serial");
     assert_eq(cp_bad, 0, "16 concurrent ChaCha20 + Poly1305 primitive workers match serial");
-    # 3.13.14: these paths index per-call stack arrays only, so they take no lane from the pool
-    # (until then each worker drew a lane for life, and this asserted one past the old 8-bank cap).
-    assert_eq(max_bank, 0, "no worker held a crypto lane");
-    assert_eq(crypto_banks_claimed(), 0, "  ...and none is held now");
 
     return assert_summary();
 }

@@ -1,6 +1,6 @@
 # 0007 — Auto-assigned crypto banks for concurrent TLS
 
-**Status**: Accepted
+**Status**: Superseded by [0010](0010-retire-the-crypto-lanes.md) (3.14.0: the crypto lanes are retired)
 **Date**: 2026-06-29
 
 ## Context

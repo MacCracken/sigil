@@ -268,8 +268,8 @@ fn _init_ed_p(): i64 {
         return 0;
     }
     if (atomic_cas(&_ed_p_inited, 0, 1) == 1) {
-        _ed_p = u256_from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
-        _mod_38 = u256_from(38);
+        _ed_p = _sg_u256_from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+        _mod_38 = _sg_u256_from(38);
         atomic_fence();
         atomic_store(&_ed_p_inited, 2);
         return 0;
@@ -287,17 +287,15 @@ fn _init_ed_p(): i64 {
 fn u512_mod_p(out, val): i64 {
     _init_ed_p();
 
-    # Per-thread banked scratch (3.6): every `var X[N]` here is a
-    # static function-scope global (CLAUDE.md quirk #1), so each
-    # batch-verify worker carves its own lane. One `cbank()` read per
-    # call; all lanes derive from the same bank index.
-    var bk = cbank();
-    var aH[2048];   var aHb = &aH + bk * 32;     # 32 * SIGIL_CRYPTO_BANKS
-    var aL[2048];   var aLb = &aL + bk * 32;
-    var prod[4096]; var prodb = &prod + bk * 64; # 64 * SIGIL_CRYPTO_BANKS
-    var lowp[2048]; var lowpb = &lowp + bk * 32;
-    var r[2048];    var rb = &r + bk * 32;
-    var extra[2048];var extrab = &extra + bk * 32;
+    # Per-call stack scratch (3.14.0). 3.6 to 3.13.x carved each buffer per
+    # crypto lane, when a function-scope `var X[N]` was believed static
+    # (CLAUDE.md quirk #1); per call and per thread since cyrius 6.3.15.
+    var aH[32];   var aHb = &aH;
+    var aL[32];   var aLb = &aL;
+    var prod[64]; var prodb = &prod;
+    var lowp[32]; var lowpb = &lowp;
+    var r[32];    var rb = &r;
+    var extra[32];var extrab = &extra;
 
     store64(aHb, load64(val + 32));
     store64(aHb + 8, load64(val + 40));
@@ -316,7 +314,7 @@ fn u512_mod_p(out, val): i64 {
     store64(lowpb + 16, load64(prodb + 16));
     store64(lowpb + 24, load64(prodb + 24));
 
-    var carry = u256_add(rb, aLb, lowpb);
+    var carry = _sg_u256_add(rb, aLb, lowpb);
     var overflow = carry + load64(prodb + 32);
 
     while (overflow > 0) {
@@ -324,14 +322,14 @@ fn u512_mod_p(out, val): i64 {
         store64(extrab + 8, 0);
         store64(extrab + 16, 0);
         store64(extrab + 24, 0);
-        overflow = u256_add(rb, rb, extrab);
+        overflow = _sg_u256_add(rb, rb, extrab);
     }
 
-    while (u256_cmp(rb, _ed_p) >= 0) {
-        u256_sub(rb, rb, _ed_p);
+    while (_sg_u256_cmp(rb, _ed_p) >= 0) {
+        _sg_u256_sub(rb, rb, _ed_p);
     }
 
-    u256_copy(out, rb);
+    _sg_u256_copy(out, rb);
     return 0;
 }
 
@@ -344,8 +342,8 @@ fn u512_mod_p(out, val): i64 {
 # is not examined. Returns 0.
 fn fp_add(r, a, b): i64 {
     _init_ed_p();
-    u256_add(r, a, b);
-    if (u256_cmp(r, _ed_p) >= 0) { u256_sub(r, r, _ed_p); }
+    _sg_u256_add(r, a, b);
+    if (_sg_u256_cmp(r, _ed_p) >= 0) { _sg_u256_sub(r, r, _ed_p); }
     return 0;
 }
 
@@ -353,8 +351,8 @@ fn fp_add(r, a, b): i64 {
 # when it borrows (a value-dependent branch). Returns 0.
 fn fp_sub(r, a, b): i64 {
     _init_ed_p();
-    var borrow = u256_sub(r, a, b);
-    if (borrow > 0) { u256_add(r, r, _ed_p); }
+    var borrow = _sg_u256_sub(r, a, b);
+    if (borrow > 0) { _sg_u256_add(r, r, _ed_p); }
     return 0;
 }
 
@@ -362,11 +360,11 @@ fn fp_sub(r, a, b): i64 {
 # on that test). Returns 0.
 fn fp_neg(r, a): i64 {
     _init_ed_p();
-    if (u256_is_zero(a) == 1) {
-        u256_copy(r, a);
+    if (_sg_u256_is_zero(a) == 1) {
+        _sg_u256_copy(r, a);
         return 0;
     }
-    u256_sub(r, _ed_p, a);
+    _sg_u256_sub(r, _ed_p, a);
     return 0;
 }
 
@@ -374,12 +372,10 @@ fn fp_neg(r, a): i64 {
 # u512_mod_p, so any 256-bit operands work and r is fully reduced (< p). The
 # product goes to scratch first, so r may alias a or b. Returns 0.
 fn fp_mul(r, a, b): i64 {
-    # Per-thread banked scratch (3.6): `var prod[N]` is a static
-    # function-scope global (CLAUDE.md quirk #1). Each batch-verify
-    # worker uses its own 64-byte lane so concurrent field
-    # multiplies on the [h]A / [S]B ladders never collide.
-    var prod[4096];                       # 64 * SIGIL_CRYPTO_BANKS
-    var prodb = &prod + cbank() * 64;
+    # Per-call stack scratch (3.14.0; carved per crypto lane from 3.6, when
+    # array locals were static).
+    var prod[64];
+    var prodb = &prod;
     u256_mul_full(prodb, a, b);
     u512_mod_p(r, prodb);
     return 0;
@@ -399,16 +395,15 @@ fn fp_sq(r, a): i64 {
 # it only with a public exponent. Returns 0.
 fn fp_pow(r, base, exp): i64 {
     _init_ed_p();
-    # Per-thread banked scratch (3.6) — see fp_mul / u512_mod_p.
-    var bk = cbank();
-    var tmp[2048];      var tmpb = &tmp + bk * 32;       # 32 * SIGIL_CRYPTO_BANKS
-    var result[2048];   var resultb = &result + bk * 32;
-    var base_buf[2048]; var base_bufb = &base_buf + bk * 32;
+    # Per-call stack scratch — see fp_mul / u512_mod_p.
+    var tmp[32];      var tmpb = &tmp;
+    var result[32];   var resultb = &result;
+    var base_buf[32]; var base_bufb = &base_buf;
     store64(resultb, 1);
     store64(resultb + 8, 0);
     store64(resultb + 16, 0);
     store64(resultb + 24, 0);
-    u256_copy(base_bufb, base);
+    _sg_u256_copy(base_bufb, base);
     var i = 0;
     while (i < 256) {
         var limb_idx = i / 64;
@@ -416,13 +411,13 @@ fn fp_pow(r, base, exp): i64 {
         var bit = (load64(exp + limb_idx * 8) >> bit_idx) & 1;
         if (bit == 1) {
             fp_mul(tmpb, resultb, base_bufb);
-            u256_copy(resultb, tmpb);
+            _sg_u256_copy(resultb, tmpb);
         }
         fp_mul(tmpb, base_bufb, base_bufb);
-        u256_copy(base_bufb, tmpb);
+        _sg_u256_copy(base_bufb, tmpb);
         i = i + 1;
     }
-    u256_copy(r, resultb);
+    _sg_u256_copy(r, resultb);
     return 0;
 }
 
@@ -448,20 +443,17 @@ fn _fpi_sq_n(buf, n): i64 {
 # `a` is copied to scratch first, so r may alias a. Returns 0.
 fn fp_inv(r, a): i64 {
     _init_ed_p();
-    # Per-thread banked scratch (3.6): these 8 chain temporaries are
-    # static function-scope globals (CLAUDE.md quirk #1) and fp_inv is
-    # on the parallel verify path (ge_to_bytes → fp_inv), so each
-    # worker inverts into its own lane. One `cbank()` read per call.
-    var bk = cbank();
-    var t0[2048];    var t0b = &t0 + bk * 32;       # 32 * SIGIL_CRYPTO_BANKS
-    var z9[2048];    var z9b = &z9 + bk * 32;
-    var z11[2048];   var z11b = &z11 + bk * 32;
-    var z5[2048];    var z5b = &z5 + bk * 32;
-    var z10[2048];   var z10b = &z10 + bk * 32;
-    var z50[2048];   var z50b = &z50 + bk * 32;
-    var z100[2048];  var z100b = &z100 + bk * 32;
-    var a_buf[2048]; var a_bufb = &a_buf + bk * 32;
-    u256_copy(a_bufb, a);
+    # Per-call stack scratch: the 8 chain temporaries (fp_inv is on the
+    # parallel verify path, ge_to_bytes → fp_inv) — see fp_mul.
+    var t0[32];    var t0b = &t0;
+    var z9[32];    var z9b = &z9;
+    var z11[32];   var z11b = &z11;
+    var z5[32];    var z5b = &z5;
+    var z10[32];   var z10b = &z10;
+    var z50[32];   var z50b = &z50;
+    var z100[32];  var z100b = &z100;
+    var a_buf[32]; var a_bufb = &a_buf;
+    _sg_u256_copy(a_bufb, a);
 
     # z2 in t0: t0 = a^2
     fp_sq(t0b, a_bufb);
@@ -488,7 +480,7 @@ fn fp_inv(r, a): i64 {
     # t0 = t0^(2^20) * t0 = a^(2^40 - 1)
     # Save current t0 into z9 (which is dead after this point —
     # the last use was building z11).
-    u256_copy(z9b, t0b);
+    _sg_u256_copy(z9b, t0b);
     _fpi_sq_n(t0b, 20);
     fp_mul(t0b, t0b, z9b);
 

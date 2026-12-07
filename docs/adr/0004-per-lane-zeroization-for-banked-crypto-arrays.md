@@ -1,6 +1,6 @@
 # 0004 — Per-lane zeroization for banked crypto arrays
 
-**Status**: Accepted
+**Status**: Superseded by [0010](0010-retire-the-crypto-lanes.md) (3.14.0: no banked arrays remain; secret buffers are per-call stack arrays wiped before return)
 **Date**: 2026-06-16
 
 ## Context

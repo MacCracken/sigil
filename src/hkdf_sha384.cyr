@@ -44,10 +44,8 @@ fn hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk_out48): i64 {
 
     # RFC 5869 §2.2: a NULL/empty salt is HashLen (48) zero bytes.
     if (salt_len == 0) {
-        # Banked (3.9.6): static global (quirk #1), banked per `cbank()`
-        # lane for the concurrent-handshake fix.
-        var bk = cbank();
-        var zero_salt384[3072];   var zsb = &zero_salt384 + bk * 48;   # 48 * SIGIL_CRYPTO_BANKS
+        # A per-call stack array (3.14.0; per crypto lane from 3.9.6).
+        var zero_salt384[48];   var zsb = &zero_salt384;
         memset(zsb, 0, 48);
         hmac_sha384(zsb, 48, ikm, ikm_len, prk_out48);
         return 0;
@@ -73,19 +71,18 @@ fn hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk_out48): i64 {
 #  -2   on out_len > 255*48 (RFC 5869 §2.3 cap)
 
 # HMAC-SHA384 over the concatenation s1 || s2 || s3 (any segment may be
-# empty — pass len 0). Writes the 48-byte MAC to `out`. Fully banked /
-# thread-safe (3.9.6): the SHA-384 analogue of `_hkdf_hmac_seg3`. Lets
+# empty — pass len 0). Writes the 48-byte MAC to `out`. Thread-safe
+# (3.9.6; per-call stack scratch since 3.14.0): the SHA-384 analogue of `_hkdf_hmac_seg3`. Lets
 # hkdf_expand_sha384 compute T(i) = HMAC(PRK, T(i-1) || info || counter)
 # WITHOUT the pre-3.9.6 process-global `fl_alloc`'d concat scratch
 # (`_hkdf384_scratch`) that raced + crashed under concurrent
 # TLS_AES_256_GCM_SHA384 handshakes. Block B = 128, digest L = 48.
 fn _hkdf384_hmac_seg3(key, key_len, s1, l1, s2, l2, s3, l3, out): i64 {
-    var bk = cbank();
-    var kprime384[8192];     var kprime384b     = &kprime384     + bk * 128;  # 128 * SIGIL_CRYPTO_BANKS
-    var ipad384[8192];       var ipad384b       = &ipad384       + bk * 128;
-    var opad384[8192];       var opad384b       = &opad384       + bk * 128;
-    var inner_hash384[3072]; var inner_hash384b = &inner_hash384 + bk * 48;   # 48 * SIGIL_CRYPTO_BANKS
-    var hctx[13312];         var hctxb          = &hctx          + bk * 208;  # 208 * SIGIL_CRYPTO_BANKS (reused)
+    var kprime384[128];     var kprime384b = &kprime384;
+    var ipad384[128];       var ipad384b = &ipad384;
+    var opad384[128];       var opad384b = &opad384;
+    var inner_hash384[48]; var inner_hash384b = &inner_hash384;
+    var hctx[208];         var hctxb = &hctx;   # (reused)
 
     memset(kprime384b, 0, 128);
     if (key_len > 128) {
@@ -128,16 +125,13 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
     if (out_len > 12240) { return (0 - 2); }
     if (out_len == 0) { return 0; }
 
-    # Per-worker banked round state (3.9.6 — concurrent-TLS-handshake
-    # fix). t384_prev/t384_current are HMAC outputs (key material per RFC
-    # 5869); cbuf holds the 1-byte round counter. All were `secret var`/
-    # globals (static, quirk #1) raced under concurrent handshakes.
-    # Banked across `cbank()` lanes; plain `var` + per-lane wipe
-    # (quirk #9). The HMAC input is streamed via `_hkdf384_hmac_seg3`.
-    var bk = cbank();
-    var t384_prev[3072];    var t384_prevb = &t384_prev    + bk * 48;   # 48 * SIGIL_CRYPTO_BANKS
-    var t384_current[3072]; var t384_currb = &t384_current + bk * 48;
-    var cbuf[64];           var cbufb      = &cbuf         + bk * 1;    # 1-byte counter * SIGIL_CRYPTO_BANKS
+    # Per-call stack round state (3.14.0; per crypto lane 3.9.6 to 3.13.x).
+    # t384_prev/t384_current are HMAC outputs (key material per RFC 5869),
+    # wiped on return; cbuf holds the 1-byte round counter. The HMAC input
+    # is streamed via `_hkdf384_hmac_seg3`.
+    var t384_prev[48];    var t384_prevb = &t384_prev;
+    var t384_current[48]; var t384_currb = &t384_current;
+    var cbuf[8];           var cbufb = &cbuf;   # the 1-byte counter
     memset(t384_prevb, 0, 48);
 
     var produced = 0;
@@ -162,7 +156,7 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
         counter = counter + 1;
     }
 
-    # Per-lane secret zeroization (replaces the lost `secret var`).
+    # Secret zeroization, explicit on return.
     memset(t384_prevb, 0, 48);
     memset(t384_currb, 0, 48);
     return 0;
@@ -180,12 +174,9 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
 #  -1   on negative-length input
 #  -2   on out_len > 255*48
 fn hkdf_sha384(salt, salt_len, ikm, ikm_len, info, info_len, out, out_len): i64 {
-    # PRK is key material. Banked (3.9.6): was a `secret var` static
-    # global (quirk #1) raced under concurrent handshakes. Plain `var` +
-    # per-lane wipe on every return path (quirk #9), including the
-    # extract-error path where the lane may still hold a prior PRK.
-    var bk = cbank();
-    var prk384[3072];   var prk384b = &prk384 + bk * 48;   # 48 * SIGIL_CRYPTO_BANKS
+    # PRK is key material: a per-call stack array (3.14.0), wiped on every
+    # return path, including the extract-error path.
+    var prk384[48];   var prk384b = &prk384;
     var rc1 = hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk384b);
     if (rc1 != 0) { memset(prk384b, 0, 48); return rc1; }
     var rc2 = hkdf_expand_sha384(prk384b, 48, info, info_len, out, out_len);

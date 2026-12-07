@@ -28,10 +28,12 @@
 #   • The final r comparison is a plain `u256_eq` — fine, since every
 #     verify input is public.
 #
-# Working state lives in cbank()-banked module globals, a pattern from
-# before cyrius 6.3.15 made array locals per-call stack storage
-# (CLAUDE.md quirk #1, revised 3.12.3). Same pattern as
-# `bigint_ext.cyr` and `ed25519.cyr`; 3.14.0 retires the banking.
+# Working state lives in per-call stack arrays (3.14.0), so verify runs
+# on any number of threads at once with no lane to hold and nothing to
+# refuse. Through 3.13.15 it lived in lane-indexed module globals (one
+# slice per crypto lane, from before cyrius 6.3.15 made array locals
+# per-call stack storage — CLAUDE.md quirk #1); 3.13.14 made those lanes a
+# pool, which refused the 65th concurrent verify (agnosai's 2026-11-05 issue).
 
 # ================================================================
 # Curve constants — initialised on first call via `_p256_init`.
@@ -53,10 +55,7 @@ var _p256_b = 0;
 var _p256_gx = 0;
 var _p256_gy = 0;
 
-# Long-lived scratch (one allocation each, reused per call)
-var _p256_prod = 0;        # 512-bit (64 B) full-product scratch
-var _p256_tmp1 = 0;        # 32 B scratch
-var _p256_tmp2 = 0;        # 32 B scratch
+# Init-time constant
 var _p256_one  = 0;        # constant 1 (256-bit)
 
 var _p256_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
@@ -64,15 +63,12 @@ var _p256_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 fn _p256_init(): i64 {
     if (atomic_load(&_p256_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p256_inited) == 0) { return 0; }
-    _p256_p  = u256_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
-    _p256_n  = u256_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
-    _p256_b  = u256_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b");
-    _p256_gx = u256_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296");
-    _p256_gy = u256_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
-    _p256_prod = alloc(64 * SIGIL_CRYPTO_BANKS);
-    _p256_tmp1 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_tmp2 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_one  = u256_from(1);
+    _p256_p  = _sg_u256_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+    _p256_n  = _sg_u256_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    _p256_b  = _sg_u256_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b");
+    _p256_gx = _sg_u256_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296");
+    _p256_gy = _sg_u256_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+    _p256_one  = _sg_u256_from(1);
     _sigil_once_publish(&_p256_inited);
     return 0;
 }
@@ -154,7 +150,6 @@ fn u256_store_be(dst, src): i64 {
 # Process bits 255 .. 0 of `lo` into accumulator R (mod p),
 # given an initial R that is already in [0, p). Used by both p256_reduce
 # (val high half pre-loaded) and modular ops that need it directly.
-var _p256_R = 0;
 
 fn _p256_long_div_reduce(R, lo): i64 {
     var i = 255;
@@ -163,7 +158,7 @@ fn _p256_long_div_reduce(R, lo): i64 {
         var bit_off = i & 7;
         var bit = (load8(lo + byte_off) >> bit_off) & 1;
 
-        var carry = u256_shl1(R, R);
+        var carry = _sg_u256_shl1(R, R);
         store64(R, load64(R) | bit);
 
         # Single conditional subtract covers both branches:
@@ -172,9 +167,9 @@ fn _p256_long_div_reduce(R, lo): i64 {
         # When carry == 1 the unsigned wraparound of R - p gives the correct
         # residue because the implied +2^256 cancels.
         if (carry == 1) {
-            u256_sub(R, R, _p256_p);
+            _sg_u256_sub(R, R, _p256_p);
         } else {
-            if (u256_cmp(R, _p256_p) >= 0) { u256_sub(R, R, _p256_p); }
+            if (_sg_u256_cmp(R, _p256_p) >= 0) { _sg_u256_sub(R, R, _p256_p); }
         }
         i = i - 1;
     }
@@ -187,18 +182,18 @@ fn _p256_long_div_reduce(R, lo): i64 {
 # now uses the fast Solinas path below (3.7.0).
 fn _p256_reduce_longdiv(out, val): i64 {
     _p256_init();
-    if (_p256_R == 0) { _sigil_lazy_scratch(&_p256_R, 32 * SIGIL_CRYPTO_BANKS); }
-    var _p256_Rb = _p256_R + _crypto_lane() * 32;
+    var _p256_R[32];
+    var _p256_Rb = &_p256_R;
 
     # Initialise R = high half of val, pre-reduce if R >= p.
     store64(_p256_Rb + 0, load64(val + 32));
     store64(_p256_Rb + 8, load64(val + 40));
     store64(_p256_Rb + 16, load64(val + 48));
     store64(_p256_Rb + 24, load64(val + 56));
-    if (u256_cmp(_p256_Rb, _p256_p) >= 0) { u256_sub(_p256_Rb, _p256_Rb, _p256_p); }
+    if (_sg_u256_cmp(_p256_Rb, _p256_p) >= 0) { _sg_u256_sub(_p256_Rb, _p256_Rb, _p256_p); }
 
     _p256_long_div_reduce(_p256_Rb, val);
-    u256_copy(out, _p256_Rb);
+    _sg_u256_copy(out, _p256_Rb);
     return 0;
 }
 
@@ -219,7 +214,6 @@ fn _p256_reduce_longdiv(out, val): i64 {
 # Validated byte-for-byte against `_p256_reduce_longdiv` over random and
 # edge inputs in ecdsa_p256.tcyr.
 # ================================================================
-var _p256_sol_t = 0;        # single 256-bit term scratch
 
 # Read 32-bit word `idx` (0..15, little-endian) from a 64-byte product.
 fn _p256_wd(prod, idx): i64 {
@@ -241,14 +235,14 @@ fn _p256_mk(out, w0, w1, w2, w3, w4, w5, w6, w7): i64 {
 # Reduce a single term in [0, 2^256) into [0, p256): one conditional
 # subtract (a term < 2^256 < 2·p256).
 fn _p256_sol_red1(t): i64 {
-    if (u256_cmp(t, _p256_p) >= 0) { u256_sub(t, t, _p256_p); }
+    if (_sg_u256_cmp(t, _p256_p) >= 0) { _sg_u256_sub(t, t, _p256_p); }
     return 0;
 }
 
 fn _p256_solinas_reduce(out, val): i64 {
     _p256_init();
-    if (_p256_sol_t == 0) { _sigil_lazy_scratch(&_p256_sol_t, 32 * SIGIL_CRYPTO_BANKS); }
-    var T = _p256_sol_t + _crypto_lane() * 32;
+    var _p256_sol_t[32];
+    var T = &_p256_sol_t;
 
     var c0 = _p256_wd(val, 0);   var c1 = _p256_wd(val, 1);
     var c2 = _p256_wd(val, 2);   var c3 = _p256_wd(val, 3);
@@ -311,37 +305,38 @@ fn p256_reduce(out, val): i64 {
 # r = (a + b) mod p
 fn fp_p256_add(r, a, b): i64 {
     _p256_init();
-    var carry = u256_add(r, a, b);
+    var carry = _sg_u256_add(r, a, b);
     # If a 257-bit carry occurred, treat as (R + 2^256) and subtract p
     # (same trick as the long-division reduce: u256_sub wraparound
     # supplies the implicit +2^256). After: r < 2^256 always.
     if (carry == 1) {
-        u256_sub(r, r, _p256_p);
+        _sg_u256_sub(r, r, _p256_p);
     }
-    if (u256_cmp(r, _p256_p) >= 0) { u256_sub(r, r, _p256_p); }
+    if (_sg_u256_cmp(r, _p256_p) >= 0) { _sg_u256_sub(r, r, _p256_p); }
     return 0;
 }
 
 # r = (a - b) mod p (handles underflow by adding p)
 fn fp_p256_sub(r, a, b): i64 {
     _p256_init();
-    var borrow = u256_sub(r, a, b);
-    if (borrow > 0) { u256_add(r, r, _p256_p); }
+    var borrow = _sg_u256_sub(r, a, b);
+    if (borrow > 0) { _sg_u256_add(r, r, _p256_p); }
     return 0;
 }
 
 # r = (-a) mod p
 fn fp_p256_neg(r, a): i64 {
     _p256_init();
-    if (u256_is_zero(a) == 1) { u256_copy(r, a); return 0; }
-    u256_sub(r, _p256_p, a);
+    if (_sg_u256_is_zero(a) == 1) { _sg_u256_copy(r, a); return 0; }
+    _sg_u256_sub(r, _p256_p, a);
     return 0;
 }
 
 # r = (a * b) mod p
 fn fp_p256_mul(r, a, b): i64 {
     _p256_init();
-    var _p256_prodb = _p256_prod + _crypto_lane() * 64;
+    var _p256_prod[64];
+    var _p256_prodb = &_p256_prod;
     u256_mul_full(_p256_prodb, a, b);
     p256_reduce(r, _p256_prodb);
     return 0;
@@ -366,39 +361,24 @@ fn fp_p256_sq(r, a): i64 {
 # x and y are 32-byte LE u256 limb buffers (the post-load_be form).
 # ================================================================
 
-var _onc_lhs = 0;
-var _onc_rhs = 0;
-var _onc_tmp = 0;
-var _onc_three_x = 0;
-var _onc_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _onc_init(): i64 {
-    if (atomic_load(&_onc_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_onc_inited) == 0) { return 0; }
-    _p256_init();
-    _onc_lhs = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _onc_rhs = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _onc_tmp = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _onc_three_x = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_onc_inited);
-    return 0;
-}
-
 # Returns 1 if affine (x, y) (32-byte LE-limb u256 buffers) is a valid P-256 point: both
 # coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
-fn _pt_is_on_curve_on_lane(x, y): i64 {
-    _onc_init();
-    var bk = _crypto_lane();
-    var _onc_lhsb = _onc_lhs + bk * 32;
-    var _onc_rhsb = _onc_rhs + bk * 32;
-    var _onc_tmpb = _onc_tmp + bk * 32;
-    var _onc_three_xb = _onc_three_x + bk * 32;
+fn pt_is_on_curve(x, y): i64 {
+    _p256_init();
+    var _onc_lhs[32];
+    var _onc_lhsb = &_onc_lhs;
+    var _onc_rhs[32];
+    var _onc_rhsb = &_onc_rhs;
+    var _onc_tmp[32];
+    var _onc_tmpb = &_onc_tmp;
+    var _onc_three_x[32];
+    var _onc_three_xb = &_onc_three_x;
     # Range check: 0 ≤ x < p and 0 ≤ y < p.
-    if (u256_cmp(x, _p256_p) >= 0) { return 0; }
-    if (u256_cmp(y, _p256_p) >= 0) { return 0; }
+    if (_sg_u256_cmp(x, _p256_p) >= 0) { return 0; }
+    if (_sg_u256_cmp(y, _p256_p) >= 0) { return 0; }
     # Reject point at infinity (encoded as (0, 0) in affine).
-    if (u256_is_zero(x) == 1) {
-        if (u256_is_zero(y) == 1) { return 0; }
+    if (_sg_u256_is_zero(x) == 1) {
+        if (_sg_u256_is_zero(y) == 1) { return 0; }
     }
     # lhs = y^2
     fp_p256_sq(_onc_lhsb, y);
@@ -409,17 +389,8 @@ fn _pt_is_on_curve_on_lane(x, y): i64 {
     fp_p256_add(_onc_three_xb, _onc_tmpb, x);
     fp_p256_sub(_onc_rhsb, _onc_rhsb, _onc_three_xb);
     fp_p256_add(_onc_rhsb, _onc_rhsb, _p256_b);
-    if (u256_eq(_onc_lhsb, _onc_rhsb) == 1) { return 1; }
+    if (_sg_u256_eq(_onc_lhsb, _onc_rhsb) == 1) { return 1; }
     return 0;
-}
-
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
-fn pt_is_on_curve(x, y): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _pt_is_on_curve_on_lane(x, y);
-    crypto_lane_leave();
-    return rc;
 }
 
 # ================================================================
@@ -432,9 +403,6 @@ fn pt_is_on_curve(x, y): i64 {
 # addition-chain" backlog item in docs/development/roadmap.md.
 # ================================================================
 
-var _p256_inv_tmp = 0;
-var _p256_inv_res = 0;
-var _p256_inv_base = 0;
 var _p256_inv_exp = 0;     # p-2, precomputed
 var _p256_inv_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
@@ -442,10 +410,7 @@ fn _p256_inv_init(): i64 {
     if (atomic_load(&_p256_inv_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p256_inv_inited) == 0) { return 0; }
     _p256_init();
-    _p256_inv_tmp  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_inv_res  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_inv_base = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_inv_exp  = u256_clone(_p256_p);
+    _p256_inv_exp  = _sg_u256_clone(_p256_p);
     # exp = p - 2
     store64(_p256_inv_exp, load64(_p256_inv_exp) - 2);
     _sigil_once_publish(&_p256_inv_inited);
@@ -458,16 +423,18 @@ fn _p256_inv_init(): i64 {
 # hot path anymore. If a == 0 the result is 0 (caller gates on s != 0).
 fn _fp_p256_inv_generic(r, a): i64 {
     _p256_inv_init();
-    var bk = _crypto_lane();
-    var _p256_inv_tmpb  = _p256_inv_tmp + bk * 32;
-    var _p256_inv_resb  = _p256_inv_res + bk * 32;
-    var _p256_inv_baseb = _p256_inv_base + bk * 32;
+    var _p256_inv_tmp[32];
+    var _p256_inv_tmpb = &_p256_inv_tmp;
+    var _p256_inv_res[32];
+    var _p256_inv_resb = &_p256_inv_res;
+    var _p256_inv_base[32];
+    var _p256_inv_baseb = &_p256_inv_base;
     # res = 1
     store64(_p256_inv_resb + 0, 1);
     store64(_p256_inv_resb + 8, 0);
     store64(_p256_inv_resb + 16, 0);
     store64(_p256_inv_resb + 24, 0);
-    u256_copy(_p256_inv_baseb, a);
+    _sg_u256_copy(_p256_inv_baseb, a);
 
     var i = 0;
     while (i < 256) {
@@ -476,13 +443,13 @@ fn _fp_p256_inv_generic(r, a): i64 {
         var bit = (load64(_p256_inv_exp + limb_idx * 8) >> bit_idx) & 1;
         if (bit == 1) {
             fp_p256_mul(_p256_inv_tmpb, _p256_inv_resb, _p256_inv_baseb);
-            u256_copy(_p256_inv_resb, _p256_inv_tmpb);
+            _sg_u256_copy(_p256_inv_resb, _p256_inv_tmpb);
         }
         fp_p256_sq(_p256_inv_tmpb, _p256_inv_baseb);
-        u256_copy(_p256_inv_baseb, _p256_inv_tmpb);
+        _sg_u256_copy(_p256_inv_baseb, _p256_inv_tmpb);
         i = i + 1;
     }
-    u256_copy(r, _p256_inv_resb);
+    _sg_u256_copy(r, _p256_inv_resb);
     return 0;
 }
 
@@ -501,27 +468,6 @@ fn _fp_p256_inv_generic(r, a): i64 {
 # uses src/ec_ct.cyr.) KAT-gated against `_fp_p256_inv_generic`
 # (ecdsa_p256.tcyr differential test).
 # ----------------------------------------------------------------
-var _p256fi_t1 = 0;  var _p256fi_t2 = 0;  var _p256fi_t3 = 0;
-var _p256fi_t6 = 0;  var _p256fi_t12 = 0; var _p256fi_t15 = 0;
-var _p256fi_t30 = 0; var _p256fi_t32 = 0; var _p256fi_acc = 0;
-var _p256fi_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _p256fi_init(): i64 {
-    if (atomic_load(&_p256fi_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_p256fi_inited) == 0) { return 0; }
-    _p256_init();
-    _p256fi_t1  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t2  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t3  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t6  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t12 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t15 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t30 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_t32 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256fi_acc = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_p256fi_inited);
-    return 0;
-}
 
 # In-place square `buf` n times (field, mod p). fp_p256_mul reads both
 # operands into _p256_prod before writing r, so r==a is alias-safe.
@@ -536,40 +482,48 @@ fn _fp_p256_sq_n(buf, n): i64 {
 
 # r = a^(-1) mod p via the fixed addition chain. a == 0 → 0.
 fn fp_p256_inv(r, a): i64 {
-    _p256fi_init();
-    var bk = _crypto_lane();
-    var _p256fi_t1b  = _p256fi_t1  + bk * 32;
-    var _p256fi_t2b  = _p256fi_t2  + bk * 32;
-    var _p256fi_t3b  = _p256fi_t3  + bk * 32;
-    var _p256fi_t6b  = _p256fi_t6  + bk * 32;
-    var _p256fi_t12b = _p256fi_t12 + bk * 32;
-    var _p256fi_t15b = _p256fi_t15 + bk * 32;
-    var _p256fi_t30b = _p256fi_t30 + bk * 32;
-    var _p256fi_t32b = _p256fi_t32 + bk * 32;
-    var _p256fi_accb = _p256fi_acc + bk * 32;
+    _p256_init();
+    var _p256fi_t1[32];
+    var _p256fi_t1b = &_p256fi_t1;
+    var _p256fi_t2[32];
+    var _p256fi_t2b = &_p256fi_t2;
+    var _p256fi_t3[32];
+    var _p256fi_t3b = &_p256fi_t3;
+    var _p256fi_t6[32];
+    var _p256fi_t6b = &_p256fi_t6;
+    var _p256fi_t12[32];
+    var _p256fi_t12b = &_p256fi_t12;
+    var _p256fi_t15[32];
+    var _p256fi_t15b = &_p256fi_t15;
+    var _p256fi_t30[32];
+    var _p256fi_t30b = &_p256fi_t30;
+    var _p256fi_t32[32];
+    var _p256fi_t32b = &_p256fi_t32;
+    var _p256fi_acc[32];
+    var _p256fi_accb = &_p256fi_acc;
     # --- 2^k-1 blocks ---
-    u256_copy(_p256fi_t1b, a);                            # t1  = a^(2^1-1)
+    _sg_u256_copy(_p256fi_t1b, a);                            # t1  = a^(2^1-1)
     fp_p256_sq(_p256fi_t2b, _p256fi_t1b);                 #       a^2
     fp_p256_mul(_p256fi_t2b, _p256fi_t2b, _p256fi_t1b);   # t2  = a^(2^2-1)
     fp_p256_sq(_p256fi_t3b, _p256fi_t2b);                 #       a^6
     fp_p256_mul(_p256fi_t3b, _p256fi_t3b, _p256fi_t1b);   # t3  = a^(2^3-1)
-    u256_copy(_p256fi_t6b, _p256fi_t3b);
+    _sg_u256_copy(_p256fi_t6b, _p256fi_t3b);
     _fp_p256_sq_n(_p256fi_t6b, 3);
     fp_p256_mul(_p256fi_t6b, _p256fi_t6b, _p256fi_t3b);   # t6  = a^(2^6-1)
-    u256_copy(_p256fi_t12b, _p256fi_t6b);
+    _sg_u256_copy(_p256fi_t12b, _p256fi_t6b);
     _fp_p256_sq_n(_p256fi_t12b, 6);
     fp_p256_mul(_p256fi_t12b, _p256fi_t12b, _p256fi_t6b); # t12 = a^(2^12-1)
-    u256_copy(_p256fi_t15b, _p256fi_t12b);
+    _sg_u256_copy(_p256fi_t15b, _p256fi_t12b);
     _fp_p256_sq_n(_p256fi_t15b, 3);
     fp_p256_mul(_p256fi_t15b, _p256fi_t15b, _p256fi_t3b); # t15 = a^(2^15-1)
-    u256_copy(_p256fi_t30b, _p256fi_t15b);
+    _sg_u256_copy(_p256fi_t30b, _p256fi_t15b);
     _fp_p256_sq_n(_p256fi_t30b, 15);
     fp_p256_mul(_p256fi_t30b, _p256fi_t30b, _p256fi_t15b);# t30 = a^(2^30-1)
-    u256_copy(_p256fi_t32b, _p256fi_t30b);
+    _sg_u256_copy(_p256fi_t32b, _p256fi_t30b);
     _fp_p256_sq_n(_p256fi_t32b, 2);
     fp_p256_mul(_p256fi_t32b, _p256fi_t32b, _p256fi_t2b); # t32 = a^(2^32-1)
     # --- assemble a^(p-2) ---
-    u256_copy(_p256fi_accb, _p256fi_t32b);               # [255:224] 1^32
+    _sg_u256_copy(_p256fi_accb, _p256fi_t32b);               # [255:224] 1^32
     _fp_p256_sq_n(_p256fi_accb, 31);                     # [223:193] 0^31
     fp_p256_sq(_p256fi_accb, _p256fi_accb);              # [192] 1
     fp_p256_mul(_p256fi_accb, _p256fi_accb, _p256fi_t1b);
@@ -597,8 +551,6 @@ fn fp_p256_inv(r, a): i64 {
 #   • u1 = e * s^(-1) mod n, u2 = r * s^(-1) mod n
 # ================================================================
 
-var _p256_n_R = 0;
-
 fn _p256_long_div_reduce_n(R, lo): i64 {
     var i = 255;
     while (i >= 0) {
@@ -606,13 +558,13 @@ fn _p256_long_div_reduce_n(R, lo): i64 {
         var bit_off = i & 7;
         var bit = (load8(lo + byte_off) >> bit_off) & 1;
 
-        var carry = u256_shl1(R, R);
+        var carry = _sg_u256_shl1(R, R);
         store64(R, load64(R) | bit);
 
         if (carry == 1) {
-            u256_sub(R, R, _p256_n);
+            _sg_u256_sub(R, R, _p256_n);
         } else {
-            if (u256_cmp(R, _p256_n) >= 0) { u256_sub(R, R, _p256_n); }
+            if (_sg_u256_cmp(R, _p256_n) >= 0) { _sg_u256_sub(R, R, _p256_n); }
         }
         i = i - 1;
     }
@@ -622,44 +574,40 @@ fn _p256_long_div_reduce_n(R, lo): i64 {
 # r = val mod n (val is 512-bit, r is 256-bit)
 fn n_reduce(out, val): i64 {
     _p256_init();
-    if (_p256_n_R == 0) { _sigil_lazy_scratch(&_p256_n_R, 32 * SIGIL_CRYPTO_BANKS); }
-    var _p256_n_Rb = _p256_n_R + _crypto_lane() * 32;
+    var _p256_n_R[32];
+    var _p256_n_Rb = &_p256_n_R;
     store64(_p256_n_Rb + 0, load64(val + 32));
     store64(_p256_n_Rb + 8, load64(val + 40));
     store64(_p256_n_Rb + 16, load64(val + 48));
     store64(_p256_n_Rb + 24, load64(val + 56));
-    if (u256_cmp(_p256_n_Rb, _p256_n) >= 0) { u256_sub(_p256_n_Rb, _p256_n_Rb, _p256_n); }
+    if (_sg_u256_cmp(_p256_n_Rb, _p256_n) >= 0) { _sg_u256_sub(_p256_n_Rb, _p256_n_Rb, _p256_n); }
     _p256_long_div_reduce_n(_p256_n_Rb, val);
-    u256_copy(out, _p256_n_Rb);
+    _sg_u256_copy(out, _p256_n_Rb);
     return 0;
 }
 
 # r = a mod n for a 256-bit `a` (avoid full 512-bit reduce when not needed).
 fn fn_p256_reduce256(out, a): i64 {
     _p256_init();
-    u256_copy(out, a);
-    if (u256_cmp(out, _p256_n) >= 0) { u256_sub(out, out, _p256_n); }
+    _sg_u256_copy(out, a);
+    if (_sg_u256_cmp(out, _p256_n) >= 0) { _sg_u256_sub(out, out, _p256_n); }
     return 0;
 }
 
 # r = (a * b) mod n
-var _p256_n_prod = 0;
 
-# r = (a * b) mod n: 512-bit product in cbank() lane scratch, then n_reduce long division.
+# r = (a * b) mod n: 512-bit product in stack scratch, then n_reduce long division.
 # r may alias a and/or b (both are consumed before r is written).
 fn fn_p256_mul(r, a, b): i64 {
     _p256_init();
-    if (_p256_n_prod == 0) { _sigil_lazy_scratch(&_p256_n_prod, 64 * SIGIL_CRYPTO_BANKS); }
-    var _p256_n_prodb = _p256_n_prod + _crypto_lane() * 64;
+    var _p256_n_prod[64];
+    var _p256_n_prodb = &_p256_n_prod;
     u256_mul_full(_p256_n_prodb, a, b);
     n_reduce(r, _p256_n_prodb);
     return 0;
 }
 
 # r = a^(-1) mod n (Fermat: a^(n-2) mod n).
-var _p256_ninv_tmp = 0;
-var _p256_ninv_res = 0;
-var _p256_ninv_base = 0;
 var _p256_ninv_exp = 0;
 var _p256_ninv_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
@@ -667,10 +615,7 @@ fn _p256_ninv_init(): i64 {
     if (atomic_load(&_p256_ninv_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p256_ninv_inited) == 0) { return 0; }
     _p256_init();
-    _p256_ninv_tmp  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_ninv_res  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_ninv_base = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _p256_ninv_exp  = u256_clone(_p256_n);
+    _p256_ninv_exp  = _sg_u256_clone(_p256_n);
     store64(_p256_ninv_exp, load64(_p256_ninv_exp) - 2);
     _sigil_once_publish(&_p256_ninv_inited);
     return 0;
@@ -683,15 +628,17 @@ fn _p256_ninv_init(): i64 {
 # real win on this path.
 fn _fn_p256_inv_generic(r, a): i64 {
     _p256_ninv_init();
-    var bk = _crypto_lane();
-    var _p256_ninv_tmpb  = _p256_ninv_tmp  + bk * 32;
-    var _p256_ninv_resb  = _p256_ninv_res  + bk * 32;
-    var _p256_ninv_baseb = _p256_ninv_base + bk * 32;
+    var _p256_ninv_tmp[32];
+    var _p256_ninv_tmpb = &_p256_ninv_tmp;
+    var _p256_ninv_res[32];
+    var _p256_ninv_resb = &_p256_ninv_res;
+    var _p256_ninv_base[32];
+    var _p256_ninv_baseb = &_p256_ninv_base;
     store64(_p256_ninv_resb + 0, 1);
     store64(_p256_ninv_resb + 8, 0);
     store64(_p256_ninv_resb + 16, 0);
     store64(_p256_ninv_resb + 24, 0);
-    u256_copy(_p256_ninv_baseb, a);
+    _sg_u256_copy(_p256_ninv_baseb, a);
 
     var i = 0;
     while (i < 256) {
@@ -700,13 +647,13 @@ fn _fn_p256_inv_generic(r, a): i64 {
         var bit = (load64(_p256_ninv_exp + limb_idx * 8) >> bit_idx) & 1;
         if (bit == 1) {
             fn_p256_mul(_p256_ninv_tmpb, _p256_ninv_resb, _p256_ninv_baseb);
-            u256_copy(_p256_ninv_resb, _p256_ninv_tmpb);
+            _sg_u256_copy(_p256_ninv_resb, _p256_ninv_tmpb);
         }
         fn_p256_mul(_p256_ninv_tmpb, _p256_ninv_baseb, _p256_ninv_baseb);
-        u256_copy(_p256_ninv_baseb, _p256_ninv_tmpb);
+        _sg_u256_copy(_p256_ninv_baseb, _p256_ninv_tmpb);
         i = i + 1;
     }
-    u256_copy(r, _p256_ninv_resb);
+    _sg_u256_copy(r, _p256_ninv_resb);
     return 0;
 }
 
@@ -727,29 +674,26 @@ fn _fn_p256_inv_generic(r, a): i64 {
 # writes r only after consuming a,b into _p256_n_prod, so r==a==b
 # (in-place squaring) is alias-safe. KAT-gated vs the generic above.
 # ----------------------------------------------------------------
-var _p256si_tbl = 0;     # 16 × 32 B table; table[i] = a^i at +i*32
-var _p256si_acc = 0;
 var _p256si_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 fn _p256si_init(): i64 {
     if (atomic_load(&_p256si_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p256si_inited) == 0) { return 0; }
     _p256_ninv_init();           # ensures _p256_ninv_exp = n - 2
-    _p256si_tbl = alloc(512 * SIGIL_CRYPTO_BANKS);
-    _p256si_acc = alloc(32 * SIGIL_CRYPTO_BANKS);
     _sigil_once_publish(&_p256si_inited);
     return 0;
 }
 
-# r = a^(-1) mod n = a^(n-2) via the fixed 4-bit window above (a^1..a^15 table in cbank() lane
+# r = a^(-1) mod n = a^(n-2) via the fixed 4-bit window above (a^1..a^15 table in stack
 # scratch; schedule set by the public exponent n-2). a == 0 gives 0; r may alias a.
 fn fn_p256_inv(r, a): i64 {
     _p256si_init();
-    var bk = _crypto_lane();
-    var _p256si_tblb = _p256si_tbl + bk * 512;
-    var _p256si_accb = _p256si_acc + bk * 32;
+    var _p256si_tbl[512];
+    var _p256si_tblb = &_p256si_tbl;
+    var _p256si_acc[32];
+    var _p256si_accb = &_p256si_acc;
     # table[1] = a; table[i] = table[i-1] * a  (i = 2..15)
-    u256_copy(_p256si_tblb + 32, a);
+    _sg_u256_copy(_p256si_tblb + 32, a);
     var ti = 2;
     while (ti < 16) {
         fn_p256_mul(_p256si_tblb + ti * 32, _p256si_tblb + (ti - 1) * 32, a);
@@ -774,7 +718,7 @@ fn fn_p256_inv(r, a): i64 {
         }
         ni = ni - 1;
     }
-    u256_copy(r, _p256si_accb);
+    _sg_u256_copy(r, _p256si_accb);
     return 0;
 }
 
@@ -810,7 +754,7 @@ fn pt_set_infinity(p): i64 {
 
 # Returns 1 if `p` is the point at infinity (Z == 0), else 0.
 fn pt_is_infinity(p): i64 {
-    if (u256_is_zero(_pt_z(p)) == 1) { return 1; }
+    if (_sg_u256_is_zero(_pt_z(p)) == 1) { return 1; }
     return 0;
 }
 
@@ -842,8 +786,8 @@ fn pt_cswap(swap, a, b): i64 {
 
 # Load an affine point (x, y) into Jacobian (x, y, 1).
 fn pt_from_affine(p, x, y): i64 {
-    u256_copy(_pt_x(p), x);
-    u256_copy(_pt_y(p), y);
+    _sg_u256_copy(_pt_x(p), x);
+    _sg_u256_copy(_pt_y(p), y);
     store64(_pt_z(p) + 0, 1);
     store64(_pt_z(p) + 8, 0);
     store64(_pt_z(p) + 16, 0);
@@ -853,21 +797,17 @@ fn pt_from_affine(p, x, y): i64 {
 
 # Convert Jacobian → affine. Out_x, out_y receive the affine coords.
 # Returns 0 if p is the point at infinity (no inverse), 1 otherwise.
-var _pt_aff_zinv  = 0;
-var _pt_aff_zinv2 = 0;
-var _pt_aff_zinv3 = 0;
 
 # out_x = X/Z^2, out_y = Y/Z^3 (32-byte LE-limb buffers) via one fp_p256_inv. Returns 1, or 0
 # with out_x/out_y untouched if `p` is the point at infinity.
-fn _pt_to_affine_on_lane(out_x, out_y, p): i64 {
+fn pt_to_affine(out_x, out_y, p): i64 {
     if (pt_is_infinity(p) == 1) { return 0; }
-    if (_pt_aff_zinv  == 0) { _sigil_lazy_scratch(&_pt_aff_zinv, 32 * SIGIL_CRYPTO_BANKS); }
-    if (_pt_aff_zinv2 == 0) { _sigil_lazy_scratch(&_pt_aff_zinv2, 32 * SIGIL_CRYPTO_BANKS); }
-    if (_pt_aff_zinv3 == 0) { _sigil_lazy_scratch(&_pt_aff_zinv3, 32 * SIGIL_CRYPTO_BANKS); }
-    var bk = _crypto_lane();
-    var _pt_aff_zinvb  = _pt_aff_zinv  + bk * 32;
-    var _pt_aff_zinv2b = _pt_aff_zinv2 + bk * 32;
-    var _pt_aff_zinv3b = _pt_aff_zinv3 + bk * 32;
+    var _pt_aff_zinv[32];
+    var _pt_aff_zinvb = &_pt_aff_zinv;
+    var _pt_aff_zinv2[32];
+    var _pt_aff_zinv2b = &_pt_aff_zinv2;
+    var _pt_aff_zinv3[32];
+    var _pt_aff_zinv3b = &_pt_aff_zinv3;
 
     fp_p256_inv(_pt_aff_zinvb, _pt_z(p));
     fp_p256_sq(_pt_aff_zinv2b, _pt_aff_zinvb);
@@ -875,16 +815,6 @@ fn _pt_to_affine_on_lane(out_x, out_y, p): i64 {
     fp_p256_mul(out_x, _pt_x(p), _pt_aff_zinv2b);
     fp_p256_mul(out_y, _pt_y(p), _pt_aff_zinv3b);
     return 1;
-}
-
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0,
-# out_x / out_y untouched.
-fn pt_to_affine(out_x, out_y, p): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _pt_to_affine_on_lane(out_x, out_y, p);
-    crypto_lane_leave();
-    return rc;
 }
 
 # ----------------------------------------------------------------
@@ -899,49 +829,29 @@ fn pt_to_affine(out_x, out_y, p): i64 {
 #   Y3 = alpha * (4*beta - X3) - 8 * gamma^2
 # ----------------------------------------------------------------
 
-var _ptd_delta = 0;
-var _ptd_gamma = 0;
-var _ptd_beta  = 0;
-var _ptd_alpha = 0;
-var _ptd_t1    = 0;
-var _ptd_t2    = 0;
-var _ptd_x3    = 0;
-var _ptd_y3    = 0;
-var _ptd_z3    = 0;
-var _ptd_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _ptd_init(): i64 {
-    if (atomic_load(&_ptd_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_ptd_inited) == 0) { return 0; }
-    _ptd_delta = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_gamma = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_beta  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_alpha = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_t1    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_t2    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_x3    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_y3    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ptd_z3    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_ptd_inited);
-    return 0;
-}
-
 # out = 2p (Jacobian, dbl-2001-b with a = -3; formulas above); returns early with out =
 # infinity when p is infinity. out may alias p: every coord of p is read before out is written.
 fn pt_double(out, p): i64 {
     _p256_init();
-    _ptd_init();
     if (pt_is_infinity(p) == 1) { pt_set_infinity(out); return 0; }
-    var bk = _crypto_lane();
-    var _ptd_deltab = _ptd_delta + bk * 32;
-    var _ptd_gammab = _ptd_gamma + bk * 32;
-    var _ptd_betab  = _ptd_beta  + bk * 32;
-    var _ptd_alphab = _ptd_alpha + bk * 32;
-    var _ptd_t1b    = _ptd_t1    + bk * 32;
-    var _ptd_t2b    = _ptd_t2    + bk * 32;
-    var _ptd_x3b    = _ptd_x3    + bk * 32;
-    var _ptd_y3b    = _ptd_y3    + bk * 32;
-    var _ptd_z3b    = _ptd_z3    + bk * 32;
+    var _ptd_delta[32];
+    var _ptd_deltab = &_ptd_delta;
+    var _ptd_gamma[32];
+    var _ptd_gammab = &_ptd_gamma;
+    var _ptd_beta[32];
+    var _ptd_betab = &_ptd_beta;
+    var _ptd_alpha[32];
+    var _ptd_alphab = &_ptd_alpha;
+    var _ptd_t1[32];
+    var _ptd_t1b = &_ptd_t1;
+    var _ptd_t2[32];
+    var _ptd_t2b = &_ptd_t2;
+    var _ptd_x3[32];
+    var _ptd_x3b = &_ptd_x3;
+    var _ptd_y3[32];
+    var _ptd_y3b = &_ptd_y3;
+    var _ptd_z3[32];
+    var _ptd_z3b = &_ptd_z3;
 
     # delta = Z^2
     fp_p256_sq(_ptd_deltab, _pt_z(p));
@@ -983,9 +893,9 @@ fn pt_double(out, p): i64 {
     fp_p256_add(_ptd_t1b, _ptd_t1b, _ptd_t1b);       # 8*gamma^2
     fp_p256_sub(_ptd_y3b, _ptd_y3b, _ptd_t1b);
 
-    u256_copy(_pt_x(out), _ptd_x3b);
-    u256_copy(_pt_y(out), _ptd_y3b);
-    u256_copy(_pt_z(out), _ptd_z3b);
+    _sg_u256_copy(_pt_x(out), _ptd_x3b);
+    _sg_u256_copy(_pt_y(out), _ptd_y3b);
+    _sg_u256_copy(_pt_z(out), _ptd_z3b);
     return 0;
 }
 
@@ -1007,73 +917,45 @@ fn pt_double(out, p): i64 {
 # P=-Q → infinity.
 # ----------------------------------------------------------------
 
-var _pta_z1z1 = 0;
-var _pta_z2z2 = 0;
-var _pta_u1   = 0;
-var _pta_u2   = 0;
-var _pta_s1   = 0;
-var _pta_s2   = 0;
-var _pta_h    = 0;
-var _pta_i    = 0;
-var _pta_j    = 0;
-var _pta_r    = 0;
-var _pta_v    = 0;
-var _pta_t1   = 0;
-var _pta_t2   = 0;
-var _pta_x3   = 0;
-var _pta_y3   = 0;
-var _pta_z3   = 0;
-var _pta_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _pta_init(): i64 {
-    if (atomic_load(&_pta_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_pta_inited) == 0) { return 0; }
-    _pta_z1z1 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_z2z2 = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_u1   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_u2   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_s1   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_s2   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_h    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_i    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_j    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_r    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_v    = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_t1   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_t2   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_x3   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_y3   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _pta_z3   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_pta_inited);
-    return 0;
-}
-
 # out = p + q (Jacobian, add-2007-bl; formulas above); out may alias p or q. Branches on the
 # special cases (p or q at infinity, p == q, p == -q), so it is not constant-time.
 fn pt_add(out, p, q): i64 {
     _p256_init();
-    _pta_init();
 
     if (pt_is_infinity(p) == 1) { pt_copy(out, q); return 0; }
     if (pt_is_infinity(q) == 1) { pt_copy(out, p); return 0; }
-
-    var bk = _crypto_lane();
-    var _pta_z1z1b = _pta_z1z1 + bk * 32;
-    var _pta_z2z2b = _pta_z2z2 + bk * 32;
-    var _pta_u1b   = _pta_u1   + bk * 32;
-    var _pta_u2b   = _pta_u2   + bk * 32;
-    var _pta_s1b   = _pta_s1   + bk * 32;
-    var _pta_s2b   = _pta_s2   + bk * 32;
-    var _pta_hb    = _pta_h    + bk * 32;
-    var _pta_ib    = _pta_i    + bk * 32;
-    var _pta_jb    = _pta_j    + bk * 32;
-    var _pta_rb    = _pta_r    + bk * 32;
-    var _pta_vb    = _pta_v    + bk * 32;
-    var _pta_t1b   = _pta_t1   + bk * 32;
-    var _pta_t2b   = _pta_t2   + bk * 32;
-    var _pta_x3b   = _pta_x3   + bk * 32;
-    var _pta_y3b   = _pta_y3   + bk * 32;
-    var _pta_z3b   = _pta_z3   + bk * 32;
+    var _pta_z1z1[32];
+    var _pta_z1z1b = &_pta_z1z1;
+    var _pta_z2z2[32];
+    var _pta_z2z2b = &_pta_z2z2;
+    var _pta_u1[32];
+    var _pta_u1b = &_pta_u1;
+    var _pta_u2[32];
+    var _pta_u2b = &_pta_u2;
+    var _pta_s1[32];
+    var _pta_s1b = &_pta_s1;
+    var _pta_s2[32];
+    var _pta_s2b = &_pta_s2;
+    var _pta_h[32];
+    var _pta_hb = &_pta_h;
+    var _pta_i[32];
+    var _pta_ib = &_pta_i;
+    var _pta_j[32];
+    var _pta_jb = &_pta_j;
+    var _pta_r[32];
+    var _pta_rb = &_pta_r;
+    var _pta_v[32];
+    var _pta_vb = &_pta_v;
+    var _pta_t1[32];
+    var _pta_t1b = &_pta_t1;
+    var _pta_t2[32];
+    var _pta_t2b = &_pta_t2;
+    var _pta_x3[32];
+    var _pta_x3b = &_pta_x3;
+    var _pta_y3[32];
+    var _pta_y3b = &_pta_y3;
+    var _pta_z3[32];
+    var _pta_z3b = &_pta_z3;
 
     # Z1Z1, Z2Z2
     fp_p256_sq(_pta_z1z1b, _pt_z(p));
@@ -1093,8 +975,8 @@ fn pt_add(out, p, q): i64 {
     fp_p256_sub(_pta_hb, _pta_u2b, _pta_u1b);
 
     # If H == 0: either P == Q (double) or P == -Q (infinity).
-    if (u256_is_zero(_pta_hb) == 1) {
-        if (u256_eq(_pta_s1b, _pta_s2b) == 1) {
+    if (_sg_u256_is_zero(_pta_hb) == 1) {
+        if (_sg_u256_eq(_pta_s1b, _pta_s2b) == 1) {
             return pt_double(out, p);
         } else {
             pt_set_infinity(out);
@@ -1133,9 +1015,9 @@ fn pt_add(out, p, q): i64 {
     fp_p256_sub(_pta_t2b, _pta_t2b, _pta_z2z2b);
     fp_p256_mul(_pta_z3b, _pta_t2b, _pta_hb);
 
-    u256_copy(_pt_x(out), _pta_x3b);
-    u256_copy(_pt_y(out), _pta_y3b);
-    u256_copy(_pt_z(out), _pta_z3b);
+    _sg_u256_copy(_pt_x(out), _pta_x3b);
+    _sg_u256_copy(_pt_y(out), _pta_y3b);
+    _sg_u256_copy(_pt_z(out), _pta_z3b);
     return 0;
 }
 
@@ -1153,32 +1035,42 @@ fn pt_add(out, p, q): i64 {
 # skips the nibble==0 / identity entry).
 fn pt_add_mixed(out, p, qx, qy): i64 {
     _p256_init();
-    _pta_init();
 
     if (pt_is_infinity(p) == 1) {
-        u256_copy(_pt_x(out), qx);
-        u256_copy(_pt_y(out), qy);
+        _sg_u256_copy(_pt_x(out), qx);
+        _sg_u256_copy(_pt_y(out), qy);
         store64(_pt_z(out) + 0, 1);
         store64(_pt_z(out) + 8, 0);
         store64(_pt_z(out) + 16, 0);
         store64(_pt_z(out) + 24, 0);
         return 0;
     }
-
-    var bk = _crypto_lane();
-    var _pta_z1z1b = _pta_z1z1 + bk * 32;
-    var _pta_u2b   = _pta_u2   + bk * 32;
-    var _pta_s2b   = _pta_s2   + bk * 32;
-    var _pta_hb    = _pta_h    + bk * 32;
-    var _pta_ib    = _pta_i    + bk * 32;
-    var _pta_jb    = _pta_j    + bk * 32;
-    var _pta_rb    = _pta_r    + bk * 32;
-    var _pta_vb    = _pta_v    + bk * 32;
-    var _pta_t1b   = _pta_t1   + bk * 32;
-    var _pta_t2b   = _pta_t2   + bk * 32;
-    var _pta_x3b   = _pta_x3   + bk * 32;
-    var _pta_y3b   = _pta_y3   + bk * 32;
-    var _pta_z3b   = _pta_z3   + bk * 32;
+    var _pta_z1z1[32];
+    var _pta_z1z1b = &_pta_z1z1;
+    var _pta_u2[32];
+    var _pta_u2b = &_pta_u2;
+    var _pta_s2[32];
+    var _pta_s2b = &_pta_s2;
+    var _pta_h[32];
+    var _pta_hb = &_pta_h;
+    var _pta_i[32];
+    var _pta_ib = &_pta_i;
+    var _pta_j[32];
+    var _pta_jb = &_pta_j;
+    var _pta_r[32];
+    var _pta_rb = &_pta_r;
+    var _pta_v[32];
+    var _pta_vb = &_pta_v;
+    var _pta_t1[32];
+    var _pta_t1b = &_pta_t1;
+    var _pta_t2[32];
+    var _pta_t2b = &_pta_t2;
+    var _pta_x3[32];
+    var _pta_x3b = &_pta_x3;
+    var _pta_y3[32];
+    var _pta_y3b = &_pta_y3;
+    var _pta_z3[32];
+    var _pta_z3b = &_pta_z3;
 
     # Z1Z1 = Z1^2
     fp_p256_sq(_pta_z1z1b, _pt_z(p));
@@ -1191,8 +1083,8 @@ fn pt_add_mixed(out, p, qx, qy): i64 {
     fp_p256_sub(_pta_hb, _pta_u2b, _pt_x(p));
 
     # H == 0: P == Q (double) or P == -Q (infinity).
-    if (u256_is_zero(_pta_hb) == 1) {
-        if (u256_eq(_pt_y(p), _pta_s2b) == 1) {
+    if (_sg_u256_is_zero(_pta_hb) == 1) {
+        if (_sg_u256_eq(_pt_y(p), _pta_s2b) == 1) {
             return pt_double(out, p);
         } else {
             pt_set_infinity(out);
@@ -1232,9 +1124,9 @@ fn pt_add_mixed(out, p, qx, qy): i64 {
     fp_p256_sub(_pta_z3b, _pta_z3b, _pta_z1z1b);
     fp_p256_sub(_pta_z3b, _pta_z3b, _pta_ib);
 
-    u256_copy(_pt_x(out), _pta_x3b);
-    u256_copy(_pt_y(out), _pta_y3b);
-    u256_copy(_pt_z(out), _pta_z3b);
+    _sg_u256_copy(_pt_x(out), _pta_x3b);
+    _sg_u256_copy(_pt_y(out), _pta_y3b);
+    _sg_u256_copy(_pt_z(out), _pta_z3b);
     return 0;
 }
 
@@ -1261,33 +1153,18 @@ fn pt_add_mixed(out, p, qx, qy): i64 {
 # now) and removed those two mitigations with the path they protected.
 # ----------------------------------------------------------------
 
-var _ptm_r0 = 0;
-var _ptm_r1 = 0;
-var _ptm_sum = 0;
-var _ptm_dbl = 0;
-var _ptm_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _ptm_init(): i64 {
-    if (atomic_load(&_ptm_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_ptm_inited) == 0) { return 0; }
-    _ptm_r0 = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ptm_r1 = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ptm_sum = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ptm_dbl = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_ptm_inited);
-    return 0;
-}
-
 # Ladder core: out = k * P over scalar bits top..0 (k is LE limbs covering bit `top`; P, out
 # Jacobian). Public scalars only (see above); used by pt_scalarmul with top 255.
 fn _pt_ladder(out, k, top, P): i64 {
     _p256_init();
-    _ptm_init();
-    var bk = _crypto_lane();
-    var _ptm_r0b  = _ptm_r0  + bk * 96;
-    var _ptm_r1b  = _ptm_r1  + bk * 96;
-    var _ptm_sumb = _ptm_sum + bk * 96;
-    var _ptm_dblb = _ptm_dbl + bk * 96;
+    var _ptm_r0[96];
+    var _ptm_r0b = &_ptm_r0;
+    var _ptm_r1[96];
+    var _ptm_r1b = &_ptm_r1;
+    var _ptm_sum[96];
+    var _ptm_sumb = &_ptm_sum;
+    var _ptm_dbl[96];
+    var _ptm_dblb = &_ptm_dbl;
 
     pt_set_infinity(_ptm_r0b);
     pt_copy(_ptm_r1b, P);
@@ -1339,7 +1216,7 @@ fn pt_scalarmul(out, k, P): i64 {
 # Cost: 64 table reads + 64 Jacobian adds, zero doublings on the hot
 # path (the 4 doublings per window happen once, at table-build time).
 # Table: 64 × 16 × 96 B = 98304 B, built once on the main thread (ECDSA
-# verify is not on the parallel batch path, so no banking is needed).
+# verify only reads it; the table is published once through _sigil_once_*).
 # ================================================================
 
 # Affine comb table (3.7.x): table[i][k] = k · 16^i · G stored as affine
@@ -1356,7 +1233,6 @@ fn _build_p256_G_table(): i64 {
     if (atomic_load(&_p256_Gt_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p256_Gt_inited) == 0) { return 0; }
     _p256_init();
-    _ptm_init();
     _p256_G_table_aff = alloc(65536);             # 64 * 16 * 64
     if (_p256_gt_tmp == 0) { _p256_gt_tmp = pt_alloc(); }
     if (_p256_gt_row == 0) { _p256_gt_row = alloc(1536); }   # 16 * 96
@@ -1427,29 +1303,6 @@ fn p256_scalarmul_base(out, k): i64 {
 # every secret scalar runs on src/ec_ct.cyr.
 # ================================================================
 
-var _ecq_tab    = 0;    # 16 Jacobian multiples k·Q (96 B each), build scratch
-var _ecq_aff    = 0;    # 16 affine multiples (64 B: x‖y); [0] unused (3.7.17)
-var _ecq_acc    = 0;    # accumulator
-var _ecq_zp     = 0;    # 16 running Z-products (32 B; idx 1..15 used)
-var _ecq_zinv   = 0;    # batch-inversion running inverse (32 B)
-var _ecq_ct1    = 0;    # affine-conversion scratch (32 B)
-var _ecq_ct2    = 0;    # affine-conversion scratch (32 B)
-var _ecq_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _ecq_init(): i64 {
-    if (atomic_load(&_ecq_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_ecq_inited) == 0) { return 0; }
-    _ecq_tab  = alloc(1536 * SIGIL_CRYPTO_BANKS);    # 16 * 96
-    _ecq_aff  = alloc(1024 * SIGIL_CRYPTO_BANKS);    # 16 * 64
-    _ecq_acc  = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ecq_zp   = alloc(512 * SIGIL_CRYPTO_BANKS);     # 16 * 32
-    _ecq_zinv = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecq_ct1  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecq_ct2  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_ecq_inited);
-    return 0;
-}
-
 # out = k · Q for a VARIABLE affine point Q = (qx, qy), verify-only / non-CT
 # (every secret scalar runs on the constant-time engine, src/ec_ct.cyr).
 #
@@ -1461,15 +1314,20 @@ fn _ecq_init(): i64 {
 # general adds. (3.7.17 lever 2b.)
 fn p256_scalarmul_var(out, k, qx, qy): i64 {
     _p256_init();
-    _ecq_init();
-    var bk = _crypto_lane();
-    var _ecq_tabb  = _ecq_tab  + bk * 1536;
-    var _ecq_affb  = _ecq_aff  + bk * 1024;
-    var _ecq_accb  = _ecq_acc  + bk * 96;
-    var _ecq_zpb   = _ecq_zp   + bk * 512;
-    var _ecq_zinvb = _ecq_zinv + bk * 32;
-    var _ecq_ct1b  = _ecq_ct1  + bk * 32;
-    var _ecq_ct2b  = _ecq_ct2  + bk * 32;
+    var _ecq_tab[1536];
+    var _ecq_tabb = &_ecq_tab;
+    var _ecq_aff[1024];
+    var _ecq_affb = &_ecq_aff;
+    var _ecq_acc[96];
+    var _ecq_accb = &_ecq_acc;
+    var _ecq_zp[512];
+    var _ecq_zpb = &_ecq_zp;
+    var _ecq_zinv[32];
+    var _ecq_zinvb = &_ecq_zinv;
+    var _ecq_ct1[32];
+    var _ecq_ct1b = &_ecq_ct1;
+    var _ecq_ct2[32];
+    var _ecq_ct2b = &_ecq_ct2;
 
     # Build Qtab[1..15] in Jacobian via mixed adds. Qtab[1] = Q (Z = 1);
     # Qtab[k] = Qtab[k-1] + Q. (Qtab[2] hits pt_add_mixed's P==Q → 2P path.)
@@ -1482,7 +1340,7 @@ fn p256_scalarmul_var(out, k, qx, qy): i64 {
 
     # Montgomery batch inversion of the 15 Z's. zp[k] = Z_1·…·Z_k.
     # (k·Q ≠ O for 1 ≤ k < 16 on a prime-order curve, so every Z_k ≠ 0.)
-    u256_copy(_ecq_zpb + 32, _pt_z(_ecq_tabb + 96));   # zp[1] = Z_1
+    _sg_u256_copy(_ecq_zpb + 32, _pt_z(_ecq_tabb + 96));   # zp[1] = Z_1
     var m = 2;
     while (m < 16) {
         fp_p256_mul(_ecq_zpb + m * 32, _ecq_zpb + (m - 1) * 32, _pt_z(_ecq_tabb + m * 96));
@@ -1495,7 +1353,7 @@ fn p256_scalarmul_var(out, k, qx, qy): i64 {
     var kk = 15;
     while (kk >= 1) {
         if (kk == 1) {
-            u256_copy(_ecq_ct1b, _ecq_zinvb);                              # Zinv_1 = zinv
+            _sg_u256_copy(_ecq_ct1b, _ecq_zinvb);                              # Zinv_1 = zinv
         } else {
             fp_p256_mul(_ecq_ct1b, _ecq_zinvb, _ecq_zpb + (kk - 1) * 32);  # Zinv_kk
         }
@@ -1548,46 +1406,12 @@ fn p256_scalarmul_var(out, k, qx, qy): i64 {
 #   7. v = Rx mod n. Accept iff v == r.
 # ================================================================
 
-var _ecv_e        = 0;
-var _ecv_r        = 0;
-var _ecv_s        = 0;
-var _ecv_w        = 0;
-var _ecv_u1       = 0;
-var _ecv_u2       = 0;
-var _ecv_qx       = 0;
-var _ecv_qy       = 0;
-var _ecv_digest   = 0;
-var _ecv_digest_padded = 0;
-var _ecv_P_u1G    = 0;
-var _ecv_P_u2Q    = 0;
-var _ecv_R        = 0;
-var _ecv_Rx       = 0;
-var _ecv_Ry       = 0;
-var _ecv_Rx_modn  = 0;
-var _ecv_Q        = 0;
 var _ecv_inited   = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 fn _ecv_init(): i64 {
     if (atomic_load(&_ecv_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_ecv_inited) == 0) { return 0; }
     _p256_init();
-    _ecv_e        = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_r        = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_s        = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_w        = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_u1       = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_u2       = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_qx       = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_qy       = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_digest   = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_digest_padded = alloc(64 * SIGIL_CRYPTO_BANKS);
-    _ecv_P_u1G    = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ecv_P_u2Q    = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ecv_R        = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _ecv_Rx       = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_Ry       = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_Rx_modn  = alloc(32 * SIGIL_CRYPTO_BANKS);
-    _ecv_Q        = alloc(96 * SIGIL_CRYPTO_BANKS);
     _build_p256_G_table();        # fixed-base comb for the u1·G term
     _sigil_once_publish(&_ecv_inited);
     return 0;
@@ -1596,20 +1420,12 @@ fn _ecv_init(): i64 {
 # Public entry. Returns 1 on valid, 0 on invalid. Hashes msg with
 # SHA-256 internally, then defers to the digest-taking core. The 4-arg
 # signature is preserved byte-for-byte for the sgx/tdx/snp/dist callers.
-fn _ecdsa_p256_verify_on_lane(pk, msg, msg_len, sig): i64 {
+fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
     _ecv_init();
-    var _ecv_digestb = _ecv_digest + _crypto_lane() * 32;
+    var _ecv_digest[32];
+    var _ecv_digestb = &_ecv_digest;
     sha256(msg, msg_len, _ecv_digestb);
     return _ecdsa_p256_verify_digest(pk, _ecv_digestb, 32, sig);
-}
-
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
-fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _ecdsa_p256_verify_on_lane(pk, msg, msg_len, sig);
-    crypto_lane_leave();
-    return rc;
 }
 
 # Digest-taking core. Verifies a P-256 signature against a PRECOMPUTED
@@ -1622,32 +1438,46 @@ fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
 # e.g. the top 32 of a 48-byte SHA-384 digest); a shorter digest is used
 # whole, left-zero-padded. e is then reduced mod n with a single
 # conditional subtract (e < 2^256 < 2n, so one subtract is exact).
-fn _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
+fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
     _ecv_init();
-    var bk = _crypto_lane();
-    var _ecv_eb        = _ecv_e        + bk * 32;
-    var _ecv_rb        = _ecv_r        + bk * 32;
-    var _ecv_sb        = _ecv_s        + bk * 32;
-    var _ecv_wb        = _ecv_w        + bk * 32;
-    var _ecv_u1b       = _ecv_u1       + bk * 32;
-    var _ecv_u2b       = _ecv_u2       + bk * 32;
-    var _ecv_qxb       = _ecv_qx       + bk * 32;
-    var _ecv_qyb       = _ecv_qy       + bk * 32;
-    var _ecv_digest_paddedb = _ecv_digest_padded + bk * 64;
-    var _ecv_P_u1Gb    = _ecv_P_u1G    + bk * 96;
-    var _ecv_P_u2Qb    = _ecv_P_u2Q    + bk * 96;
-    var _ecv_Rb        = _ecv_R        + bk * 96;
-    var _ecv_Rxb       = _ecv_Rx       + bk * 32;
-    var _ecv_Ryb       = _ecv_Ry       + bk * 32;
-    var _ecv_Rx_modnb  = _ecv_Rx_modn  + bk * 32;
+    var _ecv_e[32];
+    var _ecv_eb = &_ecv_e;
+    var _ecv_r[32];
+    var _ecv_rb = &_ecv_r;
+    var _ecv_s[32];
+    var _ecv_sb = &_ecv_s;
+    var _ecv_w[32];
+    var _ecv_wb = &_ecv_w;
+    var _ecv_u1[32];
+    var _ecv_u1b = &_ecv_u1;
+    var _ecv_u2[32];
+    var _ecv_u2b = &_ecv_u2;
+    var _ecv_qx[32];
+    var _ecv_qxb = &_ecv_qx;
+    var _ecv_qy[32];
+    var _ecv_qyb = &_ecv_qy;
+    var _ecv_digest_padded[64];
+    var _ecv_digest_paddedb = &_ecv_digest_padded;
+    var _ecv_P_u1G[96];
+    var _ecv_P_u1Gb = &_ecv_P_u1G;
+    var _ecv_P_u2Q[96];
+    var _ecv_P_u2Qb = &_ecv_P_u2Q;
+    var _ecv_R[96];
+    var _ecv_Rb = &_ecv_R;
+    var _ecv_Rx[32];
+    var _ecv_Rxb = &_ecv_Rx;
+    var _ecv_Ry[32];
+    var _ecv_Ryb = &_ecv_Ry;
+    var _ecv_Rx_modn[32];
+    var _ecv_Rx_modnb = &_ecv_Rx_modn;
 
     # 1. Decode r, s from sig (big-endian). Range check r, s ∈ [1, n-1].
     u256_load_be(_ecv_rb, sig);
     u256_load_be(_ecv_sb, sig + 32);
-    if (u256_is_zero(_ecv_rb) == 1) { return 0; }
-    if (u256_is_zero(_ecv_sb) == 1) { return 0; }
-    if (u256_cmp(_ecv_rb, _p256_n) >= 0) { return 0; }
-    if (u256_cmp(_ecv_sb, _p256_n) >= 0) { return 0; }
+    if (_sg_u256_is_zero(_ecv_rb) == 1) { return 0; }
+    if (_sg_u256_is_zero(_ecv_sb) == 1) { return 0; }
+    if (_sg_u256_cmp(_ecv_rb, _p256_n) >= 0) { return 0; }
+    if (_sg_u256_cmp(_ecv_sb, _p256_n) >= 0) { return 0; }
 
     # 2. Decode Q from pk and validate it is on the curve.
     # Closes audit 2026-05-21 LOW-1 (invalid-curve attack — Bos et al.
@@ -1671,7 +1501,7 @@ fn _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
         i = i + 1;
     }
     u256_load_be(_ecv_eb, _ecv_digest_paddedb);
-    if (u256_cmp(_ecv_eb, _p256_n) >= 0) { u256_sub(_ecv_eb, _ecv_eb, _p256_n); }
+    if (_sg_u256_cmp(_ecv_eb, _p256_n) >= 0) { _sg_u256_sub(_ecv_eb, _ecv_eb, _p256_n); }
 
     # 4. w = s^-1 mod n
     fn_p256_inv(_ecv_wb, _ecv_sb);
@@ -1692,17 +1522,8 @@ fn _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
     # 7. v = Rx mod n; accept iff v == r.
     pt_to_affine(_ecv_Rxb, _ecv_Ryb, _ecv_Rb);
     fn_p256_reduce256(_ecv_Rx_modnb, _ecv_Rxb);
-    if (u256_eq(_ecv_Rx_modnb, _ecv_rb) == 1) { return 1; }
+    if (_sg_u256_eq(_ecv_Rx_modnb, _ecv_rb) == 1) { return 1; }
     return 0;
-}
-
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
-fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _ecdsa_p256_verify_digest_on_lane(pk, digest, digest_len, sig);
-    crypto_lane_leave();
-    return rc;
 }
 
 # ================================================================
@@ -1803,15 +1624,10 @@ fn ecdsa_p256_verify_der(pk, msg, msg_len, sig_der, sig_der_len): i64 {
     if (2 + seq_len != sig_der_len) { return 0; }   # nothing after the SEQUENCE
     var end = 2 + seq_len;
 
-    # Banked (3.9.7) raw (r||s) scratch — consumed by ecdsa_p256_verify
-    # before return. Was `secret var raw_sig[64]`: the v6.2.25 "arena fix"
-    # stopped the per-call alloc(64) bump-heap leak (mTLS CertificateVerify
-    # on a long-running server), but `secret var` arrays are still
-    # function-scope STATICS (quirk #1, confirmed by a 2-thread probe), so
-    # concurrent verify_der callers raced this buffer. Plain banked `var` +
-    # per-lane wipe (quirk #9); r||s is public, so the wipe is hygiene.
-    var bk = cbank();
-    var raw_sig[4096];   var rsb = &raw_sig + bk * 64;   # 64 * SIGIL_CRYPTO_BANKS
+    # Raw (r||s) scratch on this call's stack (3.14.0; per crypto lane from
+    # 3.9.7, when array locals were believed static), consumed by
+    # ecdsa_p256_verify before return. r||s is public, so the wipe is hygiene.
+    var raw_sig[64];   var rsb = &raw_sig;
     var off = _ecdsa_der_int_strict(sig_der, 2, end, rsb, 32);
     if (off < 0) { memset(rsb, 0, 64); return 0; }
     off = _ecdsa_der_int_strict(sig_der, off, end, rsb + 32, 32);
@@ -1831,8 +1647,7 @@ fn ecdsa_p256_verify_der(pk, msg, msg_len, sig_der, sig_der_len): i64 {
 # SignerInfo's encryptedDigest. Returns 1 iff valid, else 0. The same strict DER rules as the
 # sibling above (exact length, canonical INTEGERs; 3.13.1).
 #
-# Same banked r||s scratch discipline as the sibling above (quirk #1 / #9):
-# a plain banked `var`, per-lane wiped before return.
+# Same r||s stack scratch as the sibling above, wiped before return.
 fn _ecdsa_p256_verify_digest_der(pk, digest, digest_len, sig_der, sig_der_len): i64 {
     if (sig_der_len < 8) { return 0; }
     if ((load8(sig_der) & 0xFF) != 0x30) { return 0; }
@@ -1840,9 +1655,7 @@ fn _ecdsa_p256_verify_digest_der(pk, digest, digest_len, sig_der, sig_der_len): 
     if (seq_len >= 0x80) { return 0; }   # short-form length only
     if (2 + seq_len != sig_der_len) { return 0; }   # nothing after the SEQUENCE
     var end = 2 + seq_len;
-
-    var bk = cbank();
-    var raw_dsig[4096];   var rdb = &raw_dsig + bk * 64;   # 64 * SIGIL_CRYPTO_BANKS
+    var raw_dsig[64];   var rdb = &raw_dsig;
     var off = _ecdsa_der_int_strict(sig_der, 2, end, rdb, 32);
     if (off < 0) { memset(rdb, 0, 64); return 0; }
     off = _ecdsa_der_int_strict(sig_der, off, end, rdb + 32, 32);

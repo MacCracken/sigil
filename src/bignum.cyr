@@ -40,9 +40,13 @@
 # public-data / non-CT (the "do not use for secret exponents" warnings
 # below stand). Roadmap "bn_modexp dead-code" item: resolved → keep.
 
-# Max width: 64 limbs = 4096 bits (RSA-4096). Products are 2x = 128
-# limbs. The reduction's running remainder needs 1 extra limb.
-var BN_MAX_LIMBS = 64;
+# Max width: 128 limbs = 8192 bits (RSA-8192 VERIFY, 3.14.0: agnosai's 2026-11-05 issue; 64 /
+# RSA-4096 before). The public-exponent path (`bn_mont_modexp_pub`, `_bn_mont_mul`, `bn_mod`) is
+# sized for it; the secret-exponent ladder `bn_mont_modexp` and the RSA signer stay at 64 limbs
+# (rsa.cyr's key struct holds RSA-4096). Products are 2x the limbs; the reduction's running
+# remainder needs 1 extra limb. Loops run over the caller's `limbs`, so a smaller key costs the
+# same as before.
+var BN_MAX_LIMBS = 128;
 
 # ⛔ 3.12.9: THE BIGNUM ENGINE HOLDS NO BANKED SCRATCH ANY MORE.
 #
@@ -341,8 +345,8 @@ fn bn_mul(out, a, b, limbs): i64 {
 # and it cannot miss a lane a sibling is using. The now-dangling lane memsets in
 # rsa.cyr's `_rsa_scrub_sign_lanes` are deleted rather than left pointing at nothing.
 fn bn_mod(rem, x, x_limbs, modulus, m_limbs): i64 {
-    var modrembuf[520];
-    var modn1buf[520];
+    var modrembuf[1032];   # (BN_MAX_LIMBS + 1) limbs: an RSA-8192 modulus (520 until 3.14.0)
+    var modn1buf[1032];
     var modrem = &modrembuf;
     var modn1  = &modn1buf;
     var rl = m_limbs + 1;
@@ -363,10 +367,9 @@ fn bn_mod(rem, x, x_limbs, modulus, m_limbs): i64 {
     }
     bn_copy(rem, modrem, m_limbs);
     # Self-scrub: this fn sees SECRET operands on the CRT sign path, and a stack local
-    # is not wiped by anything else. Plain stores, never `secret var` — the whole-array
-    # wipe of `secret` is what ADR 0004 forbids here.
-    var zi = 0;
-    while (zi < 520) { store8(&modrembuf + zi, 0); store8(&modn1buf + zi, 0); zi = zi + 1; }
+    # is not wiped by anything else. Plain stores, at the declared width.
+    _sigil_wipe64(&modrembuf, 1032);
+    _sigil_wipe64(&modn1buf, 1032);
     return 0;
 }
 
@@ -577,7 +580,7 @@ fn _bn_mont_mul(out, a, b, n, n0inv, limbs): i64 {
     # corrupt each other's modexp", which turned the closed bypass into a fail-closed DoS
     # (1 of 2,000 VALID signatures verified). A stack local has no lane to collide on and
     # no 63-thread ceiling.
-    var tbuf[528];
+    var tbuf[1040];        # (BN_MAX_LIMBS + 2) limbs (528 until 3.14.0's RSA-8192 verify)
     var t = &tbuf;
     var m64buf[16];
     var m64 = &m64buf;
@@ -771,8 +774,8 @@ fn bn_mont_modexp(out, base, exp, exp_blen, modulus, limbs): i64 {
 # Modulus MUST be odd (RSA n is p.q of two odd primes; callers enforce
 # this at their trust boundary). 3.12.9: there is no shared scratch left
 # to inherit residue from — both ladders are fully stack-local — so the
-# scrub on the return path is pure hygiene over this call's own frame,
-# kept so there is one wipe surface rather than two.
+# wipe on the return path is pure hygiene over this call's own frame.
+# Sized for RSA-8192 (128 limbs) since 3.14.0; the secret ladder stays at 64.
 #
 # Issue: docs/development/issues/2026-07-30-rsa-verify-uses-secret-exponent-ladder.md
 fn bn_mont_modexp_pub(out, base, exp, exp_blen, modulus, limbs): i64 {
@@ -781,11 +784,13 @@ fn bn_mont_modexp_pub(out, base, exp, exp_blen, modulus, limbs): i64 {
     # PUBLIC verify path now shares NO mutable state between threads. This is what the
     # 3.12.3 residual was blocked on: with the lanes gone there is no collision to corrupt
     # a sibling's modexp, and no 63-lifetime-thread ceiling.
-    var r2srcbuf[1040];
-    var r2buf[512];
-    var onebuf[512];
-    var basembuf[512];
-    var resbuf[512];
+    # Sized for BN_MAX_LIMBS = 128 (RSA-8192 verify, 3.14.0; 64 before): 6,160 B of a 122,880 B
+    # budget.
+    var r2srcbuf[2064];    # 2 * 128 + 1 limbs, rounded up
+    var r2buf[1024];
+    var onebuf[1024];
+    var basembuf[1024];
+    var resbuf[1024];
     var r2src = &r2srcbuf;
     var r2    = &r2buf;
     var one   = &onebuf;
@@ -836,10 +841,13 @@ fn bn_mont_modexp_pub(out, base, exp, exp_blen, modulus, limbs): i64 {
 
     # convert out of Montgomery form: out = res * 1 * R^-1 mod n
     _bn_mont_mul(out, res, one, modulus, n0inv, limbs);
-    # Public operands throughout, so this is hygiene rather than a
-    # requirement — but it keeps one scrub surface across both ladders.
-    # `res` doubles as this path's multiply temp (there is no separate
-    # `tmp`), so it is passed for both slots.
-    _bn_mont_scrub(r2src, r2, one, basem, res, res);
+    # Public operands throughout, so this is hygiene rather than a requirement: this call's own
+    # frame, at its declared widths. (Until 3.14.0 it went through `_bn_mont_scrub`, the secret
+    # ladder's wipe; this path's buffers are wider since it was sized for RSA-8192.)
+    _sigil_wipe64(r2src, 2064);
+    _sigil_wipe64(r2, 1024);
+    _sigil_wipe64(one, 1024);
+    _sigil_wipe64(basem, 1024);
+    _sigil_wipe64(res, 1024);
     return 0;
 }

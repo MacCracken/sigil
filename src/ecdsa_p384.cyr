@@ -49,10 +49,7 @@ var _p384_b = 0;
 var _p384_gx = 0;
 var _p384_gy = 0;
 
-# Long-lived scratch (init-time alloc, reused)
-var _p384_prod = 0;        # 96-byte (768-bit) full-product
-var _p384_tmp1 = 0;        # 48-byte
-var _p384_tmp2 = 0;        # 48-byte
+# The constant 1 (384-bit), built once at init
 var _p384_one  = 0;
 
 var _p384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
@@ -195,8 +192,8 @@ fn u384_shl1(r, a): i64 {
 # the old `_p384_m64_lo/_hi` globals were read immediately after the
 # call inside `u384_mul_full`'s tight inner loop, so under concurrency a
 # sibling worker's call could clobber them between write and read (a
-# read-modify-write race that can't be lane-banked as a scalar — quirk
-# #9 / ADR 0004). The caller hands in a per-lane banked 16-byte slot.
+# read-modify-write race on a shared scalar). The caller hands in a
+# 16-byte slot of its own (a stack array since 3.14.0).
 #
 # 3.12.2: the 32-bit-halves body (four 32x32 multiplies plus two
 # comparison-based carry fixups) is replaced by the native `_nmul64`
@@ -204,25 +201,24 @@ fn u384_shl1(r, a): i64 {
 # aarch64. Beyond the speed-up this removed two value-dependent branches
 # from a routine that then multiplied secret operands on the P-384 sign
 # path (since 3.13.8 the sign path runs on src/ec_ct.cyr instead). The
-# banked out-slot contract is unchanged.
+# out-slot contract is unchanged.
 fn _p384_mul64(a, b, out): i64 {
     _nmul64(a, b, out, out + 8);
     return 0;
 }
 
-# Per-lane 16-byte slot for _p384_mul64's lo/hi product (quirk #9 / ADR
-# 0004), lazily allocated on first u384_mul_full call. Through 3.13.7 it
-# held products of secret operands on the sign path and ecdsa_sign.cyr
+# _p384_mul64's lo/hi product slot is a 16-byte stack array in u384_mul_full
+# (3.14.0; a lazily allocated per-lane module global before). Through 3.13.7
+# it held products of secret operands on the sign path and ecdsa_sign.cyr
 # scrubbed it by name; since 3.13.8 only public (verify) data passes
 # through it.
-var _p384_m64 = 0;
 
 # Schoolbook 384×384 → 768-bit multiply.
 # out: 96 bytes (12 limbs)
 fn u384_mul_full(out, a, b): i64 {
     memset(out, 0, 96);
-    if (_p384_m64 == 0) { _sigil_lazy_scratch(&_p384_m64, 16 * SIGIL_CRYPTO_BANKS); }
-    var m64b = _p384_m64 + _crypto_lane() * 16;
+    var _p384_m64[16];
+    var m64b = &_p384_m64;
     var sbit = 1 << 63;
     var i = 0;
     while (i < 6) {
@@ -334,9 +330,6 @@ fn _p384_init(): i64 {
       "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7");
     _p384_gy = u384_from_hex(
       "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f");
-    _p384_prod = alloc(96 * SIGIL_CRYPTO_BANKS);
-    _p384_tmp1 = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _p384_tmp2 = alloc(48 * SIGIL_CRYPTO_BANKS);
     _p384_one  = u384_from(1);
     _sigil_once_publish(&_p384_inited);
     return 0;
@@ -352,8 +345,6 @@ fn _p384_init(): i64 {
 # (`_p384_solinas_reduce`); this long-division form is the retained
 # differential-KAT reference.
 # ================================================================
-
-var _p384_R = 0;
 
 fn _p384_long_div_reduce(R, lo): i64 {
     var i = 383;
@@ -381,8 +372,8 @@ fn _p384_long_div_reduce(R, lo): i64 {
 # now uses the fast Solinas path below (3.7.1).
 fn _p384_reduce_longdiv(out, val): i64 {
     _p384_init();
-    if (_p384_R == 0) { _sigil_lazy_scratch(&_p384_R, 48 * SIGIL_CRYPTO_BANKS); }
-    var _p384_Rb = _p384_R + _crypto_lane() * 48;
+    var _p384_R[48];
+    var _p384_Rb = &_p384_R;
     # R = high half of val
     memcpy(_p384_Rb, val + 48, 48);
     if (u384_cmp(_p384_Rb, _p384_p) >= 0) { u384_sub(_p384_Rb, _p384_Rb, _p384_p); }
@@ -406,7 +397,6 @@ fn _p384_reduce_longdiv(out, val): i64 {
 # 384-iteration long division. Validated byte-for-byte against
 # `_p384_reduce_longdiv` over random + edge inputs in ecdsa_p384.tcyr.
 # ================================================================
-var _p384_sol_t = 0;        # single 384-bit term scratch
 
 # Read 32-bit word `idx` (0..23, little-endian) from a 96-byte product.
 fn _p384_wd(prod, idx): i64 {
@@ -436,8 +426,8 @@ fn _p384_sol_red1(t): i64 {
 
 fn _p384_solinas_reduce(out, val): i64 {
     _p384_init();
-    if (_p384_sol_t == 0) { _sigil_lazy_scratch(&_p384_sol_t, 48 * SIGIL_CRYPTO_BANKS); }
-    var T = _p384_sol_t + _crypto_lane() * 48;
+    var _p384_sol_t[48];
+    var T = &_p384_sol_t;
 
     var c0 = _p384_wd(val, 0);   var c1 = _p384_wd(val, 1);
     var c2 = _p384_wd(val, 2);   var c3 = _p384_wd(val, 3);
@@ -537,11 +527,12 @@ fn fp_p384_neg(r, a): i64 {
     return 0;
 }
 
-# r = (a * b) mod p384: schoolbook 768-bit product in cbank() lane scratch, then Solinas
+# r = (a * b) mod p384: schoolbook 768-bit product in stack scratch, then Solinas
 # reduction. r may alias a and/or b (both are consumed before r is written).
 fn fp_p384_mul(r, a, b): i64 {
     _p384_init();
-    var _p384_prodb = _p384_prod + _crypto_lane() * 96;
+    var _p384_prod[96];
+    var _p384_prodb = &_p384_prod;
     u384_mul_full(_p384_prodb, a, b);
     p384_reduce(r, _p384_prodb);
     return 0;
@@ -553,9 +544,6 @@ fn fp_p384_sq(r, a): i64 {
 }
 
 # Modular inversion via Fermat: a^(p-2) mod p.
-var _p384_inv_tmp = 0;
-var _p384_inv_res = 0;
-var _p384_inv_base = 0;
 var _p384_inv_exp = 0;
 var _p384_inv_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
@@ -563,9 +551,6 @@ fn _p384_inv_init(): i64 {
     if (atomic_load(&_p384_inv_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p384_inv_inited) == 0) { return 0; }
     _p384_init();
-    _p384_inv_tmp  = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _p384_inv_res  = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _p384_inv_base = alloc(48 * SIGIL_CRYPTO_BANKS);
     _p384_inv_exp  = u384_clone(_p384_p);
     store64(_p384_inv_exp, load64(_p384_inv_exp) - 2);
     _sigil_once_publish(&_p384_inv_inited);
@@ -576,10 +561,12 @@ fn _p384_inv_init(): i64 {
 # the multiply schedule does not depend on `a`. a == 0 gives 0; r may alias a.
 fn fp_p384_inv(r, a): i64 {
     _p384_inv_init();
-    var bk = _crypto_lane();
-    var _p384_inv_tmpb  = _p384_inv_tmp  + bk * 48;
-    var _p384_inv_resb  = _p384_inv_res  + bk * 48;
-    var _p384_inv_baseb = _p384_inv_base + bk * 48;
+    var _p384_inv_tmp[48];
+    var _p384_inv_tmpb = &_p384_inv_tmp;
+    var _p384_inv_res[48];
+    var _p384_inv_resb = &_p384_inv_res;
+    var _p384_inv_base[48];
+    var _p384_inv_baseb = &_p384_inv_base;
     memset(_p384_inv_resb, 0, 48);
     store64(_p384_inv_resb, 1);
     u384_copy(_p384_inv_baseb, a);
@@ -605,8 +592,6 @@ fn fp_p384_inv(r, a): i64 {
 # Scalar field arithmetic mod n384
 # ================================================================
 
-var _p384_n_R = 0;
-
 fn _p384_long_div_reduce_n(R, lo): i64 {
     var i = 383;
     while (i >= 0) {
@@ -626,11 +611,11 @@ fn _p384_long_div_reduce_n(R, lo): i64 {
 }
 
 # out = val mod n384: reduces a 768-bit `val` (96 bytes, 12 LE limbs) into 48-byte `out` by
-# bitwise long division (384 shift / conditional-subtract steps) in cbank() lane scratch.
+# bitwise long division (384 shift / conditional-subtract steps) in stack scratch.
 fn n384_reduce(out, val): i64 {
     _p384_init();
-    if (_p384_n_R == 0) { _sigil_lazy_scratch(&_p384_n_R, 48 * SIGIL_CRYPTO_BANKS); }
-    var _p384_n_Rb = _p384_n_R + _crypto_lane() * 48;
+    var _p384_n_R[48];
+    var _p384_n_Rb = &_p384_n_R;
     memcpy(_p384_n_Rb, val + 48, 48);
     if (u384_cmp(_p384_n_Rb, _p384_n) >= 0) { u384_sub(_p384_n_Rb, _p384_n_Rb, _p384_n); }
     _p384_long_div_reduce_n(_p384_n_Rb, val);
@@ -647,23 +632,18 @@ fn fn_p384_reduce384(out, a): i64 {
     return 0;
 }
 
-var _p384_n_prod = 0;
-
-# r = (a * b) mod n384: 768-bit product in cbank() lane scratch, then n384_reduce long
+# r = (a * b) mod n384: 768-bit product in stack scratch, then n384_reduce long
 # division. r may alias a and/or b.
 fn fn_p384_mul(r, a, b): i64 {
     _p384_init();
-    if (_p384_n_prod == 0) { _sigil_lazy_scratch(&_p384_n_prod, 96 * SIGIL_CRYPTO_BANKS); }
-    var _p384_n_prodb = _p384_n_prod + _crypto_lane() * 96;
+    var _p384_n_prod[96];
+    var _p384_n_prodb = &_p384_n_prod;
     u384_mul_full(_p384_n_prodb, a, b);
     n384_reduce(r, _p384_n_prodb);
     return 0;
 }
 
 # r = a^-1 mod n via Fermat (a^(n-2) mod n).
-var _p384_ninv_tmp = 0;
-var _p384_ninv_res = 0;
-var _p384_ninv_base = 0;
 var _p384_ninv_exp = 0;
 var _p384_ninv_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
@@ -671,9 +651,6 @@ fn _p384_ninv_init(): i64 {
     if (atomic_load(&_p384_ninv_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p384_ninv_inited) == 0) { return 0; }
     _p384_init();
-    _p384_ninv_tmp  = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _p384_ninv_res  = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _p384_ninv_base = alloc(48 * SIGIL_CRYPTO_BANKS);
     _p384_ninv_exp  = u384_clone(_p384_n);
     store64(_p384_ninv_exp, load64(_p384_ninv_exp) - 2);
     _sigil_once_publish(&_p384_ninv_inited);
@@ -684,10 +661,12 @@ fn _p384_ninv_init(): i64 {
 # exponent n-2 (schedule independent of `a`). a == 0 gives 0; r may alias a.
 fn fn_p384_inv(r, a): i64 {
     _p384_ninv_init();
-    var bk = _crypto_lane();
-    var _p384_ninv_tmpb  = _p384_ninv_tmp  + bk * 48;
-    var _p384_ninv_resb  = _p384_ninv_res  + bk * 48;
-    var _p384_ninv_baseb = _p384_ninv_base + bk * 48;
+    var _p384_ninv_tmp[48];
+    var _p384_ninv_tmpb = &_p384_ninv_tmp;
+    var _p384_ninv_res[48];
+    var _p384_ninv_resb = &_p384_ninv_res;
+    var _p384_ninv_base[48];
+    var _p384_ninv_baseb = &_p384_ninv_base;
     memset(_p384_ninv_resb, 0, 48);
     store64(_p384_ninv_resb, 1);
     u384_copy(_p384_ninv_baseb, a);
@@ -712,33 +691,18 @@ fn fn_p384_inv(r, a): i64 {
 # On-curve check
 # ================================================================
 
-var _onc384_lhs = 0;
-var _onc384_rhs = 0;
-var _onc384_tmp = 0;
-var _onc384_three_x = 0;
-var _onc384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _onc384_init(): i64 {
-    if (atomic_load(&_onc384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_onc384_inited) == 0) { return 0; }
-    _p384_init();
-    _onc384_lhs = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _onc384_rhs = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _onc384_tmp = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _onc384_three_x = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_onc384_inited);
-    return 0;
-}
-
 # Returns 1 if affine (x, y) (48-byte LE-limb u384 buffers) is a valid P-384 point: both
 # coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
-fn _pt_p384_is_on_curve_on_lane(x, y): i64 {
-    _onc384_init();
-    var bk = _crypto_lane();
-    var _onc384_lhsb = _onc384_lhs + bk * 48;
-    var _onc384_rhsb = _onc384_rhs + bk * 48;
-    var _onc384_tmpb = _onc384_tmp + bk * 48;
-    var _onc384_three_xb = _onc384_three_x + bk * 48;
+fn pt_p384_is_on_curve(x, y): i64 {
+    _p384_init();
+    var _onc384_lhs[48];
+    var _onc384_lhsb = &_onc384_lhs;
+    var _onc384_rhs[48];
+    var _onc384_rhsb = &_onc384_rhs;
+    var _onc384_tmp[48];
+    var _onc384_tmpb = &_onc384_tmp;
+    var _onc384_three_x[48];
+    var _onc384_three_xb = &_onc384_three_x;
     if (u384_cmp(x, _p384_p) >= 0) { return 0; }
     if (u384_cmp(y, _p384_p) >= 0) { return 0; }
     if (u384_is_zero(x) == 1) {
@@ -753,15 +717,6 @@ fn _pt_p384_is_on_curve_on_lane(x, y): i64 {
     fp_p384_add(_onc384_rhsb, _onc384_rhsb, _p384_b);
     if (u384_eq(_onc384_lhsb, _onc384_rhsb) == 1) { return 1; }
     return 0;
-}
-
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
-fn pt_p384_is_on_curve(x, y): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _pt_p384_is_on_curve_on_lane(x, y);
-    crypto_lane_leave();
-    return rc;
 }
 
 # ================================================================
@@ -829,21 +784,16 @@ fn pt384_from_affine(p, x, y): i64 {
     return 0;
 }
 
-var _pt384_aff_zinv  = 0;
-var _pt384_aff_zinv2 = 0;
-var _pt384_aff_zinv3 = 0;
-
 # Jacobian -> affine: out_x = X/Z^2, out_y = Y/Z^3 (48-byte LE-limb buffers) via one
 # fp_p384_inv. Returns 1, or 0 with out_x/out_y untouched if `p` is the point at infinity.
-fn _pt384_to_affine_on_lane(out_x, out_y, p): i64 {
+fn pt384_to_affine(out_x, out_y, p): i64 {
     if (pt384_is_infinity(p) == 1) { return 0; }
-    if (_pt384_aff_zinv  == 0) { _sigil_lazy_scratch(&_pt384_aff_zinv, 48 * SIGIL_CRYPTO_BANKS); }
-    if (_pt384_aff_zinv2 == 0) { _sigil_lazy_scratch(&_pt384_aff_zinv2, 48 * SIGIL_CRYPTO_BANKS); }
-    if (_pt384_aff_zinv3 == 0) { _sigil_lazy_scratch(&_pt384_aff_zinv3, 48 * SIGIL_CRYPTO_BANKS); }
-    var bk = _crypto_lane();
-    var _pt384_aff_zinvb  = _pt384_aff_zinv  + bk * 48;
-    var _pt384_aff_zinv2b = _pt384_aff_zinv2 + bk * 48;
-    var _pt384_aff_zinv3b = _pt384_aff_zinv3 + bk * 48;
+    var _pt384_aff_zinv[48];
+    var _pt384_aff_zinvb = &_pt384_aff_zinv;
+    var _pt384_aff_zinv2[48];
+    var _pt384_aff_zinv2b = &_pt384_aff_zinv2;
+    var _pt384_aff_zinv3[48];
+    var _pt384_aff_zinv3b = &_pt384_aff_zinv3;
     fp_p384_inv(_pt384_aff_zinvb, _pt384_z(p));
     fp_p384_sq(_pt384_aff_zinv2b, _pt384_aff_zinvb);
     fp_p384_mul(_pt384_aff_zinv3b, _pt384_aff_zinv2b, _pt384_aff_zinvb);
@@ -852,60 +802,31 @@ fn _pt384_to_affine_on_lane(out_x, out_y, p): i64 {
     return 1;
 }
 
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0,
-# out_x / out_y untouched.
-fn pt384_to_affine(out_x, out_y, p): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _pt384_to_affine_on_lane(out_x, out_y, p);
-    crypto_lane_leave();
-    return rc;
-}
-
 # Point doubling (EFD dbl-2001-b, a = -3).
-var _ptd384_delta = 0;
-var _ptd384_gamma = 0;
-var _ptd384_beta  = 0;
-var _ptd384_alpha = 0;
-var _ptd384_t1    = 0;
-var _ptd384_t2    = 0;
-var _ptd384_x3    = 0;
-var _ptd384_y3    = 0;
-var _ptd384_z3    = 0;
-var _ptd384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _ptd384_init(): i64 {
-    if (atomic_load(&_ptd384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_ptd384_inited) == 0) { return 0; }
-    _ptd384_delta = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_gamma = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_beta  = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_alpha = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_t1    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_t2    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_x3    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_y3    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ptd384_z3    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_ptd384_inited);
-    return 0;
-}
 
 # out = 2p (Jacobian, EFD dbl-2001-b with a = -3); returns early with out = infinity when p is
 # infinity. out may alias p: p is fully read before out is written.
 fn pt384_double(out, p): i64 {
     _p384_init();
-    _ptd384_init();
     if (pt384_is_infinity(p) == 1) { pt384_set_infinity(out); return 0; }
-    var bk = _crypto_lane();
-    var _ptd384_deltab = _ptd384_delta + bk * 48;
-    var _ptd384_gammab = _ptd384_gamma + bk * 48;
-    var _ptd384_betab  = _ptd384_beta  + bk * 48;
-    var _ptd384_alphab = _ptd384_alpha + bk * 48;
-    var _ptd384_t1b    = _ptd384_t1    + bk * 48;
-    var _ptd384_t2b    = _ptd384_t2    + bk * 48;
-    var _ptd384_x3b    = _ptd384_x3    + bk * 48;
-    var _ptd384_y3b    = _ptd384_y3    + bk * 48;
-    var _ptd384_z3b    = _ptd384_z3    + bk * 48;
+    var _ptd384_delta[48];
+    var _ptd384_deltab = &_ptd384_delta;
+    var _ptd384_gamma[48];
+    var _ptd384_gammab = &_ptd384_gamma;
+    var _ptd384_beta[48];
+    var _ptd384_betab = &_ptd384_beta;
+    var _ptd384_alpha[48];
+    var _ptd384_alphab = &_ptd384_alpha;
+    var _ptd384_t1[48];
+    var _ptd384_t1b = &_ptd384_t1;
+    var _ptd384_t2[48];
+    var _ptd384_t2b = &_ptd384_t2;
+    var _ptd384_x3[48];
+    var _ptd384_x3b = &_ptd384_x3;
+    var _ptd384_y3[48];
+    var _ptd384_y3b = &_ptd384_y3;
+    var _ptd384_z3[48];
+    var _ptd384_z3b = &_ptd384_z3;
 
     fp_p384_sq(_ptd384_deltab, _pt384_z(p));
     fp_p384_sq(_ptd384_gammab, _pt384_y(p));
@@ -945,73 +866,46 @@ fn pt384_double(out, p): i64 {
 }
 
 # Point addition (EFD add-2007-bl).
-var _pta384_z1z1 = 0;
-var _pta384_z2z2 = 0;
-var _pta384_u1   = 0;
-var _pta384_u2   = 0;
-var _pta384_s1   = 0;
-var _pta384_s2   = 0;
-var _pta384_h    = 0;
-var _pta384_i    = 0;
-var _pta384_j    = 0;
-var _pta384_r    = 0;
-var _pta384_v    = 0;
-var _pta384_t1   = 0;
-var _pta384_t2   = 0;
-var _pta384_x3   = 0;
-var _pta384_y3   = 0;
-var _pta384_z3   = 0;
-var _pta384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _pta384_init(): i64 {
-    if (atomic_load(&_pta384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_pta384_inited) == 0) { return 0; }
-    _pta384_z1z1 = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_z2z2 = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_u1   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_u2   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_s1   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_s2   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_h    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_i    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_j    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_r    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_v    = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_t1   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_t2   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_x3   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_y3   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _pta384_z3   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_pta384_inited);
-    return 0;
-}
 
 # out = p + q (Jacobian, EFD add-2007-bl); out may alias p or q. Branches on the special cases
 # (p or q at infinity copies the other, p == q doubles, p == -q gives infinity): not CT.
 fn pt384_add(out, p, q): i64 {
     _p384_init();
-    _pta384_init();
 
     if (pt384_is_infinity(p) == 1) { pt384_copy(out, q); return 0; }
     if (pt384_is_infinity(q) == 1) { pt384_copy(out, p); return 0; }
-
-    var bk = _crypto_lane();
-    var _pta384_z1z1b = _pta384_z1z1 + bk * 48;
-    var _pta384_z2z2b = _pta384_z2z2 + bk * 48;
-    var _pta384_u1b   = _pta384_u1   + bk * 48;
-    var _pta384_u2b   = _pta384_u2   + bk * 48;
-    var _pta384_s1b   = _pta384_s1   + bk * 48;
-    var _pta384_s2b   = _pta384_s2   + bk * 48;
-    var _pta384_hb    = _pta384_h    + bk * 48;
-    var _pta384_ib    = _pta384_i    + bk * 48;
-    var _pta384_jb    = _pta384_j    + bk * 48;
-    var _pta384_rb    = _pta384_r    + bk * 48;
-    var _pta384_vb    = _pta384_v    + bk * 48;
-    var _pta384_t1b   = _pta384_t1   + bk * 48;
-    var _pta384_t2b   = _pta384_t2   + bk * 48;
-    var _pta384_x3b   = _pta384_x3   + bk * 48;
-    var _pta384_y3b   = _pta384_y3   + bk * 48;
-    var _pta384_z3b   = _pta384_z3   + bk * 48;
+    var _pta384_z1z1[48];
+    var _pta384_z1z1b = &_pta384_z1z1;
+    var _pta384_z2z2[48];
+    var _pta384_z2z2b = &_pta384_z2z2;
+    var _pta384_u1[48];
+    var _pta384_u1b = &_pta384_u1;
+    var _pta384_u2[48];
+    var _pta384_u2b = &_pta384_u2;
+    var _pta384_s1[48];
+    var _pta384_s1b = &_pta384_s1;
+    var _pta384_s2[48];
+    var _pta384_s2b = &_pta384_s2;
+    var _pta384_h[48];
+    var _pta384_hb = &_pta384_h;
+    var _pta384_i[48];
+    var _pta384_ib = &_pta384_i;
+    var _pta384_j[48];
+    var _pta384_jb = &_pta384_j;
+    var _pta384_r[48];
+    var _pta384_rb = &_pta384_r;
+    var _pta384_v[48];
+    var _pta384_vb = &_pta384_v;
+    var _pta384_t1[48];
+    var _pta384_t1b = &_pta384_t1;
+    var _pta384_t2[48];
+    var _pta384_t2b = &_pta384_t2;
+    var _pta384_x3[48];
+    var _pta384_x3b = &_pta384_x3;
+    var _pta384_y3[48];
+    var _pta384_y3b = &_pta384_y3;
+    var _pta384_z3[48];
+    var _pta384_z3b = &_pta384_z3;
 
     fp_p384_sq(_pta384_z1z1b, _pt384_z(p));
     fp_p384_sq(_pta384_z2z2b, _pt384_z(q));
@@ -1072,34 +966,20 @@ fn pt384_add(out, p, q): i64 {
 # leaks bitlen(k) — Minerva / CVE-2019-15809 — and the field arithmetic
 # underneath is variable-time too. PUBLIC scalars only: every secret scalar
 # (pt384_scalarmul_secret included) runs on src/ec_ct.cyr since 3.13.8.
-var _ptm384_r0 = 0;
-var _ptm384_r1 = 0;
-var _ptm384_sum = 0;
-var _ptm384_dbl = 0;
-var _ptm384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _ptm384_init(): i64 {
-    if (atomic_load(&_ptm384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_ptm384_inited) == 0) { return 0; }
-    _ptm384_r0  = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _ptm384_r1  = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _ptm384_sum = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _ptm384_dbl = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_ptm384_inited);
-    return 0;
-}
 
 # Ladder core: out = k * P over scalar bits top..0 (k is LE limbs covering bit `top`; P, out
 # 144-byte Jacobian), branch-free pt384_cswap. Public scalars only; used by pt384_scalarmul
 # with top 383.
 fn _pt384_ladder(out, k, top, P): i64 {
     _p384_init();
-    _ptm384_init();
-    var bk = _crypto_lane();
-    var _ptm384_r0b  = _ptm384_r0  + bk * 144;
-    var _ptm384_r1b  = _ptm384_r1  + bk * 144;
-    var _ptm384_sumb = _ptm384_sum + bk * 144;
-    var _ptm384_dblb = _ptm384_dbl + bk * 144;
+    var _ptm384_r0[144];
+    var _ptm384_r0b = &_ptm384_r0;
+    var _ptm384_r1[144];
+    var _ptm384_r1b = &_ptm384_r1;
+    var _ptm384_sum[144];
+    var _ptm384_sumb = &_ptm384_sum;
+    var _ptm384_dbl[144];
+    var _ptm384_dblb = &_ptm384_dbl;
 
     pt384_set_infinity(_ptm384_r0b);
     pt384_copy(_ptm384_r1b, P);
@@ -1151,7 +1031,6 @@ fn _build_p384_G_table(): i64 {
     if (atomic_load(&_p384_Gt_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_p384_Gt_inited) == 0) { return 0; }
     _p384_init();
-    _ptm384_init();
     _p384_G_table = alloc(221184);                # 96 * 16 * 144
     if (_p384_gt_tmp == 0) { _p384_gt_tmp = pt384_alloc(); }
 
@@ -1196,28 +1075,16 @@ fn p384_scalarmul_base(out, k): i64 {
 }
 
 # Windowed scalar mul for the VARIABLE point Q. PUBLIC scalar/point only.
-var _ecq384_tab    = 0;    # 16 multiples k·Q (144 B each)
-var _ecq384_acc    = 0;
-var _ecq384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
-
-fn _ecq384_init(): i64 {
-    if (atomic_load(&_ecq384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_sigil_once_claim(&_ecq384_inited) == 0) { return 0; }
-    _ecq384_tab = alloc(2304 * SIGIL_CRYPTO_BANKS);     # 16 * 144
-    _ecq384_acc = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _sigil_once_publish(&_ecq384_inited);
-    return 0;
-}
 
 # out = k * Q for a variable 144-byte Jacobian point Q (k: six LE limbs) via a 4-bit window:
-# per-lane table of 0..15 * Q, then 96 rounds of 4 doublings + a table add, MSB first.
+# per-call table of 0..15 * Q, then 96 rounds of 4 doublings + a table add, MSB first.
 # Verify-only, NON-CT (the table index is the scalar nibble): PUBLIC scalar and point only.
 fn p384_scalarmul_var(out, k, Q): i64 {
     _p384_init();
-    _ecq384_init();
-    var bk = _crypto_lane();
-    var _ecq384_tabb = _ecq384_tab + bk * 2304;
-    var _ecq384_accb = _ecq384_acc + bk * 144;
+    var _ecq384_tab[2304];
+    var _ecq384_tabb = &_ecq384_tab;
+    var _ecq384_acc[144];
+    var _ecq384_accb = &_ecq384_acc;
 
     pt384_set_infinity(_ecq384_tabb);
     pt384_copy(_ecq384_tabb + 144, Q);
@@ -1252,46 +1119,12 @@ fn p384_scalarmul_var(out, k, Q): i64 {
 #   msg   — message bytes; SHA-384(msg) is the message representative
 # ================================================================
 
-var _ecv384_e        = 0;
-var _ecv384_r        = 0;
-var _ecv384_s        = 0;
-var _ecv384_w        = 0;
-var _ecv384_u1       = 0;
-var _ecv384_u2       = 0;
-var _ecv384_qx       = 0;
-var _ecv384_qy       = 0;
-var _ecv384_digest   = 0;
-var _ecv384_eb       = 0;
-var _ecv384_P_u1G    = 0;
-var _ecv384_P_u2Q    = 0;
-var _ecv384_R        = 0;
-var _ecv384_Rx       = 0;
-var _ecv384_Ry       = 0;
-var _ecv384_Rx_modn  = 0;
-var _ecv384_Q        = 0;
 var _ecv384_inited   = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 fn _ecv384_init(): i64 {
     if (atomic_load(&_ecv384_inited) == 2) { return _sigil_once_acquired(); }
     if (_sigil_once_claim(&_ecv384_inited) == 0) { return 0; }
     _p384_init();
-    _ecv384_e        = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_r        = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_s        = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_w        = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_u1       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_u2       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_qx       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_qy       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_digest   = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_eb       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_P_u1G    = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _ecv384_P_u2Q    = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _ecv384_R        = alloc(144 * SIGIL_CRYPTO_BANKS);
-    _ecv384_Rx       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_Ry       = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_Rx_modn  = alloc(48 * SIGIL_CRYPTO_BANKS);
-    _ecv384_Q        = alloc(144 * SIGIL_CRYPTO_BANKS);
     _build_p384_G_table();        # fixed-base comb for the u1·G term
     _sigil_once_publish(&_ecv384_inited);
     return 0;
@@ -1300,20 +1133,12 @@ fn _ecv384_init(): i64 {
 # Public entry. Hashes msg with SHA-384 internally, then defers to the
 # digest-taking core. The 4-arg signature is preserved byte-for-byte for
 # the sgx/tdx/snp/dist callers.
-fn _ecdsa_p384_verify_on_lane(pk, msg, msg_len, sig): i64 {
+fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
     _ecv384_init();
-    var _ecv384_digestb = _ecv384_digest + _crypto_lane() * 48;
+    var _ecv384_digest[48];
+    var _ecv384_digestb = &_ecv384_digest;
     sha384(msg, msg_len, _ecv384_digestb);
     return _ecdsa_p384_verify_digest(pk, _ecv384_digestb, 48, sig);
-}
-
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
-fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _ecdsa_p384_verify_on_lane(pk, msg, msg_len, sig);
-    crypto_lane_leave();
-    return rc;
 }
 
 # Digest-taking core — the P-384 mirror of _ecdsa_p256_verify_digest.
@@ -1323,25 +1148,40 @@ fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
 # off-diagonal case — a P-384 issuer signing a SHA-256 child) is used
 # whole, left-zero-padded into 48 bytes. Since a sub-384-bit value is
 # already < n, the conditional reduce is then a no-op.
-fn _ecdsa_p384_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
+fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
     _ecv384_init();
-    var bk = _crypto_lane();
-    var _ecv384_eb_      = _ecv384_e       + bk * 48;
-    var _ecv384_rb       = _ecv384_r       + bk * 48;
-    var _ecv384_sb       = _ecv384_s       + bk * 48;
-    var _ecv384_wb       = _ecv384_w       + bk * 48;
-    var _ecv384_u1b      = _ecv384_u1      + bk * 48;
-    var _ecv384_u2b      = _ecv384_u2      + bk * 48;
-    var _ecv384_qxb      = _ecv384_qx      + bk * 48;
-    var _ecv384_qyb      = _ecv384_qy      + bk * 48;
-    var _ecv384_ebufb    = _ecv384_eb      + bk * 48;
-    var _ecv384_P_u1Gb   = _ecv384_P_u1G   + bk * 144;
-    var _ecv384_P_u2Qb   = _ecv384_P_u2Q   + bk * 144;
-    var _ecv384_Rb       = _ecv384_R       + bk * 144;
-    var _ecv384_Rxb      = _ecv384_Rx      + bk * 48;
-    var _ecv384_Ryb      = _ecv384_Ry      + bk * 48;
-    var _ecv384_Rx_modnb = _ecv384_Rx_modn + bk * 48;
-    var _ecv384_Qb       = _ecv384_Q       + bk * 144;
+    var _ecv384_e[48];
+    var _ecv384_eb_ = &_ecv384_e;
+    var _ecv384_r[48];
+    var _ecv384_rb = &_ecv384_r;
+    var _ecv384_s[48];
+    var _ecv384_sb = &_ecv384_s;
+    var _ecv384_w[48];
+    var _ecv384_wb = &_ecv384_w;
+    var _ecv384_u1[48];
+    var _ecv384_u1b = &_ecv384_u1;
+    var _ecv384_u2[48];
+    var _ecv384_u2b = &_ecv384_u2;
+    var _ecv384_qx[48];
+    var _ecv384_qxb = &_ecv384_qx;
+    var _ecv384_qy[48];
+    var _ecv384_qyb = &_ecv384_qy;
+    var _ecv384_eb[48];
+    var _ecv384_ebufb = &_ecv384_eb;
+    var _ecv384_P_u1G[144];
+    var _ecv384_P_u1Gb = &_ecv384_P_u1G;
+    var _ecv384_P_u2Q[144];
+    var _ecv384_P_u2Qb = &_ecv384_P_u2Q;
+    var _ecv384_R[144];
+    var _ecv384_Rb = &_ecv384_R;
+    var _ecv384_Rx[48];
+    var _ecv384_Rxb = &_ecv384_Rx;
+    var _ecv384_Ry[48];
+    var _ecv384_Ryb = &_ecv384_Ry;
+    var _ecv384_Rx_modn[48];
+    var _ecv384_Rx_modnb = &_ecv384_Rx_modn;
+    var _ecv384_Q[144];
+    var _ecv384_Qb = &_ecv384_Q;
 
     # 1. Decode r, s; range check ∈ [1, n-1].
     u384_load_be(_ecv384_rb, sig);
@@ -1392,11 +1232,3 @@ fn _ecdsa_p384_verify_digest_on_lane(pk, digest, digest_len, sig): i64 {
     return 0;
 }
 
-# The body above in a lane scope (3.13.14, CYRIUS-2026-0040): it keeps its working state in
-# lane-indexed module globals, so it runs on a lane no other live thread holds. No lane free: 0.
-fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
-    if (crypto_lane_enter() < 0) { return 0; }
-    var rc = _ecdsa_p384_verify_digest_on_lane(pk, digest, digest_len, sig);
-    crypto_lane_leave();
-    return rc;
-}

@@ -68,7 +68,7 @@ clobber it. That is a real dependency on cyrius codegen, verified against
 pin 6.5.3 by direct probe.
 
 It is not left to trust. `tests/tcyr/bignum.tcyr` cross-checks `_nmul64_hi`
-against bayan's portable `_mul64` over 17 adversarial operand pairs. **A
+against bayan's portable `_mul64` (a test-local copy since 3.14.0 dropped bayan) over 17 adversarial operand pairs. **A
 toolchain that ever zeroes or reuses `rax` in the epilogue fails the suite at
 build time** rather than silently corrupting every ECDSA and Ed25519
 signature. If you change that function, keep the gate.

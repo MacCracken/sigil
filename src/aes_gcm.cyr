@@ -305,10 +305,8 @@ fn _aes_shift_rows(state): i64 {
     # ShiftRows rotates row r left by r columns: row 0 unchanged,
     # row 1 rotated by 1, row 2 by 2, row 3 by 3.
     # Read into tmp then write back permuted.
-    # Banked (3.9.6): function-scope static (quirk #1) — raced under
-    # concurrent AES-GCM (the encrypted TLS handshake flight + records).
-    var bk = cbank();
-    var tmp[1024];   var tb = &tmp + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
+    # A per-call stack array (3.14.0; per crypto lane 3.9.6 to 3.13.x).
+    var tmp[16];   var tb = &tmp;
     memcpy(tb, state, 16);
 
     # Row 0 (unchanged): columns 0,1,2,3
@@ -379,11 +377,9 @@ fn _aes_mix_columns(state): i64 {
 # differ. `nr - 1` middle rounds (SubBytes/ShiftRows/MixColumns/
 # AddRoundKey), then the final round drops MixColumns.
 fn _aes_encrypt_block_sw(round_keys, in_block, out_block, nr): i64 {
-    # Banked (3.9.6): function-scope static (quirk #1) — raced under
-    # concurrent AES-GCM. (Software fallback path; the AES-NI block
-    # encrypt is the common case.)
-    var bk = cbank();
-    var state[1024];   var sb = &state + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
+    # A per-call stack array (3.14.0). (Software fallback path; the
+    # AES-NI block encrypt is the common case.)
+    var state[16];   var sb = &state;
     memcpy(sb, in_block, 16);
 
     # Initial round key
@@ -563,13 +559,11 @@ fn _ghash_mul(z, x, h): i64 {
 fn _ghash_update(y, h, data, len): i64 {
     # block holds plaintext / ciphertext bytes during GHASH absorb;
     # scratch / scratch2 hold the GF(2^128) product. All three are
-    # secret-derived — `secret var` zeroes them on return.
-    # Banked (3.9.6): function-scope statics (quirk #1) raced under
-    # concurrent AES-GCM. Plain `var` + per-lane wipe (secret-derived).
-    var bk = cbank();
-    var block[1024];    var blockb    = &block    + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
-    var scratch[1024];  var scratchb  = &scratch  + bk * 16;
-    var scratch2[1024]; var scratch2b = &scratch2 + bk * 16;
+    # secret-derived: per-call stack arrays (3.14.0; per crypto lane
+    # 3.9.6 to 3.13.x), wiped explicitly before return.
+    var block[16];    var blockb = &block;
+    var scratch[16];  var scratchb = &scratch;
+    var scratch2[16]; var scratch2b = &scratch2;
     var pos = 0;
     while (pos + 16 <= len) {
         memcpy(blockb, data + pos, 16);
@@ -635,12 +629,9 @@ fn _be32_load(buf): i64 {
 
 fn _aes_gcm_ctr_xor(round_keys, counter, src, dst, len, nr): i64 {
     # CTR keystream block — XOR-masks the plaintext, so leakage
-    # recovers plaintext. `secret var` zeroes on every return.
-    # Banked (3.9.6): `ks` is a function-scope static (quirk #1) — the
-    # CTR keystream block, raced under concurrent AES-GCM. Plain `var` +
-    # per-lane wipe (XOR-mask, leakage recovers plaintext).
-    var bk = cbank();
-    var ks[1024];   var ksb = &ks + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
+    # recovers plaintext. A per-call stack array (3.14.0; per crypto
+    # lane 3.9.6 to 3.13.x), wiped explicitly before return.
+    var ks[16];   var ksb = &ks;
     var pos = 0;
     while (pos < len) {
         _aes_block_enc(round_keys, counter, ksb, nr);
@@ -699,13 +690,10 @@ fn _gcm_compute_j0(h, iv, iv_len, j0_out): i64 {
     }
     # Arbitrary-length IV: GHASH the IV (zero-padded to a block by
     # _ghash_update) then the (0^64 || 64-bit-BE IV bit length) block.
-    # y is derived through the secret subkey h — zeroed on scope exit.
-    # Banked (3.9.6): function-scope statics (quirk #1) raced under
-    # concurrent AES-GCM (arbitrary-length-IV path). Plain `var` +
-    # per-lane wipe.
-    var bk = cbank();
-    var y[1024];    var yb    = &y    + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
-    var lenb[1024]; var lenbb = &lenb + bk * 16;
+    # y is derived through the secret subkey h. Per-call stack arrays
+    # (3.14.0; per crypto lane 3.9.6 to 3.13.x), wiped explicitly.
+    var y[16];    var yb = &y;
+    var lenb[16]; var lenbb = &lenb;
     memset(yb, 0, 16);
     _ghash_update(yb, h, iv, iv_len);
     memset(lenbb, 0, 16);
@@ -724,27 +712,24 @@ fn _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_
 
     aes_gcm_global_init();
 
-    # Banked (3.9.6 — concurrent-TLS-handshake fix): every 16-byte buffer
-    # below was a function-scope static (quirk #1) shared across threads;
-    # two concurrent AES-GCM ops (the encrypted TLS handshake flight + the
-    # record path) raced them. Banked across `cbank()` lanes; plain `var`
-    # + per-lane wipe (quirk #9 — h/y/s are key-derived secrets).
-    var bk = cbank();
-    var zero_block[1024]; var zbb = &zero_block + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
-    var h[1024];          var hb  = &h          + bk * 16;
-    var j0[1024];         var j0b = &j0         + bk * 16;
-    var counter[1024];    var cnb = &counter    + bk * 16;
-    var y[1024];          var yb  = &y          + bk * 16;
-    var len_block[1024];  var lbb = &len_block  + bk * 16;
-    var s[1024];          var sb  = &s          + bk * 16;
+    # Per-call stack buffers (3.14.0). 3.9.6 to 3.13.x carved each per
+    # crypto lane, after concurrent AES-GCM ops (the encrypted TLS
+    # handshake flight + the record path) raced them as statics. h/y/s
+    # are key-derived secrets, wiped explicitly before return.
+    var zero_block[16]; var zbb = &zero_block;
+    var h[16];          var hb = &h;
+    var j0[16];         var j0b = &j0;
+    var counter[16];    var cnb = &counter;
+    var y[16];          var yb = &y;
+    var len_block[16];  var lbb = &len_block;
+    var s[16];          var sb = &s;
 
-    # Banked key schedule (3.9.6): was `fl_alloc(rk_size)`, but fl_alloc
-    # is NOT thread-safe (quirk #7) — concurrent GCM ops raced the
-    # freelist. Banked static buffer instead (no allocator). 240 B/lane
-    # (AES-256: 16*15) is divisible by 16, so each lane keeps the
-    # 16-byte alignment the AES-NI round-key loads require (quirk #6).
+    # Key schedule on the stack (3.14.0; per crypto lane from 3.9.6, an
+    # fl_alloc before that), no allocator. The AES-NI round-key loads need
+    # 16-byte alignment: cyrius has padded every array local to it since
+    # 6.3.15 (its m128 fix), and aes_gcm.tcyr runs the AES-NI path.
     var rk_size = 16 * (nr + 1);
-    var rkbuf[15360];   var round_keys = &rkbuf + bk * 240;   # 240 * SIGIL_CRYPTO_BANKS
+    var rkbuf[240];   var round_keys = &rkbuf;
     _aes_keyexp(key, round_keys, nr);
 
     # H = AES_K(0^128). h is the GHASH subkey — key-derived secret.
@@ -788,8 +773,7 @@ fn _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_
         i = i + 1;
     }
 
-    # Per-lane wipe of the key schedule + every secret/derived buffer
-    # (replaces the old fl_free + `secret var` zeroization).
+    # Wipe the key schedule + every secret/derived buffer.
     memset(round_keys, 0, rk_size);
     memset(hb, 0, 16);
     memset(yb, 0, 16);
@@ -864,25 +848,22 @@ fn _aes_gcm_decrypt_impl(key, iv, iv_len, aad, aad_len, ct, ct_len, tag, pt_out,
 
     aes_gcm_global_init();
 
-    # Banked (3.9.6 — concurrent-TLS-handshake fix): every 16-byte buffer
-    # below was a function-scope static (quirk #1) raced by concurrent
-    # AES-GCM. Banked across `cbank()` lanes; plain `var` + per-lane wipe
-    # (quirk #9 — h/y/s/expected_tag are key-derived secrets).
-    var bk = cbank();
-    var zero_block[1024];   var zbb = &zero_block   + bk * 16;   # 16 * SIGIL_CRYPTO_BANKS
-    var h[1024];            var hb  = &h            + bk * 16;
-    var j0[1024];           var j0b = &j0           + bk * 16;
-    var y[1024];            var yb  = &y            + bk * 16;
-    var len_block[1024];    var lbb = &len_block    + bk * 16;
-    var s[1024];            var sb  = &s            + bk * 16;
-    var expected_tag[1024]; var etb = &expected_tag + bk * 16;
-    var counter[1024];      var cnb = &counter      + bk * 16;
+    # Per-call stack buffers (3.14.0; per crypto lane 3.9.6 to 3.13.x).
+    # h/y/s/expected_tag are key-derived secrets, wiped explicitly before
+    # return.
+    var zero_block[16];   var zbb = &zero_block;
+    var h[16];            var hb = &h;
+    var j0[16];           var j0b = &j0;
+    var y[16];            var yb = &y;
+    var len_block[16];    var lbb = &len_block;
+    var s[16];            var sb = &s;
+    var expected_tag[16]; var etb = &expected_tag;
+    var counter[16];      var cnb = &counter;
 
-    # Banked key schedule (3.9.6): was `fl_alloc` (not thread-safe,
-    # quirk #7). Banked static buffer; 240 B/lane keeps 16-byte
-    # alignment for AES-NI round-key loads (quirk #6).
+    # Key schedule on the stack (3.14.0) — 16-byte aligned for the
+    # AES-NI round-key loads (see the encrypt path above).
     var rk_size = 16 * (nr + 1);
-    var rkbuf[15360];   var round_keys = &rkbuf + bk * 240;   # 240 * SIGIL_CRYPTO_BANKS
+    var rkbuf[240];   var round_keys = &rkbuf;
     _aes_keyexp(key, round_keys, nr);
 
     # H = AES_K(0). h is the GHASH subkey — key-derived secret.
@@ -945,8 +926,7 @@ fn _aes_gcm_decrypt_impl(key, iv, iv_len, aad, aad_len, ct, ct_len, tag, pt_out,
         rc = SIGIL_ERR_INTEGRITY_MISMATCH;
     }
 
-    # Per-lane wipe of the key schedule + every secret/derived buffer
-    # (replaces the old fl_free + `secret var` zeroization).
+    # Wipe the key schedule + every secret/derived buffer.
     memset(round_keys, 0, rk_size);
     memset(hb, 0, 16);
     memset(yb, 0, 16);

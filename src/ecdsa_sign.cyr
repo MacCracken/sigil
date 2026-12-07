@@ -33,7 +33,7 @@
 #   - The nonce k, the HMAC_DRBG state (K, V), the private scalar, and
 #     every intermediate live in `secret var` stack blocks (per call, per
 #     thread, zeroised by the compiler on every return) or in the
-#     per-lane-wiped DRBG scratch below. r and s are public outputs.
+#     explicitly wiped DRBG scratch below. r and s are public outputs.
 #   - Nothing of k or d is left behind in memory the caller does not own
 #     (3.13.8). The secret work runs in _ecs_sign_p256 / _ecs_sign_p384 and
 #     the public entry point, a plain wrapper, burns the whole call tree
@@ -64,15 +64,11 @@ fn _rfc6979_build_p256(data, V, sep, d, h1): i64 {
     return 0;
 }
 
-# Per-lane secret zeroization of this function's banked HMAC_DRBG scratch
-# (quirk #9 / ADR 0004). The V/K/Kt/Vt/data/d1/kint arrays are
-# function-scope `var X[N]`, i.e. STATIC globals (quirk #1) — shared
-# across concurrent signers, so they are banked across `cbank()` lanes
-# (the concurrent-signers race in ecdsa_concurrent.tcyr). They carry the
-# secret nonce / DRBG state, so they are plain `var` + a per-lane wipe
-# (NEVER `secret var`: a whole-array wipe would clobber a sibling lane).
-# Wipes ONLY the calling worker's lane.
-fn _rfc6979_scrub_p256_lanes(V, K, Kt, Vt, data, d1, kint): i64 {
+# Secret zeroization of _rfc6979_k_p256's HMAC_DRBG scratch. The
+# V/K/Kt/Vt/data/d1/kint arrays are per-call stack arrays (3.14.0; carved
+# per crypto lane 3.9.7 to 3.13.x) that carry the secret nonce / DRBG
+# state, so every return path wipes them here.
+fn _rfc6979_scrub_p256(V, K, Kt, Vt, data, d1, kint): i64 {
     memset(V, 0, 32);
     memset(K, 0, 32);
     memset(Kt, 0, 32);
@@ -84,14 +80,13 @@ fn _rfc6979_scrub_p256_lanes(V, K, Kt, Vt, data, d1, kint): i64 {
 }
 
 fn _rfc6979_k_p256(d_be, h1oct, k_out): i64 {
-    var bk = cbank();
-    var V[2048];    var Vb    = &V    + bk * 32;   # 32 * SIGIL_CRYPTO_BANKS
-    var K[2048];    var Kb    = &K    + bk * 32;
-    var Kt[2048];   var Ktb   = &Kt   + bk * 32;
-    var Vt[2048];   var Vtb   = &Vt   + bk * 32;
-    var data[6208]; var datab = &data + bk * 97;   # 97 * SIGIL_CRYPTO_BANKS
-    var d1[2112];   var d1b   = &d1   + bk * 33;    # 33 * SIGIL_CRYPTO_BANKS
-    var kint[2048]; var kintb = &kint + bk * 32;
+    var V[32];    var Vb = &V;
+    var K[32];    var Kb = &K;
+    var Kt[32];   var Ktb = &Kt;
+    var Vt[32];   var Vtb = &Vt;
+    var data[97]; var datab = &data;
+    var d1[33];   var d1b = &d1;
+    var kint[32]; var kintb = &kint;
 
     var i = 0;
     while (i < 32) { store8(Vb + i, 0x01); store8(Kb + i, 0x00); i = i + 1; }
@@ -121,7 +116,7 @@ fn _rfc6979_k_p256(d_be, h1oct, k_out): i64 {
         u256_load_be(kintb, Vb);
         if ((_ect_lt(kintb, _p256_n, 4) & (1 ^ _ect_is_zero(kintb, 4))) == 1) {
             u256_store_be(k_out, kintb);
-            _rfc6979_scrub_p256_lanes(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
+            _rfc6979_scrub_p256(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
             return 0;
         }
         # Reject: K = HMAC_K(V || 0x00); V = HMAC_K(V).
@@ -133,7 +128,7 @@ fn _rfc6979_k_p256(d_be, h1oct, k_out): i64 {
         memcpy(Vb, Vtb, 32);
         tries = tries + 1;
     }
-    _rfc6979_scrub_p256_lanes(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
+    _rfc6979_scrub_p256(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
     return 0 - 1;
 }
 
@@ -151,15 +146,10 @@ fn _rfc6979_build_p384(data, V, sep, d, h1): i64 {
     return 0;
 }
 
-# Per-lane secret zeroization of this function's banked HMAC_DRBG scratch
-# (quirk #9 / ADR 0004) — the P-384 mirror of _rfc6979_scrub_p256_lanes.
-# The V/K/Kt/Vt/data/d1/kint arrays are function-scope `var X[N]`, i.e.
-# STATIC globals (quirk #1) shared across concurrent signers, so they are
-# banked across `cbank()` lanes (the concurrent-signers race in
-# ecdsa_concurrent.tcyr). They carry the secret nonce / DRBG state, so they
-# are plain `var` + a per-lane wipe (NEVER `secret var`: a whole-array wipe
-# would clobber a sibling lane). Wipes ONLY the calling worker's lane.
-fn _rfc6979_scrub_p384_lanes(V, K, Kt, Vt, data, d1, kint): i64 {
+# Secret zeroization of _rfc6979_k_p384's HMAC_DRBG scratch — the P-384
+# mirror of _rfc6979_scrub_p256. The arrays are per-call stack arrays
+# carrying the secret nonce / DRBG state; every return path wipes them here.
+fn _rfc6979_scrub_p384(V, K, Kt, Vt, data, d1, kint): i64 {
     memset(V, 0, 48);
     memset(K, 0, 48);
     memset(Kt, 0, 48);
@@ -171,14 +161,13 @@ fn _rfc6979_scrub_p384_lanes(V, K, Kt, Vt, data, d1, kint): i64 {
 }
 
 fn _rfc6979_k_p384(d_be, h1oct, k_out): i64 {
-    var bk = cbank();
-    var V[3072];    var Vb    = &V    + bk * 48;    # 48 * SIGIL_CRYPTO_BANKS
-    var K[3072];    var Kb    = &K    + bk * 48;
-    var Kt[3072];   var Ktb   = &Kt   + bk * 48;
-    var Vt[3072];   var Vtb   = &Vt   + bk * 48;
-    var data[9280]; var datab = &data + bk * 145;   # 145 * SIGIL_CRYPTO_BANKS
-    var d1[3136];   var d1b   = &d1   + bk * 49;     # 49 * SIGIL_CRYPTO_BANKS
-    var kint[3072]; var kintb = &kint + bk * 48;
+    var V[48];    var Vb = &V;
+    var K[48];    var Kb = &K;
+    var Kt[48];   var Ktb = &Kt;
+    var Vt[48];   var Vtb = &Vt;
+    var data[145]; var datab = &data;
+    var d1[49];   var d1b = &d1;
+    var kint[48]; var kintb = &kint;
 
     var i = 0;
     while (i < 48) { store8(Vb + i, 0x01); store8(Kb + i, 0x00); i = i + 1; }
@@ -201,7 +190,7 @@ fn _rfc6979_k_p384(d_be, h1oct, k_out): i64 {
         u384_load_be(kintb, Vb);
         if ((_ect_lt(kintb, _p384_n, 6) & (1 ^ _ect_is_zero(kintb, 6))) == 1) {   # 3.13.8
             u384_store_be(k_out, kintb);
-            _rfc6979_scrub_p384_lanes(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
+            _rfc6979_scrub_p384(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
             return 0;
         }
         memcpy(d1b, Vb, 48);
@@ -212,7 +201,7 @@ fn _rfc6979_k_p384(d_be, h1oct, k_out): i64 {
         memcpy(Vb, Vtb, 48);
         tries = tries + 1;
     }
-    _rfc6979_scrub_p384_lanes(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
+    _rfc6979_scrub_p384(Vb, Kb, Ktb, Vtb, datab, d1b, kintb);
     return 0 - 1;
 }
 
@@ -272,15 +261,17 @@ fn _ecs_sign_core(d_be, k_be, e, sig_out, nl, f, nc, bm, G): i64 {
 # ================================================================
 # ecdsa_p256_sign — raw r||s (64 bytes, big-endian)
 # ================================================================
-# How much dead stack each signer burns when it returns. The call tree reaches ~82 KB (P-256)
-# and ~115 KB (P-384) below the entry point on x86_64 — the HMAC_DRBG, HMAC and SHA scratch
-# arrays are banked across 64 cbank() lanes, so their frames are large — and the deepest
-# frames held the DRBG's hash state, which after the last round IS the nonce k. Through the
-# first 3.13.8 draft the burn was 8 KB, which left all of k ~43 KB down (CHANGELOG [3.13.8],
+# How much dead stack each signer burns when it returns. The deepest frames hold the DRBG's
+# hash state, which after the last round IS the nonce k. Re-measured at 3.14.0, when the
+# HMAC_DRBG, HMAC and SHA scratch stopped being carved 64 ways per crypto lane: the call tree
+# below the entry point is 5,504 B (P-256) and 5,568 B (P-384) on x86_64, with and without
+# SHA-NI — it was 82,496 / 115,328 B with the lanes, measured the same way, hence the 128 /
+# 160 KB burns of 3.13.8 to 3.13.15. 32 KB is about six times the tree. Through the first
+# 3.13.8 draft the burn was 8 KB, which left all of k ~43 KB down (CHANGELOG [3.13.8],
 # Security). tests/tcyr/ecdsa_sign.tcyr scans 192 KB after signing, on every host, so a frame
-# that outgrows these sizes is caught. Re-measure them when the cbank() banks go (3.14.0).
-var _ECS_BURN_P256 = 131072;
-var _ECS_BURN_P384 = 163840;
+# that outgrows these sizes is caught.
+var _ECS_BURN_P256 = 32768;
+var _ECS_BURN_P384 = 32768;
 
 # The P-256 signer behind ecdsa_p256_sign: every secret lives in this frame or below it, so
 # the public entry point can burn the whole call tree after this returns — including the
@@ -296,7 +287,7 @@ fn _ecs_sign_p256(d_be, msg, msg_len, sig_out): i64 {
     # e = SHA-256(msg) as BE int, reduced mod n (public: the message digest).
     sha256(msg, msg_len, digest);
     u256_load_be(e, digest);
-    if (u256_cmp(e, _p256_n) >= 0) { u256_sub(e, e, _p256_n); }
+    if (_sg_u256_cmp(e, _p256_n) >= 0) { _sg_u256_sub(e, e, _p256_n); }
     # bits2octets(H(m)) = int2octets(e mod n)
     u256_store_be(h1oct, e);
     # k = RFC 6979 deterministic nonce.
@@ -444,13 +435,10 @@ fn _ecs_der_from_raw(sig, comp_len, out, out_max): i64 {
 # form, RFC 8446 §4.2.3 ecdsa_secp256r1_sha256). Returns the DER byte
 # length, or -1 on failure / insufficient `out_max`.
 fn ecdsa_p256_sign_der(d_be, msg, msg_len, out, out_max): i64 {
-    # Banked (3.9.7): the raw r||s scratch was `secret var sig[64]`, a
-    # function-scope STATIC (quirk #1) — `secret var` arrays are NOT
-    # per-call (the v6.2.25 "arena fix" only stopped a bump-heap leak),
-    # so concurrent CertificateVerify signers raced it. Plain banked `var`
-    # + per-lane wipe (quirk #9); r||s is public, so the wipe is hygiene.
-    var bk = cbank();
-    var sig[4096];   var sigb = &sig + bk * 64;   # 64 * SIGIL_CRYPTO_BANKS
+    # The raw r||s scratch, a per-call stack array (3.14.0; per crypto lane
+    # from 3.9.7, when it was believed static). r||s is public, so the wipe
+    # is hygiene.
+    var sig[64];   var sigb = &sig;
     if (ecdsa_p256_sign(d_be, msg, msg_len, sigb) != 0) { memset(sigb, 0, 64); return 0 - 1; }
     var rc = _ecs_der_from_raw(sigb, 32, out, out_max);
     memset(sigb, 0, 64);
@@ -460,9 +448,8 @@ fn ecdsa_p256_sign_der(d_be, msg, msg_len, out, out_max): i64 {
 # ecdsa_p384_sign_der — DER-encoded P-384 signature
 # (ecdsa_secp384r1_sha384). Returns the DER byte length, or -1.
 fn ecdsa_p384_sign_der(d_be, msg, msg_len, out, out_max): i64 {
-    # Banked (3.9.7) — see ecdsa_p256_sign_der; was `secret var sig[96]`.
-    var bk = cbank();
-    var sig[6144];   var sigb = &sig + bk * 96;   # 96 * SIGIL_CRYPTO_BANKS
+    # Per call — see ecdsa_p256_sign_der.
+    var sig[96];   var sigb = &sig;
     if (ecdsa_p384_sign(d_be, msg, msg_len, sigb) != 0) { memset(sigb, 0, 96); return 0 - 1; }
     var rc = _ecs_der_from_raw(sigb, 48, out, out_max);
     memset(sigb, 0, 96);

@@ -30,8 +30,9 @@ deep-dives on individual invariants.
 - [`001-var-array-static-semantics.md`](001-var-array-static-semantics.md) —
   **written.** quirk #1 (`var X[N]` is a static global) + the banked
   crypto-scratch pattern (`cbank()`, per-lane secret `memset`) + the 3.9.7
-  corollary that `secret var` *arrays* race too. The most grep-hit invariant
-  in `src/`. Cross-links ADR 0004 / 0007.
+  corollary that `secret var` *arrays* race too. **Historical since 3.14.0**:
+  the quirk ended at cyrius 6.3.15 and the banking was retired
+  (ADR 0010). Cross-links ADR 0004 / 0007 / 0010.
 
 - [`002-native-asm-multiply.md`](002-native-asm-multiply.md) —
   **written.** The `asm{}` 64×64→128 multiply (`src/mul64.cyr`, 3.12.2)
@@ -42,8 +43,10 @@ deep-dives on individual invariants.
   note 001.
 
 - [`003-global-arrays-are-eight-bytes-per-element.md`](003-global-arrays-are-eight-bytes-per-element.md) —
-  **written.** Every banked global costs 8x its declared size. (This index
-  did not list it until 3.13.8.)
+  **written.** Every top-level `var g[N]` is N 8-byte slots — 8x its declared
+  size when N meant bytes (the banked globals until 3.14.0; the AES-NI / SHA-NI
+  self-test buffers and the Poly1305 stream state, declared `u8[N]` or removed
+  at 3.14.0). (This index did not list it until 3.13.8.)
 
 - [`004-secret-ec-scalars-run-on-ec-ct.md`](004-secret-ec-scalars-run-on-ec-ct.md) —
   **written (3.13.8).** The P-256 / P-384 verify modules are variable-time by

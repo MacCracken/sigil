@@ -1,0 +1,200 @@
+# concurrent_burst.tcyr — 3.14.0. A burst of more than 64 concurrent ECDSA verifies, or of more
+# than 64 open handle-less Poly1305 streams, is served in full: there is no crypto-lane ceiling.
+#
+# WHY THIS EXISTS. 3.13.14 made sigil's crypto lanes a pool of SIGIL_CRYPTO_BANKS = 64, held while
+# used (CYRIUS-2026-0040), and a lane-scoped call that found every lane held REFUSED: ECDSA verify
+# returned 0, which a caller cannot tell from "invalid signature", and poly1305_init returned -1.
+# agnosai measured it (docs/development/issues/archive/2026-11-05-agnosai-lane-pool-refuses-the-
+# overflow-of-a-burst.md): 100 threads released together, each verifying one GENUINE P-256
+# signature — 64 accepted and 36 refused, every run; its TLS clients failed the handshakes of the
+# overflow. 3.14.0 removed the lanes: verify keeps its working state on its own stack, and each
+# thread's handle-less stream has a heap block of its own. This test is that repro, plus P-384 and
+# the stream, and it was red on 3.13.15 (36 / 100 refused).
+#
+# The P-256 verifies use the DER entry point, as agnosai's TLS client does; P-384 has none, so it
+# runs the raw r || s verify. Spin barriers release the
+# workers together so the calls really overlap; the streams are all held open at once before any
+# finishes.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/sys.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/poly1305.cyr"
+include "tests/threads.cyr"
+
+var CB_N = 100;                 # agnosai's burst: 36 over the old 64-lane pool
+var CB_DEADLINE_MS = 120000;
+
+var _cb_go = 0;                 # verify barrier: workers spin until main sets it
+var _cb_ok256 = 0;              # genuine P-256 DER signatures accepted
+var _cb_ok384 = 0;              # genuine P-384 DER signatures accepted
+var _cb_forged = 0;             # forged signatures accepted (must stay 0)
+var _cb_pk256 = 0; var _cb_der256 = 0; var _cb_der256_len = 0;
+var _cb_pk384 = 0; var _cb_sig384 = 0;
+var _cb_msg[16];
+var _cb_forged_msg[16];
+
+fn _cb_verify_worker(arg): i64 {
+    while (atomic_load(&_cb_go) == 0) { }
+    if (ecdsa_p256_verify_der(_cb_pk256, &_cb_msg, 16, _cb_der256, _cb_der256_len) == 1) {
+        atomic_fetch_add(&_cb_ok256, 1);
+    }
+    if (ecdsa_p384_verify(_cb_pk384, &_cb_msg, 16, _cb_sig384) == 1) {
+        atomic_fetch_add(&_cb_ok384, 1);
+    }
+    if (ecdsa_p256_verify_der(_cb_pk256, &_cb_forged_msg, 16, _cb_der256, _cb_der256_len) == 1) {
+        atomic_fetch_add(&_cb_forged, 1);
+    }
+    return 0;
+}
+
+var _cb_opened = 0;             # streams open right now
+var _cb_release = 0;            # stream barrier: finish once main sets it
+var _cb_init_refused = 0;       # poly1305_init answers other than 0
+var _cb_tag_ok = 0;             # streamed tags equal to the one-shot tag of their own key
+var _cb_keys = 0;               # CB_N x 32
+var _cb_smsg = 0;               # 63 bytes, streamed in two pieces
+
+fn _cb_stream_worker(idx): i64 {
+    var key = _cb_keys + idx * 32;
+    if (poly1305_init(key) != 0) {
+        atomic_fetch_add(&_cb_init_refused, 1);
+        atomic_fetch_add(&_cb_opened, 1);
+        return 0;
+    }
+    poly1305_update(_cb_smsg, 40);
+    atomic_fetch_add(&_cb_opened, 1);
+    while (atomic_load(&_cb_release) == 0) { }
+    poly1305_update(_cb_smsg + 40, 23);
+    var tag[16];
+    var want[16];
+    poly1305_finalize(&tag);
+    poly1305_mac(key, _cb_smsg, 63, &want);
+    if (memeq(&tag, &want, 16) == 1) { atomic_fetch_add(&_cb_tag_ok, 1); }
+    return 0;
+}
+
+# Spawns CB_N workers of `body` with arg i, returns the vector of thread handles (or 0 if one
+# could not be made — then the ones made are joined first).
+fn _cb_spawn(body): i64 {
+    var ths = alloc(CB_N * 8);
+    var i = 0;
+    while (i < CB_N) {
+        var t = thread_create(body, i);
+        if (t == 0) {
+            var j = 0;
+            while (j < i) { thread_join(load64(ths + j * 8)); j = j + 1; }
+            return 0;
+        }
+        store64(ths + i * 8, t);
+        i = i + 1;
+    }
+    return ths;
+}
+
+fn _cb_join(ths): i64 {
+    var i = 0;
+    while (i < CB_N) { thread_join(load64(ths + i * 8)); i = i + 1; }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (test_threads_concurrent() == 0) {
+        println("  SKIP: thread_create runs bodies inline on this target");
+        return 0;
+    }
+    var i = 0;
+    while (i < 16) { store8(&_cb_msg + i, (i * 41 + 7) & 0xFF); i = i + 1; }
+    memcpy(&_cb_forged_msg, &_cb_msg, 16);
+    store8(&_cb_forged_msg + 3, (load8(&_cb_forged_msg + 3) & 0xFF) ^ 0x01);
+
+    # RFC 6979 A.2.5 / A.2.6 keys; the signatures are made here and checked serially first.
+    var d256 = hex_decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", 64);
+    _cb_pk256 = hex_decode("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", 128);
+    var d384 = hex_decode("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5", 96);
+    _cb_pk384 = hex_decode("ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720", 192);
+    _cb_der256 = alloc(80);
+    _cb_sig384 = alloc(96);
+    _cb_der256_len = ecdsa_p256_sign_der(d256, &_cb_msg, 16, _cb_der256, 80);
+    ecdsa_p384_sign(d384, &_cb_msg, 16, _cb_sig384);
+    ecdsa_p256_warm();
+    ecdsa_p384_warm();
+
+    test_group("serial: the signatures are genuine");
+    assert_eq(ecdsa_p256_verify_der(_cb_pk256, &_cb_msg, 16, _cb_der256, _cb_der256_len), 1, "P-256 DER verifies");
+    assert_eq(ecdsa_p384_verify(_cb_pk384, &_cb_msg, 16, _cb_sig384), 1, "P-384 verifies");
+    assert_eq(ecdsa_p256_verify_der(_cb_pk256, &_cb_forged_msg, 16, _cb_der256, _cb_der256_len), 0, "the forged message does not");
+
+    test_group("100 concurrent verifies, released together (agnosai's burst)");
+    var ths = _cb_spawn(&_cb_verify_worker);
+    assert_eq(ths != 0, 1, "100 threads were made");
+    if (ths != 0) {
+        atomic_store(&_cb_go, 1);
+        _cb_join(ths);
+    }
+    # 3.13.15: 64 / 100 (36 refused, read as "invalid signature").
+    assert_eq(atomic_load(&_cb_ok256), CB_N, "EVERY genuine P-256 signature is accepted (100 / 100)");
+    assert_eq(atomic_load(&_cb_ok384), CB_N, "EVERY genuine P-384 signature is accepted (100 / 100)");
+    assert_eq(atomic_load(&_cb_forged), 0, "NO forged signature is accepted");
+
+    test_group("100 handle-less Poly1305 streams open at once");
+    _cb_keys = alloc(CB_N * 32);
+    _cb_smsg = alloc(63);
+    i = 0;
+    while (i < CB_N * 32) { store8(_cb_keys + i, (i * 13 + 5) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < 63) { store8(_cb_smsg + i, (i * 3 + 1) & 0xFF); i = i + 1; }
+    var sths = _cb_spawn(&_cb_stream_worker);
+    assert_eq(sths != 0, 1, "100 threads were made");
+    var all_open = 0;
+    if (sths != 0) {
+        var deadline = clock_now_ms() + CB_DEADLINE_MS;
+        while (clock_now_ms() < deadline) {
+            if (atomic_load(&_cb_opened) == CB_N) { break; }
+        }
+        all_open = atomic_load(&_cb_opened);
+        atomic_store(&_cb_release, 1);
+        _cb_join(sths);
+    }
+    assert_eq(all_open, CB_N, "all 100 streams were open before any finished");
+    # 3.13.15: 36 of these were refused (-1) — the pool had 64 lanes.
+    assert_eq(atomic_load(&_cb_init_refused), 0, "no poly1305_init was refused");
+    assert_eq(atomic_load(&_cb_tag_ok), CB_N, "every stream's tag equals the one-shot tag of its own key");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

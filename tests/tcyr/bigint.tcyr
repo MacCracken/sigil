@@ -1,74 +1,115 @@
-# bigint.tcyr — tests for 256-bit arithmetic
+# bigint.tcyr — sigil's own 256-bit helpers (src/u256.cyr).
+#
+# Until 3.14.0 this file tested the stdlib's bayan u256 library, which sigil used through its
+# legacy `u256_*` names. 3.14.0 copied the eleven helpers sigil calls into src/u256.cyr under
+# `_sg_u256_*` names (kybernet's 2026-11-01 issue: bayan brings ~300 KB of Unicode tables), so this
+# now tests those, with the carry / borrow edges a re-implementation can get wrong. The functions
+# sigil never used (mul, mod, addmod, submod, to_hex) left with bayan.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
 include "lib/str.cyr"
+include "lib/string.cyr"
 include "lib/vec.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
+include "src/u256.cyr"
+
+var MAXH = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+# The 64 lowercase hex digits of `a`, most significant first (test-local formatter).
+fn _t_hex(a): i64 {
+    var digits = "0123456789abcdef";
+    var out = alloc(65);
+    var i = 0;
+    while (i < 64) {
+        var nib = (load64(a + ((63 - i) / 16) * 8) >> (((63 - i) % 16) * 4)) & 0xF;
+        store8(out + i, load8(digits + nib));
+        i = i + 1;
+    }
+    store8(out + 64, 0);
+    return out;
+}
 
 fn main() {
     alloc_init();
 
-    test_group("u256 from/zero");
-    var z = u256_zero();
-    assert_eq(u256_is_zero(z), 1, "zero is zero");
-    var one = u256_from(1);
-    assert_eq(u256_is_zero(one), 0, "one not zero");
+    test_group("from / is_zero / limb");
+    var z = _sg_u256_from(0);
+    assert_eq(_sg_u256_is_zero(z), 1, "zero is zero");
+    var one = _sg_u256_from(1);
+    assert_eq(_sg_u256_is_zero(one), 0, "one is not zero");
+    var hi = _sg_u256_from(0);
+    store64(hi + 24, 1);
+    assert_eq(_sg_u256_is_zero(hi), 0, "a value with only its top limb set is not zero");
+    assert_eq(_sg_u256_limb(hi, 3), 1, "limb 3 of 2^192");
 
-    test_group("u256 cmp");
-    var a = u256_from(100);
-    var b = u256_from(200);
-    assert_eq(u256_cmp(a, b), 0 - 1, "100 < 200");
-    assert_eq(u256_cmp(b, a), 1, "200 > 100");
-    assert_eq(u256_cmp(a, a), 0, "100 == 100");
+    test_group("cmp / eq (unsigned)");
+    var a = _sg_u256_from(100);
+    var b = _sg_u256_from(200);
+    assert_eq(_sg_u256_cmp(a, b), 0 - 1, "100 < 200");
+    assert_eq(_sg_u256_cmp(b, a), 1, "200 > 100");
+    assert_eq(_sg_u256_cmp(a, a), 0, "100 == 100");
+    var big = _sg_u256_from(0x8000000000000000);   # the sign bit of limb 0: unsigned, bigger
+    assert_eq(_sg_u256_cmp(big, a), 1, "2^63 > 100 (unsigned limbs)");
+    assert_eq(_sg_u256_cmp(hi, big), 1, "the top limb decides");
+    assert_eq(_sg_u256_eq(a, a), 1, "eq: same value");
+    assert_eq(_sg_u256_eq(a, b), 0, "eq: different values");
 
-    test_group("u256 add");
-    var r = u256_zero();
-    u256_add(r, a, b);
-    assert_eq(u256_limb(r, 0), 300, "100+200=300");
+    test_group("add: carries");
+    var r = _sg_u256_from(0);
+    assert_eq(_sg_u256_add(r, a, b), 0, "100 + 200: no carry out");
+    assert_eq(_sg_u256_limb(r, 0), 300, "100 + 200 = 300");
+    var m = _sg_u256_from_hex(MAXH);
+    assert_eq(_sg_u256_add(r, m, one), 1, "(2^256 - 1) + 1 carries out");
+    assert_eq(_sg_u256_is_zero(r), 1, "  ...and wraps to 0");
+    var lo1 = _sg_u256_from(0xFFFFFFFFFFFFFFFF);
+    _sg_u256_add(r, lo1, one);
+    assert_streq(_t_hex(r), "0000000000000000000000000000000000000000000000010000000000000000", "carry into limb 1");
+    assert_eq(_sg_u256_add(r, m, m), 1, "max + max carries out");
+    assert_streq(_t_hex(r), "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", "  ...= 2^257 - 2 mod 2^256");
+    _sg_u256_copy(r, a);
+    _sg_u256_add(r, r, r);                     # aliased output
+    assert_eq(_sg_u256_limb(r, 0), 200, "r = r + r (aliased)");
 
-    test_group("u256 sub");
-    u256_sub(r, b, a);
-    assert_eq(u256_limb(r, 0), 100, "200-100=100");
+    test_group("sub: borrows");
+    assert_eq(_sg_u256_sub(r, b, a), 0, "200 - 100: no borrow");
+    assert_eq(_sg_u256_limb(r, 0), 100, "200 - 100 = 100");
+    assert_eq(_sg_u256_sub(r, z, one), 1, "0 - 1 borrows out");
+    assert_streq(_t_hex(r), MAXH, "  ...and wraps to 2^256 - 1");
+    var two64 = _sg_u256_from(0);
+    store64(two64 + 8, 1);
+    _sg_u256_sub(r, two64, one);
+    assert_streq(_t_hex(r), "000000000000000000000000000000000000000000000000ffffffffffffffff", "borrow across limb 0");
+    assert_eq(_sg_u256_sub(r, a, b), 1, "100 - 200 borrows out");
+    _sg_u256_add(r, r, b);
+    assert_eq(_sg_u256_eq(r, a), 1, "  ...and (100 - 200) + 200 = 100 mod 2^256");
 
-    test_group("u256 mul");
-    var x = u256_from(1000);
-    var y = u256_from(2000);
-    u256_mul(r, x, y);
-    assert_eq(u256_limb(r, 0), 2000000, "1000*2000=2000000");
+    test_group("shl1");
+    var s = _sg_u256_from_hex("8000000000000000000000000000000000000000000000000000000000000001");
+    assert_eq(_sg_u256_shl1(r, s), 1, "shl1 returns the bit shifted out");
+    assert_streq(_t_hex(r), "0000000000000000000000000000000000000000000000000000000000000002", "  ...and shifts the rest");
+    var s2 = _sg_u256_from(0x8000000000000000);
+    _sg_u256_shl1(s2, s2);                     # aliased, across a limb
+    assert_streq(_t_hex(s2), "0000000000000000000000000000000000000000000000010000000000000000", "shl1 carries into limb 1");
 
-    test_group("u256 hex roundtrip");
-    var big = u256_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-    var h = u256_to_hex(big);
-    assert_streq(h, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "max u256 hex");
+    test_group("from_hex");
+    assert_streq(_t_hex(m), MAXH, "64 f's");
+    var p = _sg_u256_from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+    assert_streq(_t_hex(p), "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", "2^255 - 19");
+    var mixed = _sg_u256_from_hex("DeadBeef");
+    assert_eq(_sg_u256_limb(mixed, 0), 0xdeadbeef, "upper- and lower-case digits");
+    assert_eq(_sg_u256_from_hex(""), 0, "empty: refused (0)");
+    assert_eq(_sg_u256_from_hex("12-34"), 0, "a non-hex byte: refused");
+    assert_eq(_sg_u256_from_hex("1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), 0, "65 digits: refused");
 
-    test_group("u256 hex small");
-    var small = u256_from(255);
-    var hs = u256_to_hex(small);
-    assert_streq(hs, "00000000000000000000000000000000000000000000000000000000000000ff", "255 hex");
-
-    test_group("u256 addmod");
-    # p = 7, a = 5, b = 4 => (5+4) mod 7 = 2
-    var pa = u256_from(5);
-    var pb = u256_from(4);
-    var pp = u256_from(7);
-    u256_addmod(r, pa, pb, pp);
-    assert_eq(u256_limb(r, 0), 2, "(5+4) mod 7 = 2");
-
-    test_group("u256 submod");
-    # p = 7, a = 2, b = 5 => (2-5) mod 7 = 4
-    var sa = u256_from(2);
-    var sb = u256_from(5);
-    u256_submod(r, sa, sb, pp);
-    assert_eq(u256_limb(r, 0), 4, "(2-5) mod 7 = 4");
-
-    test_group("u256 clone");
-    var orig = u256_from(42);
-    var cl = u256_clone(orig);
-    assert_eq(u256_eq(orig, cl), 1, "clone equals original");
+    test_group("clone");
+    var orig = _sg_u256_from(42);
+    var cl = _sg_u256_clone(orig);
+    assert_eq(_sg_u256_eq(orig, cl), 1, "clone equals original");
+    store64(cl, 43);
+    assert_eq(_sg_u256_limb(orig, 0), 42, "  ...and is a separate buffer");
 
     return assert_summary();
 }

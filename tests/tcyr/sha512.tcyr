@@ -9,7 +9,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 
@@ -43,6 +42,98 @@ fn main() {
     var d2[64];
     sha512_finalize(ctx, &d2);
     assert(ct_eq_bytes_lens(&d, 64, &d2, 64) == 1, "streaming == oneshot");
+
+
+    # 3.14.0: the compression was rewritten for speed (anukulana's 2026-11-09 issue), so these
+    # pin the paths it changed: the multi-block FIPS vectors, every padding boundary, whole
+    # blocks compressed straight from unaligned caller data, and every streaming split.
+    # Expected digests: Python hashlib.
+    test_group("SHA-512 FIPS 180-4 two-block message");
+    var m2 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    sha512(m2, 112, &d);
+    assert_streq(hex_encode(&d, 64), "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909", "sha512 two-block");
+
+    test_group("SHA-512 one million 'a'");
+    var big = alloc(1000000);
+    memset(big, 97, 1000000);
+    sha512(big, 1000000, &d);
+    assert_streq(hex_encode(&d, 64), "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b", "sha512 1,000,000 x 'a'");
+
+    test_group("SHA-512 padding boundaries");
+    var pr = alloc(1200);
+    var pi = 0;
+    while (pi < 1100) { store8(pr + pi, (pi * 167 + 13) & 255); pi = pi + 1; }
+    sha512(pr, 1, &d);
+    assert_streq(hex_encode(&d, 64), "9f7102ccf37b042af0a2f9d84ff258807b205c5c0d99da7ccd44ce0e7ee4d27465c19f66198a2afef699e0db38b5dfca0437df66e7f9140612296930a4881b2c", "sha512 len 1");
+    sha512(pr, 111, &d);
+    assert_streq(hex_encode(&d, 64), "72c2d5a9772b1473ff5865116426a3794d6cdd76331e67bf3cccf125bd1bfdd829904c3bf972e4ce8dc87767bc51cb06ef67a87b59205f0375b9710132c95914", "sha512 len 111");
+    sha512(pr, 112, &d);
+    assert_streq(hex_encode(&d, 64), "d058b2b14e3f3a9b8b914576250d7c1b2b92d5131af533368442b630a219c48a2c97dab22d3faf7554bcae58dc5249fa297bd7c258d6ec4e7158514f46962502", "sha512 len 112");
+    sha512(pr, 113, &d);
+    assert_streq(hex_encode(&d, 64), "e95a09b4b1f20386575e63d5a6b91ccb1b74c1a9a9251ade1114eb634b9bbe63bf606f538da360052d6c3fae64389bb93f13930ec838aa8f3284d060ff3f614a", "sha512 len 113");
+    sha512(pr, 127, &d);
+    assert_streq(hex_encode(&d, 64), "d1b6418ae53af06b0ef85ee4b7f7b7ac6b300a4be2d2103ebf1662649de8f9c37eb66ca338fce74c1b60eb73c7dbf353c4826fbc08ca7d3d58d272f004094793", "sha512 len 127");
+    sha512(pr, 128, &d);
+    assert_streq(hex_encode(&d, 64), "73e456928289cc55e5cc09ae1544b43cb3cccba11f383e8d5191c556325fcda7d6c6bf9acdc750562d7fc0a1ee63b5d7376c14183e3392517270967a28b185e2", "sha512 len 128");
+    sha512(pr, 129, &d);
+    assert_streq(hex_encode(&d, 64), "7821a739e1b5dbf18964b2afe6470ace8d02264d1ba1ca845748bd82449dda3128e732145e83cbdcffb8bc1bfbc137153ed9baa6270c0376b4f8642bdcea808b", "sha512 len 129");
+    sha512(pr, 239, &d);
+    assert_streq(hex_encode(&d, 64), "d7c63921579e53997157ecb385795812d20e8c20b1f0314d695913300b81e8e6fec4ced2d37213c64609a9647a178c972836254f6f028c0b3133f6dc27152813", "sha512 len 239");
+    sha512(pr, 240, &d);
+    assert_streq(hex_encode(&d, 64), "b56b95ee996f3a4456eecb910dce749bf70395a6e80f719ee70fb7d0c5d0b12d1e8755039ce18d0770f01ccb9b3d1c23d4e762e6a29cfc70726de8b277eb5138", "sha512 len 240");
+    sha512(pr, 255, &d);
+    assert_streq(hex_encode(&d, 64), "e42494d767c1117ff720616855864b45b5e33bfd897c3bc23507071f2457258579769eee75eb29f97c2524ae35696778a93393a21aa30f9f38714584ab3c2d3b", "sha512 len 255");
+    sha512(pr, 256, &d);
+    assert_streq(hex_encode(&d, 64), "9e0ad98b476a5a4c36e8628ff4cc17c2dfcf0b991b13b584bb89e69f295647d50862282fcc359dc3d870365eba1a791e53f6a6af2fb1f40a7709985062ce6481", "sha512 len 256");
+    sha512(pr, 257, &d);
+    assert_streq(hex_encode(&d, 64), "ccf5a3532aa77782ba4c522216a8fc00865045e7cc619976635b24177497ffed1724fc6798cc508acecc1bc761e89cd02d93b29ebf020cc55b3e74381d4a22b1", "sha512 len 257");
+    sha512(pr, 1000, &d);
+    assert_streq(hex_encode(&d, 64), "24c75ddd82934ca6ed91d78791a00a51b5c605ef754aa4440b3c7ef4d2d8e2f0c8170cb7ae5b614ffe44761abdab94c5254be6dab4aa93495d5dc1661d4875d0", "sha512 len 1000");
+    sha512(pr, 1024, &d);
+    assert_streq(hex_encode(&d, 64), "5db8586791d4b7fe2548243061caf0e215799acde5bac91fe57a41ae5005e92d017de12bb9fdc146c5a821e55653bca194cbdbdb3f2867f828c45c37ea88e6ac", "sha512 len 1024");
+
+    test_group("SHA-512 unaligned input");
+    sha512(pr + 1, 1000, &d);
+    assert_streq(hex_encode(&d, 64), "5064e7f28c8c60175651e7b02d5c59dfddfc13933e6b1103b4e2640319d77c3cad0d3fe346cd2286f4ef16d3916901ceb52dacc891aca2a899a998431c20036b", "sha512 1000 B at offset 1");
+    sha512(pr + 3, 1000, &d);
+    assert_streq(hex_encode(&d, 64), "91d9c6a2b621b9706e59dc8e977336fdfbab0f6af81a9668095f7c65682ecba48a7a03793a5cca06495f14fc0c08250650668a567f3fcbaaae2a6665475c5f3a", "sha512 1000 B at offset 3");
+    sha512(pr + 5, 1000, &d);
+    assert_streq(hex_encode(&d, 64), "357b6a85ecc22eaa497370c74d00f7dd6e5ff52b5cd0be134dc6be1f77d9959d0c25eaafecd7291b68c7989789864d13c183462dc4eddafeb7c6905a465679aa", "sha512 1000 B at offset 5");
+    sha512(pr + 7, 1000, &d);
+    assert_streq(hex_encode(&d, 64), "458929541fd89b40a8647afccd3cbfbd5d919d6ced280eeb87153b3aa59c77e65219203e939a5a3a1226941e63d0c82347e9ca60b872c293d726eef38342ebe5", "sha512 1000 B at offset 7");
+
+    test_group("SHA-512 every two-way split of 300 bytes == one-shot");
+    var ref[64];
+    sha512(pr + 1, 300, &ref);
+    var split_bad = 0;
+    var k = 0;
+    while (k <= 300) {
+        var sc = sha512_init();
+        sha512_update(sc, pr + 1, k);
+        sha512_update(sc, pr + 1 + k, 300 - k);
+        sha512_finalize(sc, &d2);
+        if (ct_eq_bytes_lens(&ref, 64, &d2, 64) != 1) { split_bad = split_bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(split_bad, 0, "all 301 splits match the one-shot digest");
+
+    test_group("SHA-512 chunked streaming (chunk 1..131) == one-shot");
+    var chunk_bad = 0;
+    var cs = 1;
+    while (cs <= 131) {
+        var cc = sha512_init();
+        var off = 0;
+        while (off < 1000) {
+            var take = cs;
+            if (off + take > 1000) { take = 1000 - off; }
+            sha512_update(cc, pr + off, take);
+            off = off + take;
+        }
+        sha512_finalize(cc, &d2);
+        if (streq(hex_encode(&d2, 64), "24c75ddd82934ca6ed91d78791a00a51b5c605ef754aa4440b3c7ef4d2d8e2f0c8170cb7ae5b614ffe44761abdab94c5254be6dab4aa93495d5dc1661d4875d0") == 0) { chunk_bad = chunk_bad + 1; }
+        cs = cs + 1;
+    }
+    assert_eq(chunk_bad, 0, "every chunk size gives the 1000-byte digest");
 
     return assert_summary();
 }

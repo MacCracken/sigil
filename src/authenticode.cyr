@@ -245,11 +245,11 @@ fn _ac_cert_table(pe, pe_len, out_off, out_size): i64 {
 # segment. `authenticode_pe_hash` passes pe_len (unsigned image);
 # `authenticode_pe_hash_signed` passes the attribute-certificate table offset.
 #
-# The 144-byte SHA-256 context is a banked function-scope static rather than
+# The 144-byte SHA-256 context is a per-call stack array rather than
 # `sha256_init()`: that helper is `fl_alloc(144)` and its caller must
 # `fl_free`, which `authenticode_pe_hash` never did (a 144-byte leak per call
-# through 3.12.1), and `fl_alloc` is not thread-safe (quirk #7). Banking it
-# per `cbank()` lane makes the digest path allocator-free and race-free.
+# through 3.12.1). On the stack the digest path is allocator-free and
+# race-free (3.12.2 to 3.13.x carved it per crypto lane).
 fn _ac_pe_hash_range(pe, pe_len, end_off, out32): i64 {
     var cks = 0;
     var sec = 0;
@@ -259,8 +259,8 @@ fn _ac_pe_hash_range(pe, pe_len, end_off, out32): i64 {
     if (end_off < sec + 8) { return 0 - 1; }
     if (end_off > pe_len) { return 0 - 1; }
 
-    var ctx[9216];                            # 144 * SIGIL_CRYPTO_BANKS
-    var c = &ctx + cbank() * 144;             # this thread's lane (PUBLIC)
+    var ctx[144];                             # per call (PUBLIC data)
+    var c = &ctx;
     sha256_init_into(c);
     sha256_update(c, pe, cks);
     sha256_update(c, pe + cks + 4, sec - (cks + 4));
@@ -935,9 +935,9 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
 # THREADING: this arena, like `x509_parse` / `x509_verify_chain` themselves,
 # is single-threaded by construction — the same posture as sigil's TEE verify
 # path (see x509.cyr's `_into` header). `authenticode_pe_verify` therefore
-# inherits that contract and must not be called concurrently. The banked
-# SHA-256 contexts and descriptor elsewhere on this path are banked because
-# banking them is free, not because it makes the entry re-entrant.
+# inherits that contract and must not be called concurrently. The stack
+# SHA-256 contexts and descriptor elsewhere on this path are per call
+# because that is free, not because it makes the entry re-entrant.
 var _ac_arena = 0;
 fn _ac_arena_init(): i64 {
     if (_ac_arena == 0) { _ac_arena = arena_new(65536); }
@@ -1054,8 +1054,8 @@ fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
         }
         # Re-tag 0xA0 -> 0x31 and hash the span. Length bytes are untouched:
         # DER length encoding does not depend on the tag.
-        var ctx[9216];                            # 144 * SIGIL_CRYPTO_BANKS
-        var hc = &ctx + cbank() * 144;            # this thread's lane (PUBLIC)
+        var ctx[144];                             # per call (PUBLIC data)
+        var hc = &ctx;
         var settag[8];
         store8(&settag, 0x31);
         sha256_init_into(hc);
@@ -1124,8 +1124,8 @@ fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reas
     }
     var p7 = pe + p7_off;
 
-    var desc[7168];                               # 112 * SIGIL_CRYPTO_BANKS
-    var d = &desc + cbank() * AC_P7_SIZE;         # this thread's lane (PUBLIC)
+    var desc[112];                                # AC_P7_SIZE, per call (PUBLIC data)
+    var d = &desc;
     if (_ac_p7_parse(p7, p7_len, d) != 0) { store64(out_reason, AC_VERR_PKCS7); return 0; }
 
     # Recompute the image hash over the signed image with the signature

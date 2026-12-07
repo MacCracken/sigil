@@ -58,8 +58,9 @@ var _sha_ni_probe_lock = 0;     # CAS guard: serializes the one-time self-test (
 # is touched by `_sha_ni_compress_one` via `movdqu` loads/stores
 # only (no alignment requirement on ctx itself), but keeping the
 # buffer at module scope avoids per-call zeroization cost in the
-# happy path.
-var _sha_ni_st_ctx[144];
+# happy path. Declared in bytes (3.14.0): a bare top-level `var g[N]` is N i64 slots,
+# 1,152 B reserved for the 144 used (architecture note 003).
+var _sha_ni_st_ctx: u8[144];
 
 # Runtime SHA-NI capability gate. Returns 1 if the CPU advertises the
 # SHA extensions (CPUID leaf 7 EBX bit 29) AND the hardware compress
@@ -580,13 +581,12 @@ fn sha256_transform_ni(ctx): i64 {
     if (_sha_ni_K == 0) { _sha_ni_init(); }
     # Per-call working area. 80 bytes needed; over-allocate by 16
     # so we can align the base to a 16-byte boundary (PSHUFB / PADDD
-    # m128 reads of buf+0/+16/+64 require alignment). Banked per
-    # thread (3.6): each batch worker writes its own 96-byte lane so
-    # concurrent compresses never stomp this shared static scratch
-    # (CLAUDE.md quirk #1). 96 is a multiple of 16, so each lane stays
-    # 16-aligned and `_sha_ni_align16` is a no-op within it.
-    var raw[6144];   # 96 * SIGIL_CRYPTO_BANKS
-    var buf = _sha_ni_align16(&raw + cbank() * 96);
+    # m128 reads of buf+0/+16/+64 require alignment). A per-call stack
+    # array (3.14.0; carved per crypto lane since 3.6), which carries no
+    # alignment guarantee — hence the 16 bytes of slack `_sha_ni_align16`
+    # rounds up into.
+    var raw[96];
+    var buf = _sha_ni_align16(&raw);
     memcpy(buf + 64, _sha_ni_bswap_src, 16);
     _sha_ni_compress_one(ctx, buf, _sha_ni_K);
     return 0;

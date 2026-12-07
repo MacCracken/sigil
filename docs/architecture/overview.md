@@ -142,7 +142,12 @@ static `var X[N]` scratch the old `_sigil_batch_mutex` used to
 serialise. Result: ~3.4× at 64 artifacts / 4 workers. See
 `docs/audit/2026-06-03-3.6.0-parallel-verify-audit.md`.
 
-**Banking is plain `var` + per-lane wipe, never `secret var`.** A banked
+**3.14.0 retired the banking described here and below**: every crypto working
+buffer is now a stack array of the call that uses it (the ECDSA verify scratch
+included), so concurrent workers share nothing and there is no lane ceiling
+([ADR 0010](../adr/0010-retire-the-crypto-lanes.md)). The history follows.
+
+**Banking was plain `var` + per-lane wipe, never `secret var`.** A banked
 array holding secret state (x25519's clamped scalar `k`, chacha20's
 keystream) must zeroize **only the calling worker's own lane** on exit —
 a `secret var` whole-array wipe would zero *all* lanes and clobber a

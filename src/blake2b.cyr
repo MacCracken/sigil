@@ -148,13 +148,11 @@ fn _blake2b_g(v, a, b, c, d, x, y): i64 {
 # The compression function F — RFC 7693 §3.2. `last` = 1 marks the final block
 # (sets the f0 finalisation flag).
 fn _blake2b_compress(ctx, last): i64 {
-    # v[16] + m[16] working state, banked per thread: a function-scope
-    # `var X[N]` is a STATIC global in cyrius (CLAUDE.md quirk #1), so each
-    # caller operates on its own 256-byte lane. Plain `var` + an explicit
-    # per-lane memset below — NOT `secret var`, whose scope-exit wipe would
-    # clobber a concurrent worker's lane (quirk #9 / ADR 0004).
-    var VM[16384];                  # (16 v + 16 m) words x 8 B x SIGIL_CRYPTO_BANKS
-    var vb = &VM + cbank() * 256;
+    # v[16] + m[16] working state: a per-call stack array (3.14.0; it was
+    # carved per crypto lane, one 256-byte lane each, from 3.8). Wiped by the
+    # explicit memset below.
+    var VM[256];                    # (16 v + 16 m) words x 8 B
+    var vb = &VM;
     var m = vb + 128;
     var buf = ctx + 64;
 
@@ -209,7 +207,7 @@ fn _blake2b_compress(ctx, last): i64 {
         i = i + 1;
     }
 
-    # This lane held message + chaining material: wipe it (per-lane only).
+    # This frame held message + chaining material: wipe it.
     memset(vb, 0, 256);
     return 0;
 }
@@ -245,9 +243,9 @@ fn blake2b_init_key_into(ctx, outlen, key, keylen): i64 {
 
     if (keylen > 0) {
         # RFC 7693 §3.3: the key is fed as a full zero-padded 128-byte first
-        # block. Banked (quirk #1) + wiped — it is key material.
-        var KB[8192];               # 128 B x SIGIL_CRYPTO_BANKS
-        var kb = &KB + cbank() * 128;
+        # block. A per-call stack array (3.14.0), wiped — it is key material.
+        var KB[128];
+        var kb = &KB;
         memset(kb, 0, 128);
         memcpy(kb, key, keylen);
         blake2b_update(ctx, kb, 128);
@@ -321,10 +319,10 @@ fn blake2b_finalize(ctx, out): i64 {
 
 # Keyed one-shot: `outlen` bytes into `out`. Returns SIGIL_ERR_NONE (0) on
 # success, SIGIL_ERR_INVALID_INPUT on an out-of-range outlen/keylen.
-# Banked static context (quirk #7: no allocator on the concurrent path).
+# A per-call stack context (3.14.0; per crypto lane before): no allocator.
 fn blake2b_key(data, len, key, keylen, out, outlen): i64 {
-    var C[14336];               # 224 B x SIGIL_CRYPTO_BANKS
-    var ctxb = &C + cbank() * 224;
+    var C[224];
+    var ctxb = &C;
     if (blake2b_init_key_into(ctxb, outlen, key, keylen) == 0) {
         return SIGIL_ERR_INVALID_INPUT;
     }

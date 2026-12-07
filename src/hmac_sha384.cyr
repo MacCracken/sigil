@@ -34,21 +34,16 @@
 # ipad / opad scratch, the inner hash and the SHA-384 context (whose
 # final state is the MAC) are zeroized on return. Returns 0.
 fn hmac_sha384(key, key_len, msg, msg_len, out48): i64 {
-    # Per-worker banked scratch (3.9.6 — concurrent-TLS-handshake fix).
-    # kprime384/ipad384/opad384/inner_hash384 were function-scope
-    # `secret var`s (static globals, quirk #1) and the two SHA-384 ctxs
-    # were `fl_alloc`'d — both raced under concurrent handshakes
-    # (HMAC-SHA384 is the HKDF-SHA384 primitive driving the
-    # TLS_AES_256_GCM_SHA384 key schedule on every handshake). Banked
-    # across `cbank()` lanes; secret lanes are plain `var` + per-lane
-    # `memset` on exit (quirk #9); streaming ctx uses a banked `_into`
-    # buffer (no fl_alloc). Block size B = 128, digest L = 48.
-    var bk = cbank();
-    var kprime384[8192];    var kprime384b    = &kprime384    + bk * 128;  # 128 * SIGIL_CRYPTO_BANKS
-    var ipad384[8192];      var ipad384b      = &ipad384      + bk * 128;
-    var opad384[8192];      var opad384b      = &opad384      + bk * 128;
-    var inner_hash384[3072]; var inner_hash384b = &inner_hash384 + bk * 48;  # 48 * SIGIL_CRYPTO_BANKS
-    var hctx[13312];        var hctxb         = &hctx         + bk * 208;  # 208 * SIGIL_CRYPTO_BANKS (reused)
+    # Per-call stack scratch (3.14.0; carved per crypto lane 3.9.6 to 3.13.x,
+    # after the `secret var` statics and `fl_alloc`'d ctxs before it raced
+    # under concurrent handshakes). The secret buffers are wiped explicitly on
+    # return; the SHA-384 ctx runs `_into` a stack buffer (no allocator).
+    # Block size B = 128, digest L = 48.
+    var kprime384[128];    var kprime384b = &kprime384;
+    var ipad384[128];      var ipad384b = &ipad384;
+    var opad384[128];      var opad384b = &opad384;
+    var inner_hash384[48]; var inner_hash384b = &inner_hash384;
+    var hctx[208];        var hctxb = &hctx;   # (reused)
 
     # Step 1: Derive K' (128 bytes — the SHA-384 block size). The init
     # memset is retained because the key_len <= 128 branch relies on the
@@ -85,8 +80,7 @@ fn hmac_sha384(key, key_len, msg, msg_len, out48): i64 {
     sha384_update(hctxb, inner_hash384b, 48);
     sha384_finalize(hctxb, out48);
 
-    # Per-lane secret zeroization (replaces the lost `secret var`
-    # guarantee; wipes only THIS worker's lane). The context and the inner
+    # Secret zeroization, explicit on return. The context and the inner
     # hash are wiped too (3.13.8): the context's final state IS the MAC —
     # the P-384 signing nonce k in RFC 6979's HMAC_DRBG, a derived key in
     # HKDF-SHA384 — so neither is a public digest.

@@ -131,14 +131,14 @@ From `CLAUDE.md`:
 - One module per concept; one logical surface per module.
 - Header comment on every module: surface, scope, threat model
   (where applicable), reference to the audit doc.
-- Function-frame `var X[N]` arrays are **static, not stack
-  locals** (CLAUDE.md quirk #1). Use scalar locals for
-  per-call state.
-- **Banked per-worker scratch is plain `var` + per-lane
-  `memset`, never `secret var`** (CLAUDE.md quirk #9 / ADR 0004):
-  a `secret var` whole-array zeroize on exit wipes every
-  `cbank()` lane, clobbering a concurrent worker. Wipe only the
-  calling worker's own lane.
+- A function-frame `var X[N]` array is a **per-call, per-thread
+  stack array** while the function's frame stays inside cyrius's
+  122,880 B budget (CLAUDE.md quirk #1, revised); past it the
+  compiler warns `array local over the per-fn frame budget gets
+  STATIC storage`, and that warning means the array is shared.
+  Keep crypto working buffers function-local and wipe secret ones
+  explicitly before every return. (Until 3.14.0 they were banked
+  per `cbank()` lane — retired, [ADR 0010](docs/adr/0010-retire-the-crypto-lanes.md).)
 - `fl_alloc` + `fl_free` for per-call scratch; bump `alloc()`
   for init-once tables. Never `free()` a bump-allocated block.
 

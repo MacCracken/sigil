@@ -19,7 +19,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 include "lib/ct.cyr"
@@ -34,6 +33,7 @@ include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
 include "src/sha512.cyr"
+include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
@@ -55,7 +55,7 @@ fn main() {
 
     # The loaded value should compare equal to _p256_gx (initialised via
     # u256_from_hex which is big-endian by convention).
-    assert_eq(u256_eq(dst_limbs, _p256_gx), 1, "load_be(gx_bytes) == gx");
+    assert_eq(_sg_u256_eq(dst_limbs, _p256_gx), 1, "load_be(gx_bytes) == gx");
 
     var roundtrip = alloc(32);
     u256_store_be(roundtrip, dst_limbs);
@@ -89,13 +89,13 @@ fn main() {
     store64(val512 + 16, load64(_p256_p + 16));
     store64(val512 + 24, load64(_p256_p + 24));
     p256_reduce(reduced, val512);
-    assert_eq(u256_is_zero(reduced), 1, "reduce(p) == 0");
+    assert_eq(_sg_u256_is_zero(reduced), 1, "reduce(p) == 0");
 
     # 2c: p + 1 reduces to 1. Build p+1 properly (limb[0] of p is 0xFF..FF
     # so a naive `limb[0] + 1` drops the carry into limb[1] — use u256_add).
     memset(val512, 0, 64);
-    var p_plus_one = u256_clone(_p256_p);
-    u256_add(p_plus_one, p_plus_one, _p256_one);
+    var p_plus_one = _sg_u256_clone(_p256_p);
+    _sg_u256_add(p_plus_one, p_plus_one, _p256_one);
     store64(val512 + 0,  load64(p_plus_one));
     store64(val512 + 8,  load64(p_plus_one + 8));
     store64(val512 + 16, load64(p_plus_one + 16));
@@ -117,9 +117,9 @@ fn main() {
     memset(val512, 0, 64);
     store64(val512 + 32, 1);
     p256_reduce(reduced, val512);
-    var expected_2_256_modp = u256_from_hex(
+    var expected_2_256_modp = _sg_u256_from_hex(
         "00000000fffffffeffffffffffffffffffffffff000000000000000000000001");
-    assert_eq(u256_eq(reduced, expected_2_256_modp), 1, "reduce(2^256) == 2^256 - p");
+    assert_eq(_sg_u256_eq(reduced, expected_2_256_modp), 1, "reduce(2^256) == 2^256 - p");
 
     # 2e: differential KAT (3.7.0) — the Solinas fast path (p256_reduce)
     # must agree byte-for-byte with the long-division reference
@@ -139,7 +139,7 @@ fn main() {
         memcpy(val512 + 32, h, 32);
         p256_reduce(reduced, val512);
         _p256_reduce_longdiv(ld, val512);
-        if (u256_eq(reduced, ld) == 0) { diffs = diffs + 1; }
+        if (_sg_u256_eq(reduced, ld) == 0) { diffs = diffs + 1; }
         ki = ki + 1;
     }
     assert_eq(diffs, 0, "Solinas == long-div over 64 random 512-bit inputs");
@@ -148,14 +148,14 @@ fn main() {
     memset(val512, 0xFF, 64);
     p256_reduce(reduced, val512);
     _p256_reduce_longdiv(ld, val512);
-    assert_eq(u256_eq(reduced, ld), 1, "Solinas == long-div for 2^512-1");
+    assert_eq(_sg_u256_eq(reduced, ld), 1, "Solinas == long-div for 2^512-1");
 
     # Edge: high half all-ones, low half zero.
     memset(val512, 0, 64);
     memset(val512 + 32, 0xFF, 32);
     p256_reduce(reduced, val512);
     _p256_reduce_longdiv(ld, val512);
-    assert_eq(u256_eq(reduced, ld), 1, "Solinas == long-div for high-half all-ones");
+    assert_eq(_sg_u256_eq(reduced, ld), 1, "Solinas == long-div for high-half all-ones");
 
     # 2f: field-inverse fixed addition chain (3.7.x) — the new
     # `fp_p256_inv` (a^(p-2) via 2^k-1 blocks) must agree byte-for-byte
@@ -182,9 +182,9 @@ fn main() {
         p256_reduce(fa, val512);            # fa = random field element in [0, p)
         fp_p256_inv(inv_chain, fa);
         _fp_p256_inv_generic(inv_gen, fa);
-        if (u256_eq(inv_chain, inv_gen) == 0) { idiffs = idiffs + 1; }
+        if (_sg_u256_eq(inv_chain, inv_gen) == 0) { idiffs = idiffs + 1; }
         fp_p256_mul(prod, fa, inv_chain);   # fa * fa^-1 must be 1 (fa != 0 w.h.p.)
-        if (u256_eq(prod, one_p) == 0) { inv_bad = inv_bad + 1; }
+        if (_sg_u256_eq(prod, one_p) == 0) { inv_bad = inv_bad + 1; }
         kj = kj + 1;
     }
     assert_eq(idiffs, 0, "fp_p256_inv chain == generic over 64 random field elems");
@@ -192,14 +192,14 @@ fn main() {
 
     # Edges: a = 1 (inv = 1) and a = p-1 (self-inverse, (p-1)^2 ≡ 1).
     fp_p256_inv(inv_chain, one_p);
-    assert_eq(u256_eq(inv_chain, one_p), 1, "fp_p256_inv(1) == 1");
-    var iv_pm1 = u256_clone(_p256_p);
+    assert_eq(_sg_u256_eq(inv_chain, one_p), 1, "fp_p256_inv(1) == 1");
+    var iv_pm1 = _sg_u256_clone(_p256_p);
     store64(iv_pm1, load64(iv_pm1) - 1);     # p - 1
     fp_p256_inv(inv_chain, iv_pm1);
     _fp_p256_inv_generic(inv_gen, iv_pm1);
-    assert_eq(u256_eq(inv_chain, inv_gen), 1, "fp_p256_inv(p-1) chain == generic");
+    assert_eq(_sg_u256_eq(inv_chain, inv_gen), 1, "fp_p256_inv(p-1) chain == generic");
     fp_p256_mul(prod, iv_pm1, inv_chain);
-    assert_eq(u256_eq(prod, one_p), 1, "fp_p256_inv(p-1): a*inv ≡ 1");
+    assert_eq(_sg_u256_eq(prod, one_p), 1, "fp_p256_inv(p-1): a*inv ≡ 1");
 
     # 2g: scalar-inverse 4-bit window (3.7.x) — the new `fn_p256_inv`
     # (a^(n-2) windowed) must agree byte-for-byte with the generic
@@ -223,9 +223,9 @@ fn main() {
         n_reduce(sa, val512);               # sa = random scalar in [0, n)
         fn_p256_inv(sinv_chain, sa);
         _fn_p256_inv_generic(sinv_gen, sa);
-        if (u256_eq(sinv_chain, sinv_gen) == 0) { sdiffs = sdiffs + 1; }
+        if (_sg_u256_eq(sinv_chain, sinv_gen) == 0) { sdiffs = sdiffs + 1; }
         fn_p256_mul(sprod, sa, sinv_chain); # sa * sa^-1 must be 1
-        if (u256_eq(sprod, one_p) == 0) { sbad = sbad + 1; }
+        if (_sg_u256_eq(sprod, one_p) == 0) { sbad = sbad + 1; }
         ks = ks + 1;
     }
     assert_eq(sdiffs, 0, "fn_p256_inv window == generic over 64 random scalars");
@@ -260,8 +260,8 @@ fn main() {
         pt_to_affine(rgx, rgy, rgen);
         pt_to_affine(rmx, rmy, rmix);
         var same = 1;
-        if (u256_eq(rgx, rmx) == 0) { same = 0; }
-        if (u256_eq(rgy, rmy) == 0) { same = 0; }
+        if (_sg_u256_eq(rgx, rmx) == 0) { same = 0; }
+        if (_sg_u256_eq(rgy, rmy) == 0) { same = 0; }
         if (same == 0) { madd_diffs = madd_diffs + 1; }
         mi = mi + 1;
     }
@@ -276,13 +276,13 @@ fn main() {
     pt_to_affine(rgx, rgy, rgen);
     pt_to_affine(rmx, rmy, rmix);
     var dbl_ok = 1;
-    if (u256_eq(rgx, rmx) == 0) { dbl_ok = 0; }
-    if (u256_eq(rgy, rmy) == 0) { dbl_ok = 0; }
+    if (_sg_u256_eq(rgx, rmx) == 0) { dbl_ok = 0; }
+    if (_sg_u256_eq(rgy, rmy) == 0) { dbl_ok = 0; }
     assert_eq(dbl_ok, 1, "pt_add_mixed(P, affine(P)) == 2P");
 
     # Edge: P == -Q  (Q = (Px, p - Py))  →  result is the point at infinity.
     var negy = alloc(32);
-    u256_sub(negy, _p256_p, mqy);           # p - Py
+    _sg_u256_sub(negy, _p256_p, mqy);           # p - Py
     pt_add_mixed(rmix, mP, mqx, negy);
     assert_eq(pt_is_infinity(rmix), 1, "pt_add_mixed(P, -P) == O");
 
@@ -314,8 +314,8 @@ fn main() {
         pt_to_affine(refx, refy, smv_ref);
         pt_to_affine(newx, newy, smv_new);
         var sok = 1;
-        if (u256_eq(refx, newx) == 0) { sok = 0; }
-        if (u256_eq(refy, newy) == 0) { sok = 0; }
+        if (_sg_u256_eq(refx, newx) == 0) { sok = 0; }
+        if (_sg_u256_eq(refy, newy) == 0) { sok = 0; }
         if (sok == 0) { smv_diffs = smv_diffs + 1; }
         si = si + 1;
     }
@@ -394,11 +394,11 @@ fn main() {
     test_group("fp_p256_add / sub / neg");
 
     # 3a: 0 + 0 = 0
-    var a = u256_zero();
-    var b = u256_zero();
-    var r = u256_zero();
+    var a = _sg_u256_from(0);
+    var b = _sg_u256_from(0);
+    var r = _sg_u256_from(0);
     fp_p256_add(r, a, b);
-    assert_eq(u256_is_zero(r), 1, "0 + 0 == 0");
+    assert_eq(_sg_u256_is_zero(r), 1, "0 + 0 == 0");
 
     # 3b: 1 + 1 = 2
     store64(a, 1);
@@ -408,52 +408,52 @@ fn main() {
     assert_eq(load64(r + 8), 0,    "1 + 1 == 2 (limb 1)");
 
     # 3c: (p-1) + 1 = 0 mod p
-    u256_copy(a, _p256_p);
-    u256_sub(a, a, _p256_one);
+    _sg_u256_copy(a, _p256_p);
+    _sg_u256_sub(a, a, _p256_one);
     store64(b, 1);
     store64(b + 8, 0);
     store64(b + 16, 0);
     store64(b + 24, 0);
     fp_p256_add(r, a, b);
-    assert_eq(u256_is_zero(r), 1, "(p-1) + 1 == 0 (mod p)");
+    assert_eq(_sg_u256_is_zero(r), 1, "(p-1) + 1 == 0 (mod p)");
 
     # 3d: 0 - 1 = p - 1
     store64(a, 0); store64(a + 8, 0); store64(a + 16, 0); store64(a + 24, 0);
     store64(b, 1); store64(b + 8, 0); store64(b + 16, 0); store64(b + 24, 0);
     fp_p256_sub(r, a, b);
-    var pm1 = u256_clone(_p256_p);
-    u256_sub(pm1, pm1, _p256_one);
-    assert_eq(u256_eq(r, pm1), 1, "0 - 1 == p - 1 (mod p)");
+    var pm1 = _sg_u256_clone(_p256_p);
+    _sg_u256_sub(pm1, pm1, _p256_one);
+    assert_eq(_sg_u256_eq(r, pm1), 1, "0 - 1 == p - 1 (mod p)");
 
     # 3e: -0 = 0
     fp_p256_neg(r, a);
-    assert_eq(u256_is_zero(r), 1, "-0 == 0");
+    assert_eq(_sg_u256_is_zero(r), 1, "-0 == 0");
 
     # 3f: -1 = p - 1
     store64(a, 1); store64(a + 8, 0); store64(a + 16, 0); store64(a + 24, 0);
     fp_p256_neg(r, a);
-    assert_eq(u256_eq(r, pm1), 1, "-1 == p - 1");
+    assert_eq(_sg_u256_eq(r, pm1), 1, "-1 == p - 1");
 
     test_group("fp_p256_mul / sq");
 
     # 3g: 1 * x = x for x = gx
     store64(a, 1); store64(a + 8, 0); store64(a + 16, 0); store64(a + 24, 0);
     fp_p256_mul(r, a, _p256_gx);
-    assert_eq(u256_eq(r, _p256_gx), 1, "1 * gx == gx");
+    assert_eq(_sg_u256_eq(r, _p256_gx), 1, "1 * gx == gx");
 
     # 3h: gx * 1 = gx
     fp_p256_mul(r, _p256_gx, a);
-    assert_eq(u256_eq(r, _p256_gx), 1, "gx * 1 == gx");
+    assert_eq(_sg_u256_eq(r, _p256_gx), 1, "gx * 1 == gx");
 
     # 3i: 0 * gx = 0
     store64(a, 0);
     fp_p256_mul(r, a, _p256_gx);
-    assert_eq(u256_is_zero(r), 1, "0 * gx == 0");
+    assert_eq(_sg_u256_is_zero(r), 1, "0 * gx == 0");
 
     # 3j: gx * gx (just check non-zero, non-equal to gx — basic sanity)
     fp_p256_sq(r, _p256_gx);
-    assert_eq(u256_is_zero(r), 0,                "gx^2 != 0");
-    assert_eq(u256_eq(r, _p256_gx), 0,           "gx^2 != gx");
+    assert_eq(_sg_u256_is_zero(r), 0,                "gx^2 != 0");
+    assert_eq(_sg_u256_eq(r, _p256_gx), 0,           "gx^2 != gx");
 
     # 3k: curve-equation self-check — the base point G must satisfy
     #     gy^2 ≡ gx^3 - 3*gx + b   (mod p)
@@ -462,11 +462,11 @@ fn main() {
     # straight from FIPS 186-4). If reduction or the field op surface
     # is wrong anywhere, this test fails.
     test_group("base point on the curve");
-    var lhs = u256_zero();        # gy^2
-    var rhs = u256_zero();        # gx^3 - 3*gx + b
-    var tmp = u256_zero();
-    var three_gx = u256_zero();
-    var two_gx = u256_zero();
+    var lhs = _sg_u256_from(0);        # gy^2
+    var rhs = _sg_u256_from(0);        # gx^3 - 3*gx + b
+    var tmp = _sg_u256_from(0);
+    var three_gx = _sg_u256_from(0);
+    var two_gx = _sg_u256_from(0);
 
     fp_p256_sq(lhs, _p256_gy);
 
@@ -479,7 +479,7 @@ fn main() {
     fp_p256_sub(rhs, rhs, three_gx);      # rhs = gx^3 - 3*gx
     fp_p256_add(rhs, rhs, _p256_b);       # rhs = gx^3 - 3*gx + b
 
-    assert_eq(u256_eq(lhs, rhs), 1, "gy^2 == gx^3 - 3*gx + b (mod p)");
+    assert_eq(_sg_u256_eq(lhs, rhs), 1, "gy^2 == gx^3 - 3*gx + b (mod p)");
 
     # ============================================================
     # Group 4 — point arithmetic sanity
@@ -489,11 +489,11 @@ fn main() {
     # Build G in Jacobian and round-trip back to affine — should recover (gx, gy).
     var G = pt_alloc();
     pt_from_affine(G, _p256_gx, _p256_gy);
-    var ax = u256_zero();
-    var ay = u256_zero();
+    var ax = _sg_u256_from(0);
+    var ay = _sg_u256_from(0);
     pt_to_affine(ax, ay, G);
-    assert_eq(u256_eq(ax, _p256_gx), 1, "affine(G).x == gx");
-    assert_eq(u256_eq(ay, _p256_gy), 1, "affine(G).y == gy");
+    assert_eq(_sg_u256_eq(ax, _p256_gx), 1, "affine(G).x == gx");
+    assert_eq(_sg_u256_eq(ay, _p256_gy), 1, "affine(G).y == gy");
 
     # 2G — compare against a published value.
     # From SEC 2 / NIST test vectors:
@@ -519,18 +519,18 @@ fn main() {
     # G + G via pt_add should give the same as pt_double.
     var Gsum = pt_alloc();
     pt_add(Gsum, G, G);
-    var bx = u256_zero(); var by = u256_zero();
+    var bx = _sg_u256_from(0); var by = _sg_u256_from(0);
     pt_to_affine(bx, by, Gsum);
-    assert_eq(u256_eq(ax, bx), 1, "pt_add(G,G).x == pt_double(G).x");
-    assert_eq(u256_eq(ay, by), 1, "pt_add(G,G).y == pt_double(G).y");
+    assert_eq(_sg_u256_eq(ax, bx), 1, "pt_add(G,G).x == pt_double(G).x");
+    assert_eq(_sg_u256_eq(ay, by), 1, "pt_add(G,G).y == pt_double(G).y");
 
     # G + O == G (identity)
     var O = pt_alloc();
     pt_set_infinity(O);
     pt_add(Gsum, G, O);
     pt_to_affine(bx, by, Gsum);
-    assert_eq(u256_eq(bx, _p256_gx), 1, "G + O == G (x)");
-    assert_eq(u256_eq(by, _p256_gy), 1, "G + O == G (y)");
+    assert_eq(_sg_u256_eq(bx, _p256_gx), 1, "G + O == G (x)");
+    assert_eq(_sg_u256_eq(by, _p256_gy), 1, "G + O == G (y)");
 
     # n * G == O (group order kills the base point)
     var nG = pt_alloc();
@@ -538,15 +538,15 @@ fn main() {
     assert_eq(pt_is_infinity(nG), 1, "n * G == O");
 
     # 1 * G == G
-    var one = u256_clone(_p256_one);
+    var one = _sg_u256_clone(_p256_one);
     var oneG = pt_alloc();
     pt_scalarmul(oneG, one, G);
     pt_to_affine(bx, by, oneG);
-    assert_eq(u256_eq(bx, _p256_gx), 1, "1 * G == G (x)");
-    assert_eq(u256_eq(by, _p256_gy), 1, "1 * G == G (y)");
+    assert_eq(_sg_u256_eq(bx, _p256_gx), 1, "1 * G == G (x)");
+    assert_eq(_sg_u256_eq(by, _p256_gy), 1, "1 * G == G (y)");
 
     # 2 * G == G + G
-    var two = u256_clone(_p256_one);
+    var two = _sg_u256_clone(_p256_one);
     fp_p256_add(two, two, two);   # 2 in the scalar field — fine since 2 < n
     var twoG = pt_alloc();
     pt_scalarmul(twoG, two, G);
@@ -566,11 +566,11 @@ fn main() {
     assert_eq(pt_is_on_curve(_p256_gx, _p256_gy), 1, "G is on curve");
 
     # The (0, 0) "infinity-like" affine pair is rejected.
-    var zero = u256_zero();
+    var zero = _sg_u256_from(0);
     assert_eq(pt_is_on_curve(zero, zero), 0, "(0, 0) rejected");
 
     # (gx, gy + 1) is OFF the curve.
-    var gy_plus_1 = u256_clone(_p256_gy);
+    var gy_plus_1 = _sg_u256_clone(_p256_gy);
     fp_p256_add(gy_plus_1, gy_plus_1, _p256_one);
     assert_eq(pt_is_on_curve(_p256_gx, gy_plus_1), 0, "(gx, gy+1) off-curve rejected");
 

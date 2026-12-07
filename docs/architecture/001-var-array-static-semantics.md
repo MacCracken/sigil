@@ -1,5 +1,12 @@
 # 001 — `var X[N]` static semantics & banked crypto scratch
 
+> ⚠ **HISTORICAL since 3.14.0.** The invariant below stopped being true at cyrius 6.3.15: an array
+> local inside the 122,880 B per-fn frame budget is per call and per thread (CLAUDE.md quirk #1,
+> revised 3.12.3; past the budget the compiler warns that it went static). 3.14.0 retired the
+> banking this note describes — `cbank()`, the lanes, the pool — and every crypto working buffer
+> is a stack array of the call that uses it
+> ([ADR 0010](../adr/0010-retire-the-crypto-lanes.md)). Kept for the history the CHANGELOG cites.
+
 **The single most grep-hit invariant in `src/`.** Everything about sigil's
 per-thread crypto-scratch banking follows from one Cyrius fact.
 

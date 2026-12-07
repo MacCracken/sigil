@@ -25,8 +25,10 @@
 # path first (the load-bearing one), per the roadmap. PSS is a
 # follow-on bite. Built on src/bignum.cyr (modexp) + sha256/sha384.
 
-# DigestInfo working scratch + the RSA bignum buffers. n_len <= 512
-# bytes (RSA-4096); limbs = ceil(n_len/8) <= 64.
+# DigestInfo working scratch + the RSA bignum buffers. VERIFY takes n_len <= RSA_VERIFY_MAX_N
+# (1,024 bytes, RSA-8192, since 3.14.0 — agnosai's 2026-11-05 issue; 512 / RSA-4096 before);
+# SIGNING stays at n_len <= 512 (the RSAK key struct and the secret-exponent ladder are sized for
+# RSA-4096). limbs = ceil(n_len/8).
 #
 # ⚠ THE PKCS#1 v1.5 VERIFY PATH NO LONGER USES SHARED SCRATCH (3.12.3), AND
 # THAT IS A SECURITY FIX. DO NOT RE-BANK IT.
@@ -166,6 +168,10 @@ fn _rsa_emsa_encode(out, k, prefix, prefix_len, hash, hash_len): i64 {
     return 0;
 }
 
+# The largest modulus, in bytes, a verify takes (RSA-8192), and the largest `rsa_pubkey_from_der`
+# returns, so a key that cannot verify is refused when it is loaded (3.14.0).
+var RSA_VERIFY_MAX_N = 1024;
+
 # RSAVP1 + I2OSP: recover the k-byte encoded message EM = (s^e mod n)
 # from a signature using the public key (n_be, e_be). Writes n_len bytes
 # to `em_out`. Returns 0 on success, -1 if lengths are out of range or
@@ -175,14 +181,15 @@ fn _rsa_recover_em(n_be, n_len, e_be, e_len, sig, sig_len, em_out): i64 {
     # Length sanity (RFC 8017 §8.2.2 step 1): signature is exactly k
     # octets, and k must fit our buffers.
     if (sig_len != n_len) { return 0 - 1; }
-    if (n_len > 512) { return 0 - 1; }
+    if (n_len > RSA_VERIFY_MAX_N) { return 0 - 1; }
     var limbs = (n_len + 7) / 8;
-    # Function-scope, therefore per-call and per-thread. 1,536 B of a 122,880 B
-    # budget. A collision here corrupted the recovered EM rather than forging a
-    # match, so it was the fail-closed half of the same defect.
-    var nbuf[512];
-    var sbuf[512];
-    var mbuf[512];
+    # Function-scope, therefore per-call and per-thread. 3,072 B of a 122,880 B
+    # budget (1,536 until 3.14.0 sized them for RSA-8192). A collision here
+    # corrupted the recovered EM rather than forging a match, so it was the
+    # fail-closed half of the same defect.
+    var nbuf[1024];
+    var sbuf[1024];
+    var mbuf[1024];
     var rn = &nbuf;
     var rs = &sbuf;
     var rm = &mbuf;
@@ -222,9 +229,9 @@ fn _rsa_recover_em(n_be, n_len, e_be, e_len, sig, sig_len, em_out): i64 {
 fn _rsa_pkcs1v15_check(n_be, n_len, e_be, e_len, prefix, prefix_len, hash, hash_len, sig, sig_len): i64 {
     # Function-scope, therefore per-call and per-thread. These are BOTH operands
     # of the compare that ends this function; sharing them across a cbank() lane
-    # collision let a forged signature verify. 1,024 B of a 122,880 B budget.
-    var embuf[512];
-    var expbuf[512];
+    # collision let a forged signature verify. 2,048 B of a 122,880 B budget (RSA-8192, 3.14.0).
+    var embuf[1024];
+    var expbuf[1024];
     var rem = &embuf;
     var rexp = &expbuf;
     if (_rsa_recover_em(n_be, n_len, e_be, e_len, sig, sig_len, rem) < 0) { return 0; }
@@ -322,7 +329,8 @@ fn _rsa_int_magnitude(buf, buf_len, pos, len, out, out_max): i64 {
 # BIT STRING { RSAPublicKey } }). Writes the modulus magnitude to
 # `n_out` (big-endian, left-aligned) and the exponent to `e_out`;
 # returns the modulus length (> 0) and writes the exponent length to
-# `*e_len_out`. Returns -1 on any tag/length/OID mismatch.
+# `*e_len_out`. Returns -1 on any tag/length/OID mismatch, and (3.14.0) for a modulus longer
+# than RSA_VERIFY_MAX_N bytes (RSA-8192), which no verify could use.
 #
 # x509_parse_into hands it every RSA SPKI a peer sends, so it reads like
 # the X.509 / DER parsers (6.7.18's D1, CHANGELOG [3.13.14]): through a
@@ -385,6 +393,9 @@ fn rsa_pubkey_from_der(der, der_len, n_out, n_max, e_out, e_max, e_len_out): i64
 
     var nmag = _rsa_int_magnitude(der, der_len, nc, nlen, n_out, n_max);
     if (nmag < 0) { return 0 - 1; }
+    # 3.14.0: a modulus no verify can use is refused here, at load, rather than at every verify
+    # (agnosai's 2026-11-05 issue: an RSA-16384 key parsed, then every verify returned 0).
+    if (nmag > RSA_VERIFY_MAX_N) { return 0 - 1; }
     var emag = _rsa_int_magnitude(der, der_len, ec2, elen, e_out, e_max);
     if (emag < 0) { return 0 - 1; }
     store64(e_len_out, emag);
@@ -834,10 +845,10 @@ fn _rsa_pss_hash(hid, msg, msg_len, out): i64 {
 }
 
 # PSS scratch (single-threaded; verify is public, sign reuses the raw
-# signer's banks). emLen <= 512 (RSA-4096); dbLen = emLen-hLen-1 <= 512.
-# The M' buffer holds = (8 zero octets) || mHash || salt: for verify the
-# recovered salt can be as large as dbLen, so size for the worst case
-# (8 + 48 + ~479).
+# signer's banks). Verify: emLen <= 1024 (RSA-8192, 3.14.0); dbLen = emLen-hLen-1 <= 1023.
+# Sign: emLen <= 512 (RSA-4096). The M' buffer holds (8 zero octets) || mHash || salt: for
+# verify the recovered salt can be as long as dbLen - 1, so size for the worst case
+# (8 + hLen + 1024 - hLen - 2 = 1,030).
 # 3.12.6: the whole PSS workspace is now function-scope (per-call, therefore
 # per-thread) — no lane, no 63-lane ceiling. It was banked across `cbank()`
 # lanes (quirk #1); with two threads on one lane, PSS verify accepted 798 of
@@ -926,12 +937,12 @@ fn _rsa_emsa_pss_verify(hid, em, emlen, embits, mhash, hlen): i64 {
     if (dblen < 1) { return 0; }
     var hptr = em + dblen;                  # H = next hLen octets
 
-    # Function-scope: per-call, per-thread. 1,688 B of a 122,880 B budget.
-    # PSS verify is entirely public, so these need no wipe — they need only to
-    # not be shared. (3.12.6)
-    var dbmaskbuf[512];
-    var dbbuf[512];
-    var mprimebuf[600];
+    # Function-scope: per-call, per-thread. 3,152 B of a 122,880 B budget (1,688 until 3.14.0
+    # sized them for RSA-8192). PSS verify is entirely public, so these need no wipe — they
+    # need only to not be shared. (3.12.6)
+    var dbmaskbuf[1024];
+    var dbbuf[1024];
+    var mprimebuf[1040];
     var phbuf[64];
     var dbmask = &dbmaskbuf;
     var db     = &dbbuf;
@@ -990,7 +1001,7 @@ fn _rsa_pss_verify(hid, n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len): i
     # callee dereferenced `em` into it. cycc only skipped TCO when `&` appeared
     # LITERALLY in the arg list, so `var rem = &rembuf; ... return f(em)` walked
     # past the guard. Fixed in cyrius 6.5.14 (`_fn_local_addr`); requires it.
-    var rembuf[512];
+    var rembuf[1024];      # RSA-8192 (3.14.0)
     var rem = &rembuf;
     var mhashbuf[64];
     var mhash = &mhashbuf;

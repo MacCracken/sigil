@@ -1,0 +1,272 @@
+# lane_free_concurrent.tcyr — 3.14.0. The primitives whose working buffers came off the crypto
+# lanes, run from many threads at once, give the serial answer every time.
+#
+# 3.14.0 retired `cbank()`: every working buffer that was carved 64 ways per crypto lane is now a
+# per-call stack array (CHANGELOG [3.14.0]). The other concurrency tests cover most of them
+# (concurrent_tls_handshake, banking_concurrent, ecdsa_concurrent, ecdsa_lane_alias,
+# concurrent_burst, bignum_tls12_concurrent, rsa_lane_race, batch_parallel). This one covers the
+# rest: BLAKE2b keyed and unkeyed, Argon2id (each thread its own arena), HMAC-SHA256 and
+# HMAC-SHA384 with keys longer than their block (the one-shot hash of the key), the SHA-256 /
+# SHA-384 / SHA-512 one-shots over a multi-block message, the TLS 1.2 PRF over SHA-384, and
+# Ed25519 keypair + sign + verify. WORKERS threads, released together, each compute every row
+# REPS times into slots of their own; any working buffer shared between threads would corrupt
+# a result, which must equal the serial reference byte for byte. A second, HOT phase runs the
+# cheap primitives whose working buffers live only microseconds — HKDF-SHA256 / -SHA384, the
+# TLS 1.2 PRF over SHA-256 / SHA-384, AES-256-GCM, and the RFC 6979 nonce derivation of ECDSA
+# P-256 / P-384 signing — HOT times per thread, so that a shared buffer is actually hit: with
+# one or two dozen calls per thread (the first phase, and concurrent_tls_handshake /
+# ecdsa_concurrent) a shared HKDF, PRF, GCM or HMAC_DRBG buffer went unnoticed. Each module's row was proved to
+# catch a shared buffer by re-introducing one (a module-global in place of the stack array) and
+# watching it go red — see CHANGELOG [3.14.0].
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/sys.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha_ni.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/tls12_prf.cyr"
+include "src/blake2b.cyr"
+include "src/argon2.cyr"
+include "src/hkdf.cyr"
+include "src/hkdf_sha384.cyr"
+include "src/aes_ni.cyr"
+include "src/aes_gcm.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+include "tests/threads.cyr"
+
+var WORKERS = 12;
+var REPS = 6;
+var ROWS = 9;              # result rows per worker (below)
+var ROW = 64;              # bytes per result row
+
+var _lf_go = 0;
+var _lf_msg = 0;           # WORKERS x 300 — each worker's own message
+var _lf_key = 0;           # WORKERS x 200 — each worker's own long key
+var _lf_got = 0;           # WORKERS x ROWS x ROW — what each worker computed (last rep)
+var _lf_bad = 0;           # reps whose results differed from the worker's first rep
+var _lf_arena = 0;         # WORKERS arenas, one each
+var _lf_arena_sz = 0;
+
+# Computes every row for worker `w` into `out` (ROWS x ROW bytes). Returns 0.
+fn _lf_rows(w, out): i64 {
+    var msg = _lf_msg + w * 300;
+    var key = _lf_key + w * 200;
+    memset(out, 0, ROWS * ROW);
+    blake2b_key(msg, 300, key, 64, out + 0 * ROW, 64);           # keyed: the key block
+    blake2b(msg, 300, out + 1 * ROW, 48);
+    argon2id_into(_lf_arena + w * _lf_arena_sz, msg, 16, key, 16, 1, 64, 1, out + 2 * ROW, 32);
+    hmac_sha256(key, 200, msg, 300, out + 3 * ROW);              # key > 64: hashed down
+    hmac_sha384(key, 200, msg, 300, out + 4 * ROW);              # key > 128: hashed down
+    sha256(msg, 300, out + 5 * ROW);
+    sha384(msg, 300, out + 5 * ROW + 32);                        # 32 + 48 > 64: row 6 holds the tail
+    sha512(msg, 300, out + 7 * ROW);
+    tls12_prf_sha384(key, 48, "master secret", 13, msg, 64, out + 8 * ROW, 48);
+    return 0;
+}
+
+# Ed25519 keypair + sign + verify for worker `w`: the signature into sig_out, and 1 if it verifies
+# and a flipped message does not, else 0.
+fn _lf_ed(w, sig_out): i64 {
+    var sk[64];
+    var pk[32];
+    ed25519_keypair(_lf_key + w * 200, &sk, &pk);
+    ed25519_sign(&sk, _lf_msg + w * 300, 100, sig_out);
+    var ok = ed25519_verify(&pk, _lf_msg + w * 300, 100, sig_out);
+    var flip[100];
+    memcpy(&flip, _lf_msg + w * 300, 100);
+    store8(&flip + 9, (load8(&flip + 9) & 0xFF) ^ 4);
+    if (ed25519_verify(&pk, &flip, 100, sig_out) == 1) { ok = 0; }
+    memset(&sk, 0, 64);
+    return ok;
+}
+
+var _lf_ed_bad = 0;
+var _lf_sig = 0;           # WORKERS x 64 — each worker's signature (last rep)
+
+var HOT = 200;             # hot-phase iterations per worker
+var HROWS = 8;             # hot rows per worker (below), HROW bytes each
+var HROW = 64;
+var _lf_hgo = 0;
+var _lf_href = 0;          # WORKERS x HROWS x HROW — serial hot references
+var _lf_hbad[64];          # HROWS x 8 — hot-row mismatches, summed over every iteration
+var _lf_d256 = 0;          # RFC 6979 A.2.5 private key
+var _lf_d384 = 0;          # RFC 6979 A.2.6 private key
+
+# The hot rows for worker `w` into `out` (HROWS x HROW bytes). Returns 0.
+fn _lf_hot(w, out): i64 {
+    var msg = _lf_msg + w * 300;
+    var key = _lf_key + w * 200;
+    memset(out, 0, HROWS * HROW);
+    hkdf(key, 32, msg, 64, "tls13 derived", 13, out + 0 * HROW, 64);
+    hkdf_sha384(key, 48, msg, 64, "tls13 derived", 13, out + 1 * HROW, 64);
+    tls12_prf_sha256(key, 32, "key expansion", 13, msg, 64, out + 2 * HROW, 64);
+    tls12_prf_sha384(key, 48, "key expansion", 13, msg, 64, out + 3 * HROW, 64);
+    aes_gcm_encrypt(key, msg, msg + 12, 20, msg + 40, 48, out + 4 * HROW, out + 5 * HROW);
+    _rfc6979_k_p256(_lf_d256, msg, out + 6 * HROW);       # h1oct: the message's first 32 bytes
+    _rfc6979_k_p384(_lf_d384, msg, out + 7 * HROW);       # ...and its first 48
+    return 0;
+}
+
+fn _lf_hot_worker(w): i64 {
+    while (atomic_load(&_lf_hgo) == 0) { }
+    var cur[512];          # HROWS x HROW
+    var i = 0;
+    while (i < HOT) {
+        _lf_hot(w, &cur);
+        var r = 0;
+        while (r < HROWS) {
+            if (memeq(&cur + r * HROW, _lf_href + (w * HROWS + r) * HROW, HROW) != 1) {
+                atomic_fetch_add(&_lf_hbad + r * 8, 1);
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _lf_worker(w): i64 {
+    while (atomic_load(&_lf_go) == 0) { }
+    var first = alloc(ROWS * ROW);
+    var cur = alloc(ROWS * ROW);
+    var sig[64];
+    var rep = 0;
+    while (rep < REPS) {
+        var dst = cur;
+        if (rep == 0) { dst = first; }
+        _lf_rows(w, dst);
+        if (rep > 0) {
+            if (memeq(first, cur, ROWS * ROW) != 1) { atomic_fetch_add(&_lf_bad, 1); }
+        }
+        if (_lf_ed(w, &sig) != 1) { atomic_fetch_add(&_lf_ed_bad, 1); }
+        rep = rep + 1;
+    }
+    memcpy(_lf_got + w * ROWS * ROW, first, ROWS * ROW);
+    memcpy(_lf_sig + w * 64, &sig, 64);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (test_threads_concurrent() == 0) {
+        println("  SKIP: thread_create runs bodies inline on this target");
+        return 0;
+    }
+    _lf_msg = alloc(WORKERS * 300);
+    _lf_key = alloc(WORKERS * 200);
+    _lf_got = alloc(WORKERS * ROWS * ROW);
+    _lf_sig = alloc(WORKERS * 64);
+    _lf_arena_sz = argon2_mem_bytes(64, 1);
+    _lf_arena = alloc(WORKERS * _lf_arena_sz);
+    var i = 0;
+    while (i < WORKERS * 300) { store8(_lf_msg + i, (i * 37 + 11) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < WORKERS * 200) { store8(_lf_key + i, (i * 53 + 29) & 0xFF); i = i + 1; }
+
+    # Serial references, one worker index at a time, before any thread runs.
+    var ref = alloc(WORKERS * ROWS * ROW);
+    var refsig = alloc(WORKERS * 64);
+    var ser_ok = 1;
+    var w = 0;
+    while (w < WORKERS) {
+        _lf_rows(w, ref + w * ROWS * ROW);
+        if (_lf_ed(w, refsig + w * 64) != 1) { ser_ok = 0; }
+        w = w + 1;
+    }
+    test_group("serial references");
+    assert_eq(ser_ok, 1, "every serial Ed25519 signature verifies, and its flipped message does not");
+
+    var ths = alloc(WORKERS * 8);
+    w = 0;
+    while (w < WORKERS) { store64(ths + w * 8, thread_create(&_lf_worker, w)); w = w + 1; }
+    atomic_store(&_lf_go, 1);
+    w = 0;
+    while (w < WORKERS) { thread_join(load64(ths + w * 8)); w = w + 1; }
+
+    test_group("12 threads x 6 reps of every row == serial");
+    var row_bad[72];       # ROWS x 8
+    memset(&row_bad, 0, 72);
+    var sig_bad = 0;
+    w = 0;
+    while (w < WORKERS) {
+        var r = 0;
+        while (r < ROWS) {
+            var off = (w * ROWS + r) * ROW;
+            if (memeq(_lf_got + off, ref + off, ROW) != 1) {
+                store64(&row_bad + r * 8, load64(&row_bad + r * 8) + 1);
+            }
+            r = r + 1;
+        }
+        if (memeq(_lf_sig + w * 64, refsig + w * 64, 64) != 1) { sig_bad = sig_bad + 1; }
+        w = w + 1;
+    }
+    assert_eq(load64(&row_bad + 0), 0, "BLAKE2b keyed");
+    assert_eq(load64(&row_bad + 8), 0, "BLAKE2b unkeyed (48-byte digest)");
+    assert_eq(load64(&row_bad + 16), 0, "Argon2id (a 64 KiB arena per thread)");
+    assert_eq(load64(&row_bad + 24), 0, "HMAC-SHA256, 200-byte key");
+    assert_eq(load64(&row_bad + 32), 0, "HMAC-SHA384, 200-byte key");
+    assert_eq(load64(&row_bad + 40) + load64(&row_bad + 48), 0, "SHA-256 and SHA-384 one-shots");
+    assert_eq(load64(&row_bad + 56), 0, "SHA-512 one-shot");
+    assert_eq(load64(&row_bad + 64), 0, "TLS 1.2 PRF over SHA-384");
+    assert_eq(sig_bad, 0, "Ed25519 signatures equal the serial ones");
+    assert_eq(atomic_load(&_lf_ed_bad), 0, "every concurrent Ed25519 verify accepts the genuine and refuses the flip");
+    assert_eq(atomic_load(&_lf_bad), 0, "every rep of every worker agrees with its first");
+
+    test_group("12 threads x 200 hot iterations of the short-lived buffers == serial");
+    _lf_d256 = hex_decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", 64);
+    _lf_d384 = hex_decode("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5", 96);
+    var warm[96];
+    ecdsa_p256_sign(_lf_d256, "warm", 4, &warm);          # builds the P-256 / P-384 contexts
+    ecdsa_p384_sign(_lf_d384, "warm", 4, &warm);
+    _lf_href = alloc(WORKERS * HROWS * HROW);
+    memset(&_lf_hbad, 0, 64);
+    w = 0;
+    while (w < WORKERS) { _lf_hot(w, _lf_href + w * HROWS * HROW); w = w + 1; }
+    w = 0;
+    while (w < WORKERS) { store64(ths + w * 8, thread_create(&_lf_hot_worker, w)); w = w + 1; }
+    atomic_store(&_lf_hgo, 1);
+    w = 0;
+    while (w < WORKERS) { thread_join(load64(ths + w * 8)); w = w + 1; }
+    assert_eq(atomic_load(&_lf_hbad + 0), 0, "HKDF-SHA256");
+    assert_eq(atomic_load(&_lf_hbad + 8), 0, "HKDF-SHA384");
+    assert_eq(atomic_load(&_lf_hbad + 16), 0, "TLS 1.2 PRF over SHA-256");
+    assert_eq(atomic_load(&_lf_hbad + 24), 0, "TLS 1.2 PRF over SHA-384");
+    assert_eq(atomic_load(&_lf_hbad + 32) + atomic_load(&_lf_hbad + 40), 0, "AES-256-GCM ciphertext and tag");
+    assert_eq(atomic_load(&_lf_hbad + 48), 0, "RFC 6979 nonce, P-256");
+    assert_eq(atomic_load(&_lf_hbad + 56), 0, "RFC 6979 nonce, P-384");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

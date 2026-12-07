@@ -289,10 +289,88 @@ fn _cp_pem_first_cert(pem, n, der_len): i64 {
         i = i + 1;
     }
     if (bn == 0) { return 0; }
-    var dec = bayan_base64_decode(body, bn);   # {ptr, len}, or 0 if not base64
-    if (dec == 0) { return 0; }
-    store64(der_len, load64(dec + 8));
-    return load64(dec);
+    var der = alloc((bn / 4) * 3 + 1);
+    if (der == 0) { return 0; }
+    var dl = _cp_base64_decode(body, bn, der);
+    if (dl < 0) { return 0; }
+    store64(der_len, dl);
+    return der;
+}
+
+# Internal: the sextet the base64 byte `ch` stands for (RFC 4648 §4 alphabet), or -1.
+fn _cp_b64_val(ch): i64 {
+    if (ch >= 65) { if (ch <= 90) { return ch - 65; } }
+    if (ch >= 97) { if (ch <= 122) { return ch - 71; } }
+    if (ch >= 48) { if (ch <= 57) { return ch + 4; } }
+    if (ch == 43) { return 62; }
+    if (ch == 47) { return 63; }
+    return 0 - 1;
+}
+
+# Internal: strict base64 decode of the `n` bytes at `enc` into `out` (room for n / 4 * 3 bytes).
+# Returns the decoded length, or -1 for anything that is not canonical base64 — the rules
+# bayan_base64_decode applied until 3.14.0 dropped lib/bayan.cyr: a length that is not a multiple
+# of 4, '=' anywhere but the one or two that end the last group, a byte outside the alphabet, a
+# last group of one character, or bits left below the last byte that are not zero (RFC 4648
+# §3.5). Self-contained, so this trust core needs nothing from the X.509 / PEM modules.
+fn _cp_base64_decode(enc, n, out): i64 {
+    if (n < 0) { return 0 - 1; }
+    if ((n % 4) != 0) { return 0 - 1; }
+    var d = n;
+    var pad = 0;
+    while (d > 0) {
+        if (pad >= 2) { break; }
+        if ((load8(enc + d - 1) & 0xFF) != 61) { break; }
+        d = d - 1;
+        pad = pad + 1;
+    }
+    if ((d % 4) == 1) { return 0 - 1; }   # one character cannot hold a byte
+    var acc = 0;
+    var bits = 0;
+    var di = 0;
+    var i = 0;
+    while (i < d) {
+        var v = _cp_b64_val(load8(enc + i) & 0xFF);
+        if (v < 0) { return 0 - 1; }       # outside the alphabet, or a '=' not at the end
+        acc = ((acc << 6) | v) & 0xFFFFFF;
+        bits = bits + 6;
+        if (bits >= 8) {
+            bits = bits - 8;
+            store8(out + di, (acc >> bits) & 255);
+            di = di + 1;
+        }
+        i = i + 1;
+    }
+    if ((acc & ((1 << bits) - 1)) != 0) { return 0 - 1; }   # not the canonical spelling
+    return di;
+}
+
+# Internal: standard base64 (RFC 4648 §4, '=' padded) of the `len` bytes at `buf`, as a
+# NUL-terminated string from alloc(), or 0 when the allocator refuses — the text form of an SPKI
+# pin (RFC 7469). (3.14.0; bayan_base64_encode until then.)
+fn _cp_base64_encode(buf, len): i64 {
+    var abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var out = alloc(((len + 2) / 3) * 4 + 1);
+    if (out == 0) { return 0; }
+    var si = 0;
+    var di = 0;
+    while (si < len) {
+        var b0 = load8(buf + si) & 0xFF;
+        var b1 = 0;
+        if (si + 1 < len) { b1 = load8(buf + si + 1) & 0xFF; }
+        var b2 = 0;
+        if (si + 2 < len) { b2 = load8(buf + si + 2) & 0xFF; }
+        store8(out + di, load8(abc + (b0 >> 2)));
+        store8(out + di + 1, load8(abc + (((b0 & 3) << 4) | (b1 >> 4))));
+        if (si + 1 < len) { store8(out + di + 2, load8(abc + (((b1 & 15) << 2) | (b2 >> 6)))); }
+        else { store8(out + di + 2, 61); }
+        if (si + 2 < len) { store8(out + di + 3, load8(abc + (b2 & 63))); }
+        else { store8(out + di + 3, 61); }
+        si = si + 3;
+        di = di + 4;
+    }
+    store8(out + di, 0);
+    return out;
 }
 
 # Compute the SPKI SHA-256 pin (RFC 7469: base64 of SHA-256 over the DER
@@ -350,7 +428,7 @@ fn certpin_compute_spki_pin(cert_path): i64 {
     if (spki_end < 0) { return sigil_err_invalid_argument("SubjectPublicKeyInfo missing"); }
     var digest[32];
     sha256(der + p, spki_end - p, &digest);
-    return Ok(bayan_base64_encode(&digest, 32));
+    return Ok(_cp_base64_encode(&digest, 32));
 }
 
 # ================================================================

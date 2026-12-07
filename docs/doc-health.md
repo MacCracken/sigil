@@ -6,7 +6,16 @@ type: state
 
 # Documentation Health — sigil
 
-> **Last refresh**: 2026-10-19 (**3.13.13 — a subprocess redirect never closes
+> **Last refresh**: 2026-12-07 (**3.14.0 — no crypto lanes, no bayan, RSA-8192 verify, SHA-512
+> ~4×, pin 6.7.18**: `cbank()` retired (ADR 0010), `src/u256.cyr` (ADR 0011). Rows refreshed:
+> `CHANGELOG.md`, `VERSION`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `cyrius.cyml`,
+> `docs/sources.md`, the architecture README / 001 / 002 / 003 / 004 / overview, the ADR README /
+> 0004 / 0007 and the new 0010 / 0011, `roadmap.md`, `state.md`, and Tier 6 (five issues archived,
+> one open). `CLAUDE.md` was **not** touched: its Key Principles exception and quirks #1 / #9
+> still describe banked scratch, which 3.14.0 retired — the maintainer's call. 3.13.14 / 3.13.15
+> had no ledger refresh. The rest of the per-file Tier tables were **not** re-inventoried.)
+>
+> **Prior refresh**: 2026-10-19 (**3.13.13 — a subprocess redirect never closes
 > the std fd it just made**: `agnosys_run_capture[_timeout]` /
 > `agnosys_run_checked[_timeout]` guard each child redirect when the source fd
 > already is the target; new `subprocess_closed_std_fds.tcyr`. Rows refreshed:
@@ -247,15 +256,15 @@ citation index for every crypto primitive.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `README.md` | 2026-10-06 | ✅ Fresh | **Usage section (3.13.10):** the five opt-in stdlib includes are optional — every bundle carries a compile-verified `# Requires` block from the 6.6.18 `distlib`; the pre-3.13.10 requirement is kept, marked as such. **Tests section (3.13.9):** no longer repeats a count — it said "1661 assertions across 64 test files, 0 failures (3.12.2)" through 3.13.8, a whole minor stale; it now points at `state.md`, whose counts `scripts/state-sync.sh --write --count` rewrites from a measured run, and names the per-run scratch directory, the cross-host runs and `scripts/cass-rooted-paths.sh`. The toolchain pin is not repeated (`cyrius.cyml` is named as its source). Only the Tests section was re-checked at 3.13.9; the module list and roadmap narrative were last inventoried 2026-07-30 (3.12.2). (Deliberately no line numbers here — they rot on every insertion into README.) |
-| `CHANGELOG.md` | 2026-10-19 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.13.13.** At 3.13.11 the cyrius `CVE-NN` citations in earlier entries were rewritten to the cyrius ledger's 2026-10-08 ids and labels (the only edit to released text). Refreshed every release. |
+| `README.md` | 2026-12-07 | ✅ Fresh | 3.14.0: the concurrency note (no lanes), the dependency list (bayan gone, ADR 0011), the thread / thread_local rationale, a v3.13 / v3.14 roadmap paragraph. |
+| `CHANGELOG.md` | 2026-12-07 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.14.0** (Breaking: the lane API removed, bayan no longer brought in; A/B performance against 3.13.15 at one pin). |
 | `CLAUDE.md` | 2026-10-08 | ✅ Fresh | agnosticos `example_claude.md` template; durable rules only. 3.13.11: quirk #10 marked LIFTED (with what stays and what changed), and the "No raw syscalls" rule's one tracked exception retired. |
-| `CONTRIBUTING.md` | 2026-06-29 | ✅ Fresh | Cyrius work loop + commit/hook rules; no Rust/cargo references. |
-| `SECURITY.md` | 2026-07-30 | ✅ Fresh | Supported-versions table tops at **3.12.x** (current minor) / 3.11.x (prior), `< 3.11.0` unsupported. |
+| `CONTRIBUTING.md` | 2026-12-07 | ✅ Fresh | Cyrius work loop + commit/hook rules. 3.14.0: the array-local rule now states the per-call / frame-budget truth (quirk #1 revised) and the banked-scratch rule is gone with the lanes. |
+| `SECURITY.md` | 2026-12-07 | 🟡 Partly stale | 3.14.0 touched one line (the 3.12.2 F2 history, now noting the lanes are retired). The supported-versions table was not re-inventoried. |
 | `CODE_OF_CONDUCT.md` | (per upstream) | 🔵 Evergreen | Standard contributor covenant. |
 | `LICENSE` | (per upstream) | 🔵 Evergreen | GPL-3.0-only. |
-| `VERSION` | 2026-10-19 | ✅ Fresh | **`3.13.13`**. Bumped every release. |
-| `cyrius.cyml` | 2026-07-30 | ✅ Fresh | `[lib].modules` now lists **65** modules — every file in `src/` except the `src/lib.cyr` umbrella, so the module-list drift gate below is currently clean; `mul64.cyr` added this cycle to `[lib]` and to the `ed25519` / `ecdsa` / `mldsa` / `x509` / `authenticode` profiles. Toolchain pin **`6.5.3`** (6.0.87 @3.7.8 → 6.2.x → 6.3.5 @3.9.6 → 6.4.65 @3.12.1 → **6.5.3** @3.12.2). Deps: **sakshi 2.4.7 ONLY — agnosys DROPPED @3.8.1**; `bayan` is in the `[deps].stdlib` list (1.3.0 with the toolchain), not a pinned `[deps.*]` entry; `json` / `bigint` were dropped at the 6.2.1 pin (bigint → bayan). |
+| `VERSION` | 2026-12-07 | ✅ Fresh | **`3.14.0`**. Bumped every release. |
+| `cyrius.cyml` | 2026-12-07 | ✅ Fresh | Pin **6.7.18**; `[lib].modules` lists **68** modules (3.14.0 added `src/u256.cyr`, in six profiles); `[deps].stdlib` dropped bayan (ADR 0011). |
 | `dist/sigil.deps` + `cyrius distlib` | 2026-07-30 | ✅ Fresh | **@3.9.5+**: the bash `scripts/regen-dist.sh` retired — the sovereign `cyrius distlib` (≥6.2.48) folds `dist/sigil.cyr` AND emits the `dist/sigil.deps` sidecar (stdlib leaves, captured from the modules + the `src/lib.cyr` umbrella). `dist/` now holds **14 `.cyr` bundles + 14 `.deps` sidecars**: the full `sigil.cyr` plus the 13 `[lib.*]` profile cuts (`argon2`, `sha`, `hmac`, `hkdf`, `aes`, `chacha`, `ed25519`, `ecdsa`, `mldsa`, `x509`, `authenticode`, `secureboot`, `tpm`). Re-run `cyrius distlib` after a `[lib].modules` or VERSION change. |
 | `dist/sigil.cyr` | 2026-07-30 | ✅ Fresh | Regenerated every release (last, after the VERSION bump — CI has a stale-dist gate). Header reads **`# Version: 3.12.2`**; carries the 3.7.8 NI `param_load` migration, the 3.7.15 `src/random.cyr` entropy boundary, the agnosys-drop internalized trust modules, the 3.9.x full concurrent-crypto banking, and the 3.10–3.12 `authenticode` / `efi_sigdb` / `blake2b` / `argon2` / `mul64` surfaces incl. the `authenticode_pe_sign` pad-in-hash security fix. |
 | `benchmarks-rust-v-cyrius.md` | (closed) | 🔵 Evergreen | Frozen cross-implementation perf baseline; not rebuilt per release. |
@@ -267,12 +276,12 @@ citation index for every crypto primitive.
 | File | Last touched | Status | Notes |
 |---|---|---|---|
 | `README.md` | 2026-10-08 | ✅ Fresh | Index + conventions. The numbered series is **no longer empty** — `001` is promoted and indexed; the README's "candidates" list still names `002-preprocessor-output-cap.md` (quirk #8) as the next candidate, but **`002` was taken** by the native-asm-multiply note at 3.12.2, so that candidate needs renumbering to `003` when it is written (**never renumber the existing series**). 3.13.11: the 005 entry marked LIFTED. |
-| `001-var-array-static-semantics.md` | 2026-06-29 | ✅ Fresh | Quirk #1 promoted from CLAUDE.md — `var X[N]` arrays are function-scope statics, the invariant every `cbank()` bank follows from, incl. the 3.9.7 `secret var`-arrays-race corollary. |
+| `001-var-array-static-semantics.md` | 2026-12-07 | 📦 Historical | Marked historical at 3.14.0: the quirk ended at cyrius 6.3.15 and the banking it describes was retired (ADR 0010). |
 | `002-native-asm-multiply.md` | 2026-07-30 | ✅ Fresh | New this cycle (written by the operator). The `src/mul64.cyr` `asm{}` contract and the four big-integer engines that consume it; the third `asm{}` site in `src/` after `sha_ni.cyr` / `aes_ni.cyr` and the first with no runtime feature detection. |
 | `003-global-arrays-are-eight-bytes-per-element.md` | 2026-08-14 | ✅ Fresh | A banked global `var X[N]` costs 8N bytes. (Row added 3.13.8; the note existed but this ledger and the README index did not list it.) |
-| `004-secret-ec-scalars-run-on-ec-ct.md` | 2026-10-02 | ✅ Fresh | New at 3.13.8. The verify modules are variable-time; every secret EC scalar runs on `src/ec_ct.cyr`; how the constant-time property is checked in the compiled code (`CYRIUS_SYMS` + disassembly), and the stack-wipe traps (orientation; burn from a plain wrapper; size to the whole call tree — 128 / 160 KB for the signers). Cross-links ADR 0009. |
+| `004-secret-ec-scalars-run-on-ec-ct.md` | 2026-12-07 | ✅ Fresh | The signers' burn sizes re-measured at 3.14.0 (call tree ~5.5 KB; burns 32 KB). |
 | `005-secret-var-epilogue-spills-registers.md` | 2026-10-08 | ✅ Fresh | New at 3.13.8; **LIFTED at 3.13.11** (cyrius 6.6.15 clears the defer walker's save area; `tests/tcyr/secret_epilogue.tcyr` proves it under the 6.7.5 pin). The defect's record is kept; an "After the lift" section says what happened to its three rules — the plain-wrapper burns and vector-register clears stay, and the zeroisation tests now spill registers explicitly (`tests/regdump.cyr`). CLAUDE.md quirk #10. |
-| `overview.md` | 2026-06-29 | 🟡 Stale | Module map + TEE data-flow + parallel-batch framing. Current through the 3.9.x banking arc (auto-lane `cbank()`, banks 8→64, `secret var`-array gotcha, agnosys drop, PQC-gate removal, bayan/stdlib list are all correct). **Stale**: the module map predates five modules — `authenticode.cyr` (3.10.0), `efi_sigdb.cyr` (3.11.1), `blake2b.cyr` + `argon2.cyr` (3.12.0) and `mul64.cyr` (3.12.2) are absent, as is any mention of the `[lib.*]` per-profile dist cuts. Add `mul64.cyr` with a pointer to architecture note `002`. |
+| `overview.md` | 2026-12-07 | 🟡 Stale | 3.14.0 added a note that the banking it describes is retired (ADR 0010); the module map itself was not re-inventoried. |
 
 ---
 
@@ -285,12 +294,14 @@ citation index for every crypto primitive.
 | `0001-retain-batch-mutex-until-caller-scratch.md` | 2026-06-03 | ✅ Fresh / 🔵 Evergreen-ish | Mutex-drop deferral rationale. Superseded by its own outcome — the `_sigil_batch_mutex` was dropped at **3.6.0** via per-worker banks (extended to ChaCha20/X25519 at 3.8.0, then to every concurrent path at 3.9.6/3.9.7). |
 | `0002-mldsa-cmdline-gate.md` | 2026-06-16 | ✅ Fresh | Captures the `-D SIGIL_PQC` gate rationale (cyrius preprocessor 1 MB cap). **Resolved**: cyrius 6.0.87 raised the cap; PQC went default-on at 3.7.6 and `-D SIGIL_PQC` is now a back-compat no-op. |
 | `0003-bump-alloc-drift-acceptable-until-3-6.md` | 2026-05-27 | 🔵 Resolved | The batched-closure target it tracked is **done**: the audit floor was cleared at 3.7.3 (4 LOWs resolved via the `_into` API, 4 reclassified as correct init-once). Confirm the ADR body carries a Resolved/Superseded marker. |
-| `0004-per-lane-zeroization-for-banked-crypto-arrays.md` | 2026-06-16 | ✅ Fresh | The 3.8.0 rule: banked secret scratch is plain `var` + a per-lane `memset`, **never** `secret var` (a whole-array wipe on scope exit clobbers a sibling worker's live lane). |
+| `0004-per-lane-zeroization-for-banked-crypto-arrays.md` | 2026-12-07 | 🔵 Superseded | Superseded by 0010 at 3.14.0 (no banked arrays remain). |
 | `0005-keep-karatsuba-u256-mul-full.md` | 2026-06-16 | ✅ Fresh | Keeps the 3.7.17 Karatsuba `u256_mul_full` with schoolbook retained as oracle. Still accurate at 3.12.2 — `mul64.cyr` replaces the *limb* multiply underneath Karatsuba, not the Karatsuba decomposition itself. |
 | `0006-park-ec-scalarmul-10ms-target.md` | 2026-06-16 | 🟡 Needs revisit | Parked the "EC scalar-mult ≤ 10 ms" target as *not reachable with current approaches* at a ~10.9 ms floor, with exotic levers (asm / alt-representation) sent to the Backlog. **3.12.2 took one of those exotic levers (the native `asm{}` multiply) and measured `ecdsa_p256_verify` at 9.732 ms — under the target.** The ADR needs a Superseded/Revisited marker and the roadmap's parked item needs re-opening or closing-as-met; that is the maintainer's call, not a doc edit. |
-| `0007-auto-banking-for-concurrent-tls.md` | 2026-06-29 | ✅ Fresh | The 3.9.6 decision: `cbank()` auto-assigns a per-thread lane on first use (atomic counter → lanes 1..63, bank 0 = main), `SIGIL_CRYPTO_BANKS` 8→64, no consumer `crypto_bank_set` call. |
+| `0007-auto-banking-for-concurrent-tls.md` | 2026-12-07 | 🔵 Superseded | Superseded by 0010 at 3.14.0 (the lanes are retired). |
 | `0008-native-asm-multiply-and-public-modexp.md` | 2026-07-30 | ✅ Fresh | New this cycle (written by the operator). Accepted 2026-07-30: why a hand-written `MUL r/m64` earns its keep on the hottest path, and why a deliberately non-constant-time `bn_mont_modexp_pub` is safe when reachability from a secret exponent is proven. **Link check**: its context block points at `../development/issues/archive/2026-07-30-rsa-verify-uses-secret-exponent-ladder.md` — a **dangling link until that issue is moved into `archive/`** (see Tier 6). |
 | `0009-constant-time-ec-engine-for-secret-scalars.md` | 2026-10-02 | ✅ Fresh | New at 3.13.8. Accepted: a separate constant-time engine for secret EC scalars (ECDH + ECDSA signing) rather than a constant-time verify path; complete RCB formulas, fixed-window masked lookup, generic Montgomery; FIPS 186-5 A.2.1 keygen. |
+| `0010-retire-the-crypto-lanes.md` | 2026-12-07 | ✅ Fresh | New at 3.14.0. Accepted: every crypto working buffer per call; `cbank()`, the pool and its scopes removed. Supersedes 0004 / 0007. |
+| `0011-own-the-u256-helpers-drop-bayan.md` | 2026-12-07 | ✅ Fresh | New at 3.14.0. Accepted: `src/u256.cyr`, local base64, `ima_status_to_json` hand-written; no bundle requires bayan. |
 
 ---
 
@@ -381,8 +392,8 @@ reserved for the first cycle of a day.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `roadmap.md` | 2026-10-19 | ✅ Fresh | **Through 3.13.13**: the agnos test-compile item notes that 3.13.13's new test compiles for agnos, and the maintainer's-call lists are marked unchanged through 3.13.13. **3.13.12**: the 3.14.0 `cbank()` plan notes `trust` done, and the sakshi static-data item (found at 3.13.12) is placed in the W2 block. **3.13.11**: a W2 block at the top of "Outstanding work" places every item the cyrius W2 survey found and 3.13.11 did not fix; the residue item's (a) and (c) closed; the mabda / yukti re-vendor row closed; the cyrius 6.6.17 / 6.6.19 notes marked adopted. "Closed cycles" still ends at 3.12. |
-| `state.md` | 2026-10-19 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh` (`--check` in CI) owns the derivable fields. **Through 3.13.13**: pin 6.7.9, 89 `.tcyr` files, 3357 / 0 assertions, fuzz 25 / 0. **3.13.12**: 88 files, 3307 / 0; the sakshi row is read again (it said 2.5.6 from sakshi 2.5.7's header change until 3.13.12). |
+| `roadmap.md` | 2026-12-07 | ✅ Fresh | **Through 3.14.0**: the `cbank()` retirement moved to Closed cycles; the W2 plan's three 3.14.0 items marked "not in the release — awaiting the maintainer's placement"; `ima_status` added to the hand-rolled-serializer backlog item. |
+| `state.md` | 2026-12-07 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh --write --count` for the counted fields, prose by hand (3.14.0). |
 | `3.0-handoff-2026-04-22.md` | 2026-04-22 | 📦 Archive | Frozen by design — closed-cycle handoff doc. |
 | `3.0-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |
 | `3.2-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |
@@ -397,8 +408,11 @@ internal observation). Archived when resolved.
 
 ### Open issues
 
-**0 open** — `docs/development/issues/` holds only `archive/` (**16 files**
-inside) as of 3.12.2. The two issues open through 3.12.1 were both resolved and
+**1 open at 3.14.0** — `2026-09-23-ima-policy-loaded-needs-ima-host.md` (LOW; needs a host with
+IMA enabled). 3.14.0 archived five: kybernet's sigil-mldsa-pulls-bayan (ADR 0011), agnosai's
+lane-pool burst (ADR 0010) and RSA-over-4096, anukulana's SHA-512 throughput, and soorat's
+byte-buffers-as-i64-slots — each with a Resolution section. The paragraph below is the 3.12.2
+inventory, kept as written: the 16 files there as of 3.12.2. The two issues open through 3.12.1 were both resolved and
 archived this cycle: the **authenticode-pe-signing** issue (gnoboot/agnova
 sovereign UEFI Secure Boot — P1+P2 @3.10.0, P3 @3.11.1 via `efi_sigdb.cyr`,
 P4 @3.12.2; its one remaining non-sigil item, the OVMF firmware-interop run, was
@@ -431,6 +445,11 @@ runtime verification.
 | `archive/2026-06-23-err-io-enum-collision-namespace.md` | Resolved + archived at 3.9.x (err/io enum namespace collision) | 📦 Archive |
 | `archive/2026-06-28-concurrent-tls-handshake-global-scratch-race.md` | Resolved at 3.9.6/3.9.7 (`cbank()` auto-lane banking + full concurrent-crypto banking) | 📦 Archive |
 | `archive/2026-07-03-authenticode-pe-signing.md` | P1+P2 @3.10.0, P3 @3.11.1 (`efi_sigdb.cyr`), P4 @3.12.2 (`authenticode_pe_verify` + P-256 signer); archived this cycle, residual firmware-interop gate moved to the roadmap | 📦 Archive |
+| `archive/2026-11-01-sigil-mldsa-pulls-bayans-unicode-tables.md` | Consumer-filed (kybernet); resolved at 3.14.0 (`src/u256.cyr`, no bundle requires bayan; ADR 0011) | 📦 Archive |
+| `archive/2026-11-05-agnosai-lane-pool-refuses-the-overflow-of-a-burst.md` | Consumer-filed (agnosai); resolved at 3.14.0 (the lanes retired; ADR 0010) | 📦 Archive |
+| `archive/2026-11-05-agnosai-rsa-over-4096-bits-cannot-verify.md` | Consumer-filed (agnosai); resolved at 3.14.0 (RSA-8192 verify; longer moduli refused at load) | 📦 Archive |
+| `archive/2026-11-09-anukulana-sha512-throughput-bounds-big-file-signing.md` | Consumer-filed (anukulana); resolved at 3.14.0 (SHA-512 compression rewrite, digests unchanged) | 📦 Archive |
+| `archive/2026-12-03-byte-buffers-declared-as-i64-slots.md` | Consumer-filed (soorat); resolved at 3.14.0 (`u8[N]` declarations; the Poly1305 lane array removed) | 📦 Archive |
 | `archive/2026-07-30-rsa-verify-uses-secret-exponent-ladder.md` | Consumer-filed (agnosai); resolved at 3.12.2 (`bn_mont_modexp_pub` + `mul64.cyr`), archived same day; see ADR 0008 | 📦 Archive |
 
 ---

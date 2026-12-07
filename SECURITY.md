@@ -231,8 +231,9 @@ non-constant-time `bn_mont_modexp_pub` was proven unreachable
 from any secret exponent across all six modexp call sites).
 **F2 LOW:** `authenticode_pe_hash`'s 144-byte SHA-256
 context leaked on every call (`sha256_init()` is `fl_alloc(144)`
-and was never `fl_free`d) and is now a banked `cbank()` lane via
-`sha256_init_into` — allocator-free and race-free. The
+and was never `fl_free`d) and became a banked `cbank()` lane via
+`sha256_init_into` — allocator-free and race-free (a per-call
+stack array since 3.14.0 retired the lanes). The
 optional-header magic became an allow-list (`0x10B` / `0x20B`);
 previously anything other than `0x10B` was treated as PE32+.
 `NumberOfRvaAndSizes >= 5` is now required (an image with fewer

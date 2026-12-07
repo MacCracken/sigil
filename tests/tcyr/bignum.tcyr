@@ -18,7 +18,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 include "lib/ct.cyr"
@@ -32,11 +31,37 @@ include "src/error.cyr"
 include "src/hex.cyr"
 include "src/bignum.cyr"
 
+# The portable 64x64 -> 128 multiply that src/mul64.cyr replaced: bayan's `_mul64` (32-bit
+# halves, two comparison-based carry fix-ups), copied here as the oracle when 3.14.0 dropped
+# lib/bayan.cyr. It is a different formulation from `_nmul64_hi_sw` (branch-free column sums), so
+# the two are independent checks of each other on aarch64 and of the MUL asm on x86-64.
+fn _t_mul64(a, b, out_lo, out_hi): i64 {
+    var mask32 = 0xFFFFFFFF;
+    var aL = a & mask32;
+    var aH = (a >> 32) & mask32;
+    var bL = b & mask32;
+    var bH = (b >> 32) & mask32;
+    var ll = aL * bL;
+    var lh = aL * bH;
+    var hl = aH * bL;
+    var hh = aH * bH;
+    var mid = lh + hl;
+    var mid_carry = 0;
+    if ((mid ^ (1 << 63)) < (lh ^ (1 << 63))) { mid_carry = 1; }
+    var lo = ll + (mid << 32);
+    var lo_carry = 0;
+    if ((lo ^ (1 << 63)) < (ll ^ (1 << 63))) { lo_carry = 1; }
+    var hi = hh + (mid >> 32) + (mid_carry << 32) + lo_carry;
+    store64(out_lo, lo);
+    store64(out_hi, hi);
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
     # ============================================================
-    # Native 64x64 -> 128 multiply == bayan's portable _mul64 (3.12.2)
+    # Native 64x64 -> 128 multiply == the portable _mul64 it replaced (3.12.2)
     # ============================================================
     # `_nmul64` / `_nmul64_hi` (src/mul64.cyr) are x86-64 `MUL r64`
     # inside asm{} blocks. They feed
@@ -72,7 +97,7 @@ fn main() {
     while (mv_i < 17) {
         var mv_x = load64(&mv_a + mv_i * 8);
         var mv_y = load64(&mv_b + mv_i * 8);
-        _mul64(mv_x, mv_y, &mv_ref, &mv_ref + 8);
+        _t_mul64(mv_x, mv_y, &mv_ref, &mv_ref + 8);
         _nmul64(mv_x, mv_y, &mv_got, &mv_got + 8);
         if (load64(&mv_got) != load64(&mv_ref)) { mv_bad = mv_bad + 1; }
         if (load64(&mv_got + 8) != load64(&mv_ref + 8)) { mv_bad = mv_bad + 1; }
@@ -97,7 +122,7 @@ fn main() {
     while (mv_i < 17) {
         var mh_x = load64(&mv_a + mv_i * 8);
         var mh_y = load64(&mv_b + mv_i * 8);
-        _mul64(mh_x, mh_y, &mv_ref, &mv_ref + 8);
+        _t_mul64(mh_x, mh_y, &mv_ref, &mv_ref + 8);
         if (_nmul64_hi(mh_x, mh_y) != load64(&mv_ref + 8)) { mh_bad = mh_bad + 1; }
         if (_nmul64_hi(mh_y, mh_x) != load64(&mv_ref + 8)) { mh_bad = mh_bad + 1; }
         # The paired low half is cyrius's own wrapping `*` — the identity

@@ -255,8 +255,9 @@ their specs inline; this file is the cross-module overview.
   as the differential KAT oracle; both take their 64×64→128 limb
   products from `src/mul64.cyr` since 3.12.2 (see the RSA section).
   The same field backs Ed25519 and ECDSA P-256. `x25519` /
-  `x25519_base` are per-worker banked (`cbank()` lanes) since 3.8.0 —
-  plain `var` + per-lane wipe.
+  `x25519_base` keep their ladder state in per-call stack arrays,
+  wiped before return (3.14.0; per-worker `cbank()` lanes 3.8.0 to
+  3.13.15).
 
 ### Ed25519 — `src/ed25519.cyr` (with `src/bigint_ext.cyr` for field arithmetic)
 

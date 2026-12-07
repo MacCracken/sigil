@@ -37,17 +37,19 @@ below gates the 6.7.6 refold). Each item is the maintainer's to place:
       table and the two marker buffers; 256 + 27 + 25 bytes). A refusal there stores through
       address 0 on the first PEM call — the same fail-closed crash class 3.13.11 removed from the
       per-call scratch. Found in passing at 3.13.11.
-- [ ] **`sha512()` wipes its context with a byte-wise `memset`** (208 bytes, ~300 ns per call on
-      the dev host); `sha256()` / `sha384()` use `_sigil_wipe64` since 3.13.11 (+24 / +35 ns).
-      A one-line performance change, to be measured before it is claimed.
-- [ ] **3.14.0** (below) also takes, by the W2 plan: `const` tables, `bool` predicates (both
-      raise the toolchain floor to cyrius 6.7.x, so they wait for the minor), and a constant-time
-      review that checks whether RSA *signing* (`rsa_pkcs1v15_sign_*` / `rsa_pss_sign_*`,
-      `src/rsa.cyr`) reaches the data-dependent carry branches in `src/bignum.cyr` with secret
-      operands — `bn_add_assign`'s `c1` / `c2` and `_bn_mont_mul`'s `c1` / `c2` / `c3`, `d0`,
-      `e1` / `e2`, `f`. Unverified.
+- [x] ~~**`sha512()` wipes its context with a byte-wise `memset`**~~ — **closed at 3.14.0**: the
+      one-shot's context became a per-call stack array in the `cbank()` retirement and is wiped
+      with `_sigil_wipe64`, as `sha256()` / `sha384()` have been since 3.13.11 (the compression's
+      schedule too; CHANGELOG [3.14.0]).
+- [ ] **The W2 plan's three 3.14.0 items — NOT in the 3.14.0 release; awaiting the maintainer's
+      placement** (raised 2026-12-07; the 3.14.0 release took the pin, the deps, the issues and
+      the `cbank()` retirement): `const` tables, `bool` predicates (both raise the toolchain floor
+      to cyrius 6.7.x — 6.7.18 is the pin now), and a constant-time review that checks whether
+      RSA *signing* (`rsa_pkcs1v15_sign_*` / `rsa_pss_sign_*`, `src/rsa.cyr`) reaches the
+      data-dependent carry branches in `src/bignum.cyr` with secret operands — `bn_add_assign`'s
+      `c1` / `c2` and `_bn_mont_mul`'s `c1` / `c2` / `c3`, `d0`, `e1` / `e2`, `f`. Unverified.
 - [ ] **The maintainer's-call lists** below ("Named at 3.13.6", "Named at 3.13.8", the
-      gated / parked backlog) are unchanged by 3.13.11 through 3.13.13.
+      gated / parked backlog) are unchanged by 3.13.11 through 3.14.0.
 
 **The cyrius 6.6.13 follow-ups and the pin and `/tmp` items the 3.13.8 review named shipped in
 3.13.9** (pin 6.6.14; the fork-per-trial threading tests restored on macOS; tests and fuzz harnesses
@@ -75,101 +77,13 @@ reapers with a named agnos SKIP (agnos runs thread bodies inline, so `lazy_init_
 skips there at run time) and add an "every test compiles for agnos" CI step; or leave agnos
 test builds ungated.
 
-**One scheduled cycle — [3.14.0, retire `cbank()`](#planned--3140--retire-cbank)
-— plus parked / gated / verification-only items.** The 3.6 TLS arc,
-the 3.7 perf cycle, and the 3.8 / 3.9 thread-safety + decomposition cycles have
-all shipped — see "Closed cycles" below + [CHANGELOG](../../CHANGELOG.md).
-**As of 3.9.7 every reachable concurrent crypto path is race-free**
-([ADR 0007](../adr/0007-auto-banking-for-concurrent-tls.md)) — the
-concurrent-TLS-handshake crash (3.9.6) and the full thread-safety banking (3.9.7)
-are done; see the **3.9** closed-cycle entry below. **3.12.3–3.12.9 then went
-further and took the whole asymmetric stack off banking altogether**, after two
-authentication bypasses traced to shared lanes; 3.14.0 finishes that for the
-symmetric/EC scratch.
+**No cycle is scheduled.** The 3.6 TLS arc, the 3.7 perf cycle, the 3.8 / 3.9 thread-safety +
+decomposition cycles and the 3.14.0 `cbank()` retirement have all shipped — see "Closed cycles"
+below + [CHANGELOG](../../CHANGELOG.md). Since 3.14.0 no crypto path uses a per-thread lane:
+every working buffer is per call ([ADR 0010](../adr/0010-retire-the-crypto-lanes.md)). What is
+left is parked / gated / verification-only.
 
-### Planned — 3.14.0 — retire `cbank()`
-
-**Status: scheduled, not started. Assigned the 3.14.0 minor; date TBD.**
-**Re-slotted from 3.13.0 by the maintainer on 2026-09-23.** 3.13.0 became the
-toolchain-6.6.6 + `defer`-repair + raw-syscall + security-fix release instead;
-this cycle moved one minor later, scope and method unchanged.
-
-3.12.9 localised the whole **asymmetric** stack — RSA sign + verify, PSS, and the
-bignum engine — so no signature path uses a lane any more. This cycle finishes
-the job on the **symmetric and EC** scratch and then deletes the mechanism.
-
-**Scope: 188 `cbank()` sites across 28 files** (as scheduled; `trust`'s one site,
-`hash_file_into`, was localised at 3.13.12).
-
-| Group | Modules |
-|---|---|
-| Hashing | `sha256`, `sha512`, `sha384`, `sha_ni`, `blake2b` |
-| MAC / KDF | `hmac`, `hmac_sha384`, `hkdf`, `hkdf_sha384`, `tls12_prf`, `argon2` |
-| AEAD | `aes_gcm`, `chacha20`, `poly1305` (3.13.14: one-shot + `_into` stack-local; the handle-less trio holds a pool lane per stream), `chacha20poly1305` (lane-free since 3.13.14) |
-| EC | `ecdsa_p256`, `ecdsa_p384`, `ecdsa_sign`, `ed25519`, `x25519`, `bigint_ext` |
-| Consumers | `authenticode`, `verify` (`trust` done at 3.13.12) |
-| Mechanism | `crypto_scratch` (deleted last) |
-
-**Why it is worth a minor bump**
-
-- **Removes the lane pool's ceiling from the library outright.** Until 3.13.14 that
-  was 63 LIFETIME crypto threads (`_crypto_next_bank` had no decrement, so a lane was
-  held for a thread's life and wrapped onto a live thread's); 3.13.14 made lanes a
-  pool taken only while used, so the ceiling is now 64 lane-scoped operations at once
-  (the 65th is refused). With no lanes there is no ceiling and no refusal.
-- **Retires `crypto_banks_exhausted()` / `crypto_banks_claimed()`** (added 3.12.9
-  as the detection half) — with no lanes there is nothing to exhaust. Removing a
-  public API is why this is a **minor**, not a patch.
-- **Reclaims most of the remaining 785,408 B of static data.** Every banked
-  global costs **8×** its declared size — see
-  [note 003](../architecture/003-global-arrays-are-eight-bytes-per-element.md).
-  RSA + bignum alone gave back 9.53 MiB.
-- **Deletes a whole class of defect.** Both authentication bypasses in the 3.12.x
-  line (v1.5 at 3.12.3, PSS at 3.12.6) and the near-miss on the Bellcore guard at
-  3.12.9 were the same shape: two operands of one decision sharing a lane. No
-  lanes, no shape.
-
-**Method — do not shortcut this**
-
-- **Bites per module, never a sweep.** Each bite: localise → run that module's
-  `.tcyr` → add or extend a pinned-lane race detector → **mutation-prove it**
-  (re-bank one buffer, confirm the test goes red) → move on. This is the pattern
-  3.12.9 used on the sign path and it is the only reason the Bellcore hazard was
-  caught rather than assumed absent.
-- **Check the 122,880 B per-fn cumulative stack budget on every bite.** If the
-  compiler warns `array local over the per-fn frame budget gets STATIC storage`
-  (cyrius 6.6.5+; it was `note: oversized array local kept in shared global`), that
-  buffer did *not* localise — that note is the only reliable signal (quirk #1).
-  The EC modules are the risk here: `ecdsa_p256` alone has ~100 buffers.
-- **Preserve zeroization semantics.** Per-lane wipes become per-call wipes on
-  every return path, at declared buffer width. Watch for scrub functions left
-  pointing at deleted globals — 3.12.5 shipped exactly that with
-  `_bn_modrem`/`_bn_modn1` and it went unnoticed for four releases.
-- **Re-measure the signers' stack burns** (`_ECS_BURN_P256` / `_ECS_BURN_P384` in
-  `src/ecdsa_sign.cyr`, 128 / 160 KB at 3.13.8). The signing call tree reaches
-  ~82 / ~115 KB only because the HMAC_DRBG, HMAC and SHA scratch is banked 64
-  ways; once it is not, shrink the burns to the new depth plus margin.
-  `ecdsa_sign.tcyr` "zeroisation" fails if the tree outgrows them, so the check
-  is mechanical (architecture note 004).
-- **`crypto_scratch.cyr` goes last**, once nothing references it.
-
-**Prerequisite:** CLAUDE.md's closeout pass runs before any minor bump and ships
-as the **last 3.13.x patch** — full suite, benchmark baseline vs
-`benches/history.csv`, dead-code audit, stale-comment sweep, security re-scan,
-downstream check, docs sync, clean build. **Ran at 3.13.2** — see CHANGELOG `[3.13.2]`.
-
-**Exposure (corrected at 3.13.14).** This paragraph said a lane collision in
-symmetric/EC scratch "yields a corrupted digest or a failed handshake — fail-closed
-noise, not a forged accept". It did not hold: the streaming Poly1305 state was a
-module-global lane, and on a shared lane ChaCha20-Poly1305 accepted forged records
-with an all-zero tag, and ECDSA verify rejected every genuine signature (cyrius's
-CYRIUS-2026-0040). 3.13.14 fixed it at the cause: the AEAD's Poly1305 state moved onto
-its own frame, and lanes became a pool (`src/crypto_scratch.cyr`) taken only while a
-thread uses one, so no two live threads share a lane. The module-global lane state
-left — the ECDSA P-256 / P-384 verify scratch and the handle-less Poly1305 trio — runs
-in lane scopes that refuse when the pool is empty. A banked FUNCTION-SCOPE array is per
-call since cyrius 6.3.15 (CLAUDE.md quirk #1) and needs no lane. The rest of this cycle
-is correctness, footprint and API-surface work.
+### Unscheduled — parked, gated and verification-only items
 
 **Verification follow-up**
 
@@ -279,7 +193,11 @@ measured but not taken:
       (`src/dmverity.cyr`) are hand-rolled *only* because the derive macro cannot yet
       emit cstring-pointer fields; drop the hand-rolled paths and re-`#derive` the
       types when the toolchain gains it. (Until 3.13.2 this item named only the first.)
-      Gated on cyrius. Re-check on each toolchain bump.
+      **3.14.0 added `ima_status_to_json`** (`src/ima_core.cyr`) for a different gate: the
+      derive also emits a decoder that calls bayan's JSON reader, which tied every build
+      including the module to `lib/bayan.cyr` ([ADR 0011](../adr/0011-own-the-u256-helpers-drop-bayan.md));
+      re-`#derive` it once the derive's decoder no longer needs bayan (or a serialize-only
+      derive exists). Gated on cyrius. Re-check on each toolchain bump.
 
 - [x] ~~**Retire the per-thread bank-indexing workaround** if cyrius gains a
       native thread-local *array* qualifier (`threadlocal var X[N]`).~~
@@ -289,8 +207,9 @@ measured but not taken:
       locals to per-thread stack slots — a plain function-local array is already
       the thread-local array this item was waiting for, as 3.12.3–3.12.9 proved
       across the entire asymmetric stack. No `threadlocal` qualifier is needed.
-      Folded into **[3.14.0](#planned--3140--retire-cbank)**, which retires
-      `cbank()` and deletes `src/crypto_scratch.cyr` outright.
+      Folded into 3.14.0, which retired `cbank()` and the lane mechanism
+      (`src/crypto_scratch.cyr` keeps only the thread-local slot, the lazy-init
+      helpers and `_sigil_wipe64`) — **shipped**, [ADR 0010](../adr/0010-retire-the-crypto-lanes.md).
 
 - [ ] **Scatter-store for the fixed-base comb** (cache-timing) — **parked;
       currently MOOT.** Would distribute the comb's affine entries (64 B since
@@ -352,8 +271,8 @@ measured but not taken:
       larger audit surface on the most correctness-critical loop in the library,
       for a fraction of the remaining win. Only if a consumer needs it.
 
-**Opened by 3.12.9** — the `cbank()` retirement is scheduled as its own cycle;
-see **[Planned — 3.14.0](#planned--3140--retire-cbank)** above.
+**Opened by 3.12.9** — the `cbank()` retirement, scheduled as its own cycle, **shipped at
+3.14.0** (Closed cycles below).
 
 **Opened by 3.12.8** (named here so they are not buried in a CHANGELOG entry)
 
@@ -418,6 +337,15 @@ API; 4 reclassified as correct init-once singletons). See state.md
 Per-version detail in [CHANGELOG.md](../../CHANGELOG.md); per-cycle
 audits in [`docs/audit/`](../audit/).
 
+- **3.14 — no crypto lanes (3.14.0, 2026-12-07).** `cbank()`, the lane pool and its scopes
+  retired: every crypto working buffer is a stack array of the call that uses it, the ~150
+  ECDSA verify lane globals included, and the handle-less Poly1305 stream keeps a heap block per
+  open stream ([ADR 0010](../adr/0010-retire-the-crypto-lanes.md)); each module's race detector
+  mutation-proven; the signers' dead-stack burns 128 / 160 KB → 32 KB (call tree ~5.5 KB). Sigil
+  owns its u256 helpers and no bundle requires bayan ([ADR 0011](../adr/0011-own-the-u256-helpers-drop-bayan.md));
+  RSA verify takes 8,192-bit keys; SHA-512 ~4× faster; pin 6.7.9 → 6.7.18. Closed five issues
+  (agnosai's lane burst and RSA-8192, anukulana's SHA-512, kybernet's bayan, soorat's byte
+  buffers); the IMA `policy_loaded` one stays open.
 - **3.12 — password hashing, then the perf + Authenticode-verify cycle.**
   3.12.0 BLAKE2b (RFC 7693) + Argon2id/i/d (RFC 9106), verified against the RFC
   9106 §5 vectors and OpenSSL 3.6's providers. 3.12.1 moved the crypto-bank

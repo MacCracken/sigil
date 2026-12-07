@@ -53,12 +53,13 @@ memory address depends on a secret*.
   itself: that epilogue spills registers below the frame after its wipe
   ([note 005](005-secret-var-epilogue-spills-registers.md)), so the secret block lives in the
   worker and the wrapper burns after it. And n must cover the whole call tree, not the engine:
-  the signers' trees reach ~82 KB (P-256) / ~115 KB (P-384) because the HMAC_DRBG, HMAC and SHA
-  scratch is banked across 64 lanes, and the first 3.13.8 draft's 8 KB burn left the DRBG's
-  hash state — the nonce k — ~43 KB down. `_ECS_BURN_P256` / `_ECS_BURN_P384` (128 / 160 KB)
-  and `_ECDH_BURN` (8 KB; the ECDH tree is ~4.8 KB) are the sizes; the "zeroisation" groups of
+  the signers' trees reached ~82 KB (P-256) / ~115 KB (P-384) while the HMAC_DRBG, HMAC and SHA
+  scratch was banked across 64 lanes, and the first 3.13.8 draft's 8 KB burn left the DRBG's
+  hash state — the nonce k — ~43 KB down. Re-measured at 3.14.0, with the banks gone: 5,504 B
+  (P-256) and 5,568 B (P-384), so `_ECS_BURN_P256` / `_ECS_BURN_P384` are 32 KB each (they were
+  128 / 160 KB); `_ECDH_BURN` stays 8 KB (the ECDH tree is ~4.8 KB). The "zeroisation" groups of
   `ecdsa_sign.tcyr` and `ecdh.tcyr` fail on any host where something the call wrote survives
-  past them. Re-measure when the `cbank()` banks go.
+  past them.
 - **A public point is still validated.** ECDH refuses a peer key that is not exactly
   `0x04 || X || Y` with X, Y < p on the curve; the comparison of X and Y against p must not be
   done modulo p (the x = p encoding of the point with x = 0 is a test case).

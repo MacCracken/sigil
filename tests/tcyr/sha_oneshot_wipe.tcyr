@@ -1,6 +1,6 @@
 # sha_oneshot_wipe.tcyr — the one-shot sha256() / sha384() leave no context behind (3.13.11).
 #
-# sha512() has zeroed its banked context since 3.13.1; sha256() and sha384() did not. Their
+# sha512() has zeroed its context since 3.13.1; sha256() and sha384() did not. Their
 # context is a stack local, and after the call it sits in dead stack below the caller holding
 # the final state (which IS the digest) and the block buffer (the message tail). HMAC hashes a
 # key longer than its block through these one-shots, so such a key's hash stayed behind
@@ -28,7 +28,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 include "lib/ct.cyr"
@@ -58,20 +57,20 @@ fn _sw_fill(lv): i64 {
     return 0;
 }
 
-# The 3.13.10 sha256() one-shot, without the wipe 3.13.11 added. Returns 0.
+# The 3.13.10 sha256() one-shot, without the wipe 3.13.11 added (its context per call on the
+# stack, as 3.14.0 has it, rather than in a crypto-lane slice). Returns 0.
 fn _sw_old256(data, len, out): i64 {
-    var bk = cbank();
-    var ctx[9216];   var ctxb = &ctx + bk * 144;
+    var ctx[144];   var ctxb = &ctx;
     sha256_init_into(ctxb);
     sha256_update(ctxb, data, len);
     sha256_finalize(ctxb, out);
     return 0;
 }
 
-# The 3.13.10 sha384() one-shot, without the wipe 3.13.11 added. Returns 0.
+# The 3.13.10 sha384() one-shot, without the wipe 3.13.11 added (context on the stack, as
+# above). Returns 0.
 fn _sw_old384(data, len, out): i64 {
-    var bk = cbank();
-    var ctx[13312];   var ctxb = &ctx + bk * 208;
+    var ctx[208];   var ctxb = &ctx;
     sha384_init_into(ctxb);
     sha384_update(ctxb, data, len);
     sha384_finalize(ctxb, out);
@@ -123,16 +122,28 @@ fn _sw_scan(ref, n): i64 {
     return 0;
 }
 
-# One call on a freshly filled region, then the scan. which: 1 sha256(), 2 sha384(), 3 sha512(),
-# 4 the old sha256(), 5 the old sha384(). Returns 0.
-fn _sw_run(which): i64 {
-    var ref[8];
-    _sw_fill(4);
+# Makes the call `which` names one frame further down, below 1 KB of padding, so the frames of
+# _sw_load_words / _sw_scan (called next, from _sw_run) land in the padding and never over the
+# context the call left behind. Until 3.14.0 the one-shots' contexts were 64-lane banked arrays
+# whose lane 0 sat ~9-13 KB down, out of their reach anyway; a 144 / 208-byte context sits right
+# under its caller, and without the padding the scan's own locals overwrote the controls' message
+# (the anti-vacuous rows went red). Returns 0.
+fn _sw_call(which): i64 {
+    var pad[1024];
     if (which == 1) { sha256(_sw_msg, SW_MLEN, _sw_dig); }
     if (which == 2) { sha384(_sw_msg, SW_MLEN, _sw_dig); }
     if (which == 3) { sha512(_sw_msg, SW_MLEN, _sw_dig); }
     if (which == 4) { _sw_old256(_sw_msg, SW_MLEN, _sw_dig); }
     if (which == 5) { _sw_old384(_sw_msg, SW_MLEN, _sw_dig); }
+    return load8(&pad) & 0;
+}
+
+# One call on a freshly filled region, then the scan. which: 1 sha256(), 2 sha384(), 3 sha512(),
+# 4 the old sha256(), 5 the old sha384(). Returns 0.
+fn _sw_run(which): i64 {
+    var ref[8];
+    _sw_fill(4);
+    _sw_call(which);
     var n = 8;
     var wb = 4;
     if (which == 2) { n = 6; wb = 8; }

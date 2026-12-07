@@ -200,88 +200,131 @@ fn sha512_init_into(ctx): i64 {
 # t1, t2, i, W) lives in function locals. Round constants K
 # remain read-only-after-init and shared across threads.
 
+# Compresses the 128-byte block at `blk` into the hash state h0..h7 at `st` (+0..+56),
+# FIPS 180-4 §6.4.2, 80 rounds. `blk` may be the caller's data (sha512_update compresses
+# whole input blocks in place) or `ctx`'s own buffer (+64). Returns 0.
+#
+# 3.14.0 — about 4x the throughput of 3.13.x (anukulana's 2026-11-09 issue: 19 MB/s on
+# Zen 3). The round loop used to make ~1,200 function calls per block (`sha512_bsig0/1`,
+# `sha512_ch`, `sha512_maj`, each `_sha512_rotr`), load the schedule a byte at a time, wipe
+# it a byte at a time, and copy every input block into the context first. Now: the sigmas
+# are inline (rotations as shift pairs; `>>` is a logical shift), Ch is `g ^ (e & (f ^ g))`
+# and Maj `(a & b) | (c & (a | b))` (both identities), eight rounds are unrolled per loop
+# trip so the working variables rotate by name instead of by eight moves, the block is read
+# a word at a time and byte-swapped, and the schedule is wiped with `_sigil_wipe64`. The
+# schedule is a per-call stack array (3.14.0: no longer carved per crypto lane). Digests are
+# unchanged: the FIPS / RFC vectors in tests/tcyr/sha512.tcyr, sha384.tcyr, ed25519*.tcyr hold.
+fn _sha512_compress(st, blk): i64 {
+    var W[640];
+    var wp = &W;
+
+    # W[0..15]: the block's big-endian words.
+    var i = 0;
+    while (i < 128) {
+        var x = load64(blk + i);
+        x = ((x & 0x00FF00FF00FF00FF) << 8) | ((x >> 8) & 0x00FF00FF00FF00FF);
+        x = ((x & 0x0000FFFF0000FFFF) << 16) | ((x >> 16) & 0x0000FFFF0000FFFF);
+        store64(wp + i, (x << 32) | (x >> 32));
+        i = i + 8;
+    }
+
+    # W[16..79] = ssig1(W[t-2]) + W[t-7] + ssig0(W[t-15]) + W[t-16].
+    i = 128;
+    while (i < 640) {
+        var w15 = load64(wp + i - 120);
+        var w2 = load64(wp + i - 16);
+        var s0 = ((w15 >> 1) | (w15 << 63)) ^ ((w15 >> 8) | (w15 << 56)) ^ (w15 >> 7);
+        var s1 = ((w2 >> 19) | (w2 << 45)) ^ ((w2 >> 61) | (w2 << 3)) ^ (w2 >> 6);
+        store64(wp + i, load64(wp + i - 128) + s0 + load64(wp + i - 56) + s1);
+        i = i + 8;
+    }
+
+    var a = load64(st);
+    var b = load64(st + 8);
+    var c = load64(st + 16);
+    var d = load64(st + 24);
+    var e = load64(st + 32);
+    var f = load64(st + 40);
+    var g = load64(st + 48);
+    var h = load64(st + 56);
+    var t1 = 0;
+    var t2 = 0;
+    var kp = _sha512_K;
+    var kend = _sha512_K + 640;
+
+    # 80 rounds, eight per trip: after eight the roles are back where they started.
+    while (kp < kend) {
+        t1 = h + (((e >> 14) | (e << 50)) ^ ((e >> 18) | (e << 46)) ^ ((e >> 41) | (e << 23)))
+        + (g ^ (e & (f ^ g))) + load64(kp + 0) + load64(wp + 0);
+        t2 = (((a >> 28) | (a << 36)) ^ ((a >> 34) | (a << 30)) ^ ((a >> 39) | (a << 25)))
+        + ((a & b) | (c & (a | b)));
+        d = d + t1;
+        h = t1 + t2;
+        t1 = g + (((d >> 14) | (d << 50)) ^ ((d >> 18) | (d << 46)) ^ ((d >> 41) | (d << 23)))
+        + (f ^ (d & (e ^ f))) + load64(kp + 8) + load64(wp + 8);
+        t2 = (((h >> 28) | (h << 36)) ^ ((h >> 34) | (h << 30)) ^ ((h >> 39) | (h << 25)))
+        + ((h & a) | (b & (h | a)));
+        c = c + t1;
+        g = t1 + t2;
+        t1 = f + (((c >> 14) | (c << 50)) ^ ((c >> 18) | (c << 46)) ^ ((c >> 41) | (c << 23)))
+        + (e ^ (c & (d ^ e))) + load64(kp + 16) + load64(wp + 16);
+        t2 = (((g >> 28) | (g << 36)) ^ ((g >> 34) | (g << 30)) ^ ((g >> 39) | (g << 25)))
+        + ((g & h) | (a & (g | h)));
+        b = b + t1;
+        f = t1 + t2;
+        t1 = e + (((b >> 14) | (b << 50)) ^ ((b >> 18) | (b << 46)) ^ ((b >> 41) | (b << 23)))
+        + (d ^ (b & (c ^ d))) + load64(kp + 24) + load64(wp + 24);
+        t2 = (((f >> 28) | (f << 36)) ^ ((f >> 34) | (f << 30)) ^ ((f >> 39) | (f << 25)))
+        + ((f & g) | (h & (f | g)));
+        a = a + t1;
+        e = t1 + t2;
+        t1 = d + (((a >> 14) | (a << 50)) ^ ((a >> 18) | (a << 46)) ^ ((a >> 41) | (a << 23)))
+        + (c ^ (a & (b ^ c))) + load64(kp + 32) + load64(wp + 32);
+        t2 = (((e >> 28) | (e << 36)) ^ ((e >> 34) | (e << 30)) ^ ((e >> 39) | (e << 25)))
+        + ((e & f) | (g & (e | f)));
+        h = h + t1;
+        d = t1 + t2;
+        t1 = c + (((h >> 14) | (h << 50)) ^ ((h >> 18) | (h << 46)) ^ ((h >> 41) | (h << 23)))
+        + (b ^ (h & (a ^ b))) + load64(kp + 40) + load64(wp + 40);
+        t2 = (((d >> 28) | (d << 36)) ^ ((d >> 34) | (d << 30)) ^ ((d >> 39) | (d << 25)))
+        + ((d & e) | (f & (d | e)));
+        g = g + t1;
+        c = t1 + t2;
+        t1 = b + (((g >> 14) | (g << 50)) ^ ((g >> 18) | (g << 46)) ^ ((g >> 41) | (g << 23)))
+        + (a ^ (g & (h ^ a))) + load64(kp + 48) + load64(wp + 48);
+        t2 = (((c >> 28) | (c << 36)) ^ ((c >> 34) | (c << 30)) ^ ((c >> 39) | (c << 25)))
+        + ((c & d) | (e & (c | d)));
+        f = f + t1;
+        b = t1 + t2;
+        t1 = a + (((f >> 14) | (f << 50)) ^ ((f >> 18) | (f << 46)) ^ ((f >> 41) | (f << 23)))
+        + (h ^ (f & (g ^ h))) + load64(kp + 56) + load64(wp + 56);
+        t2 = (((b >> 28) | (b << 36)) ^ ((b >> 34) | (b << 30)) ^ ((b >> 39) | (b << 25)))
+        + ((b & c) | (d & (b | c)));
+        e = e + t1;
+        a = t1 + t2;
+        kp = kp + 64;
+        wp = wp + 64;
+    }
+
+    store64(st, load64(st) + a);
+    store64(st + 8, load64(st + 8) + b);
+    store64(st + 16, load64(st + 16) + c);
+    store64(st + 24, load64(st + 24) + d);
+    store64(st + 32, load64(st + 32) + e);
+    store64(st + 40, load64(st + 40) + f);
+    store64(st + 48, load64(st + 48) + g);
+    store64(st + 56, load64(st + 56) + h);
+    # 3.13.1: wipe this block's message schedule — W is derived from the block, which is
+    # secret when the input is a key or seed (ed25519 key expansion, HMAC-SHA512 keys).
+    _sigil_wipe64(&W, 640);
+    return 0;
+}
+
 # Compresses the 128-byte message block held in `ctx`'s buffer (+64) into the
 # running hash state h0..h7 (FIPS 180-4 §6.4.2, 80 rounds). Leaves buf_len and
 # total_len untouched — sha512_update / sha512_finalize manage those. Returns 0.
 fn sha512_transform(ctx): i64 {
-    # Message schedule, banked per thread (3.6): `var W[N]` is a
-    # static function-scope global (CLAUDE.md quirk #1); each batch
-    # worker uses its own 640-byte lane so concurrent compresses on
-    # the Ed25519 HRAM hash never race. `Wb` is this thread's lane.
-    var W[40960];          # 80 words × 8 bytes × SIGIL_CRYPTO_BANKS
-    var Wb = &W + cbank() * 640;
-    var buf = ctx + 64;
-
-    # Prepare message schedule W[0..15] from block (big-endian 64-bit words)
-    var i = 0;
-    while (i < 16) {
-        var off = i * 8;
-        var w = ((load8(buf + off) & 0xFF) << 56)
-        | ((load8(buf + off + 1) & 0xFF) << 48)
-        | ((load8(buf + off + 2) & 0xFF) << 40)
-        | ((load8(buf + off + 3) & 0xFF) << 32)
-        | ((load8(buf + off + 4) & 0xFF) << 24)
-        | ((load8(buf + off + 5) & 0xFF) << 16)
-        | ((load8(buf + off + 6) & 0xFF) << 8)
-        | (load8(buf + off + 7) & 0xFF);
-        store64(Wb + i * 8, w);
-        i = i + 1;
-    }
-
-    # Extend W[16..79]
-    i = 16;
-    while (i < 80) {
-        var w16 = load64(Wb + (i - 16) * 8);
-        var w15 = load64(Wb + (i - 15) * 8);
-        var w7 = load64(Wb + (i - 7) * 8);
-        var w2 = load64(Wb + (i - 2) * 8);
-        var s0 = sha512_ssig0(w15);
-        var s1 = sha512_ssig1(w2);
-        store64(Wb + i * 8, w16 + s0 + w7 + s1);
-        i = i + 1;
-    }
-
-    # Initialize working variables
-    var a = load64(ctx);
-    var b = load64(ctx + 8);
-    var c = load64(ctx + 16);
-    var d = load64(ctx + 24);
-    var e = load64(ctx + 32);
-    var f = load64(ctx + 40);
-    var g = load64(ctx + 48);
-    var hv = load64(ctx + 56);
-
-    # 80 rounds
-    i = 0;
-    while (i < 80) {
-        var t1 = hv + sha512_bsig1(e) + sha512_ch(e, f, g);
-        t1 = t1 + load64(_sha512_K + i * 8) + load64(Wb + i * 8);
-        var t2 = sha512_bsig0(a) + sha512_maj(a, b, c);
-
-        hv = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
-        i = i + 1;
-    }
-
-    # Add compressed chunk to current hash value
-    store64(ctx, load64(ctx) + a);
-    store64(ctx + 8, load64(ctx + 8) + b);
-    store64(ctx + 16, load64(ctx + 16) + c);
-    store64(ctx + 24, load64(ctx + 24) + d);
-    store64(ctx + 32, load64(ctx + 32) + e);
-    store64(ctx + 40, load64(ctx + 40) + f);
-    store64(ctx + 48, load64(ctx + 48) + g);
-    store64(ctx + 56, load64(ctx + 56) + hv);
-    # 3.13.1: wipe this block's message schedule — W is derived from the block, which is
-    # secret when the input is a key or seed (ed25519 key expansion, HMAC-SHA512 keys).
-    memset(Wb, 0, 640);
-    return 0;
+    return _sha512_compress(ctx, ctx + 64);
 }
 
 # ================================================================
@@ -312,9 +355,10 @@ fn sha512_update(ctx, data, len): i64 {
         buf_len = 0;
     }
 
+    # Whole input blocks compress straight from `data` (3.14.0: each was copied into the
+    # context first).
     while (pos + 128 <= len) {
-        memcpy(ctx + 64, data + pos, 128);
-        sha512_transform(ctx);
+        _sha512_compress(ctx, data + pos);
         pos = pos + 128;
     }
 
@@ -382,21 +426,15 @@ fn sha512_finalize(ctx, out): i64 {
 # ================================================================
 
 # One-shot SHA-512: hashes `len` bytes at `data` and writes the 64-byte digest
-# to `out`. Runs on a banked per-`cbank()`-lane context via sha512_init_into —
-# no allocator call. The context lane is wiped afterwards (3.13.1: it was not,
-# so ed25519_keypair / ed25519_sign left the seed block and the expanded secret
-# key in it). Returns 0.
+# to `out`. The context is a per-call stack array (3.14.0; it was carved per crypto
+# lane), with no allocator call, and is wiped afterwards (3.13.1: it was not, so
+# ed25519_keypair / ed25519_sign left the seed block and the expanded secret key in it).
+# Returns 0.
 fn sha512(data, len, out): i64 {
-    # Banked one-shot (3.9.6): the ctx was `fl_alloc`'d, but `fl_alloc`
-    # is NOT thread-safe (quirk #7), so concurrent one-shot hashes (TLS
-    # transcript / HKDF / HMAC long-key) raced the freelist — a
-    # concurrent-TLS-handshake crash site. Use a per-worker banked
-    # static ctx + the `_into` variant; no allocator touched.
-    var bk = cbank();
-    var ctx[13312];   var ctxb = &ctx + bk * 208;   # 208 * SIGIL_CRYPTO_BANKS
-    sha512_init_into(ctxb);
-    sha512_update(ctxb, data, len);
-    sha512_finalize(ctxb, out);
-    memset(ctxb, 0, 208);
+    var ctx[208];
+    sha512_init_into(&ctx);
+    sha512_update(&ctx, data, len);
+    sha512_finalize(&ctx, out);
+    _sigil_wipe64(&ctx, 208);
     return 0;
 }

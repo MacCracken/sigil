@@ -13,10 +13,10 @@
 # serialisation is the LE32 header fields feeding H0.
 #
 # MEMORY / THREADING — Argon2 needs a caller-sized arena (m_cost KiB; e.g.
-# 19 MiB at the common m=19456), far too large for banked static scratch. So the
+# 19 MiB at the common m=19456), far too large for static or stack scratch. So the
 # real entry point is `argon2id_into`, which takes the arena from the caller and
 # touches no allocator — safe to call concurrently (all other working state is
-# `cbank()`-banked). `argon2id` is a convenience wrapper that fl_alloc/fl_frees
+# per-call stack scratch). `argon2id` is a convenience wrapper that fl_alloc/fl_frees
 # the arena; `fl_alloc` is not thread-safe (quirk #7), so concurrent callers
 # should use `argon2id_into` with their own buffer (size it with
 # `argon2_mem_bytes`).
@@ -51,7 +51,7 @@ var ARGON2_BLOCK_SIZE = 1024;    # bytes per block
 var ARGON2_SYNC_POINTS = 4;      # slices per lane per pass
 var ARGON2_ADDRESSES_IN_BLOCK = 128;   # 1024/8 pseudo-random values per address block
 
-# Per-call working state, banked per thread (quirk #1). Layout of one 5504-byte lane:
+# Per-call working state, on the tail of the caller's arena (3.12.10). Layout of one 5504-byte lane:
 #   +0     G scratch: R(1024) | Q(1024) | col(128)      = 2176
 #   +2176  zero block                                    = 1024
 #   +3200  input block (data-independent addressing)     = 1024
@@ -75,9 +75,9 @@ fn _argon2_le32(p, v): i64 {
 # H'^T(A): BLAKE2b(LE32(T) || A, T) when T <= 64; otherwise a chain of 64-byte
 # BLAKE2b outputs contributing 32 bytes each, closed by a final H^{T-32r}.
 fn _argon2_h_prime(out, outlen, msg, msglen): i64 {
-    # banked: lebuf(8) | V(64) | ctx(224) -> 320 per lane
-    var HS[20480];
-    var hs = &HS + cbank() * 320;
+    # lebuf(8) | V(64) | ctx(224): per-call stack scratch (3.14.0; per crypto lane before)
+    var HS[320];
+    var hs = &HS;
     var lebuf = hs;
     var V = hs + 8;
     var ctx = hs + 72;
@@ -272,8 +272,8 @@ fn _argon2_next_addresses(addr_b, input_b, zero_b, g_scr): i64 {
 # ================================================================
 fn _argon2_h0(out64, pwd, pwdlen, salt, saltlen, sec, seclen, ad, adlen,
   t_cost, m_cost, parallelism, outlen, atype): i64 {
-    var HC[14848];                       # (224 ctx + 8 lebuf) x SIGIL_CRYPTO_BANKS
-    var hc = &HC + cbank() * 232;
+    var HC[232];                         # 224 ctx + 8 lebuf, per call (3.14.0)
+    var hc = &HC;
     var ctx = hc;
     var lb = hc + 224;
 
@@ -428,10 +428,10 @@ fn argon2_mem_blocks(m_cost, parallelism): i64 {
 # binary, of which +352,256 was that one array — for a function called at most
 # once per boot. With the lane on the arena the same link costs +24,784.
 #
-# Taking it from the caller also drops the SIGIL_CRYPTO_BANKS ceiling for this
-# path: the lane is per-CALL by construction, so concurrency is bounded by how
-# many arenas the caller owns rather than by 64 banks. `cbank()` is still used
-# by `_argon2_h0` / `_argon2_h_prime` / blake2b, whose scratch stays banked.
+# Taking it from the caller also made the lane per-CALL by construction, so
+# concurrency is bounded by how many arenas the caller owns. (Until 3.14.0
+# `_argon2_h0` / `_argon2_h_prime` / blake2b still carved theirs per crypto
+# lane; they are per-call stack arrays now.)
 #
 # ⚠ CALLERS MUST SIZE WITH THIS FUNCTION, never `m_cost * 1024`. An arena sized
 # by hand is now 5,504 bytes short and the fill would run off its end.

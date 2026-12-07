@@ -226,12 +226,10 @@ fn sha256_transform(ctx): i64 {
         if (sha256_transform_ni(ctx) == 0) { return 0; }
     }
 
-    # Message schedule, banked per thread (3.6): `var W[N]` is a
-    # static function-scope global (CLAUDE.md quirk #1), so concurrent
-    # batch workers must each use their own lane to avoid stomping the
-    # schedule mid-compress. `Wb` is this thread's 512-byte lane.
-    var W[32768];          # 64 words × 8 bytes × SIGIL_CRYPTO_BANKS
-    var Wb = &W + cbank() * 512;
+    # Message schedule: a per-call stack array (3.14.0; it was carved 64 ways, one
+    # 512-byte lane per crypto lane, since 3.6).
+    var W[512];            # 64 words × 8 bytes
+    var Wb = &W;
     var buf = ctx + 64;
 
     # Prepare message schedule W[0..15] from block (big-endian).
@@ -402,20 +400,18 @@ fn sha256_finalize(ctx, out): i64 {
 # ================================================================
 
 # One-shot SHA-256: hashes `len` bytes at `data` and writes the 32-byte
-# digest to `out`. Runs on a banked per-cbank()-lane context — no allocator
+# digest to `out`. Runs on a per-call stack context — no allocator
 # call — and zeroes it before returning (3.13.11), as sha512() has since
 # 3.13.1. Returns 0.
 fn sha256(data, len, out): i64 {
-    # Banked one-shot (3.9.6): the ctx was `fl_alloc`'d, but `fl_alloc`
-    # is NOT thread-safe (quirk #7), so concurrent one-shot hashes (TLS
-    # transcript / HKDF / HMAC long-key) raced the freelist — a
-    # concurrent-TLS-handshake crash site. Use a per-worker banked
-    # static ctx + the `_into` variant; no allocator touched.
+    # Through 3.9.5 the ctx was `fl_alloc`'d and concurrent one-shots raced the
+    # freelist; 3.9.6 to 3.13.x carved it per crypto lane; since 3.14.0 it is a
+    # plain stack array, per call and per thread.
     # The ctx is wiped (3.13.11): its final state IS the digest and its block
     # buffer the message tail, so a secret input — an HMAC key longer than the
     # block, hashed down here — stayed in this dead frame.
-    var bk = cbank();
-    var ctx[9216];   var ctxb = &ctx + bk * 144;   # 144 * SIGIL_CRYPTO_BANKS
+    var ctx[144];
+    var ctxb = &ctx;
     sha256_init_into(ctxb);
     sha256_update(ctxb, data, len);
     sha256_finalize(ctxb, out);

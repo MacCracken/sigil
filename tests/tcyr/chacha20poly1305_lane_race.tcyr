@@ -1,18 +1,19 @@
 # chacha20poly1305_lane_race.tcyr — 3.13.14 (CYRIUS-2026-0040). ChaCha20-Poly1305 and the
-# streaming Poly1305 API are correct under LANE ALIASING.
+# streaming Poly1305 API are correct when threads run them at once (under LANE ALIASING until 3.14.0).
 #
-# WHY THIS EXISTS. `cbank()` hands out 63 lanes and never releases one, so a process with more
-# than 63 lifetime crypto threads has threads that share a lane. Through 3.13.13 the AEAD's tag
+# WHY THIS EXISTS. Through 3.13.13 `cbank()` handed out 63 lanes and never released one, so a
+# process with more than 63 lifetime crypto threads had threads sharing a lane. The AEAD's tag
 # ran through the streaming Poly1305 state, ONE process-global array indexed by lane
 # (`_p1305_state`), and `poly1305_finalize` ends by zeroing its lane. A sibling's finalize
 # therefore wiped r and s out from under an in-flight tag: the tag came out as 16 zero bytes, and
 # a record carrying an all-zero tag decrypted as authentic. cyrius's 2026-10-22 audit measured
 # 14,991 forged records accepted out of 300,000, each returning the attacker's chosen bit flip.
 #
-# ⚠ DETERMINISTIC LANE, NOT A WRAP RACE. Every worker pins lane 1 with `_crypto_lane_alias(1)`
-# (`crypto_bank_set(1)` until 3.13.14 made lanes exclusive, so the pool can no longer share one),
-# reproducing by construction what 64 workers over 63 lanes reach by wrap (the shape of
-# rsa_lane_race.tcyr). The invariants must hold under EVERY interleaving:
+# 3.14.0 removed the lanes: the AEAD's Poly1305 state is on its own stack frame (3.13.14) and
+# each thread's handle-less stream has a heap block of its own (3.14.0), so there is no lane to
+# alias. Until 3.14.0 every worker here pinned lane 1 with `_crypto_lane_alias(1)` to reproduce
+# by construction what 64 workers over 63 lanes reached by wrap. The workers now simply run
+# concurrently (the name is historical), and the invariants must hold under every interleaving:
 #   - a forged record (chosen ciphertext flip, all-zero tag) is NEVER accepted;
 #   - a genuine record ALWAYS decrypts to its plaintext;
 #   - encryption is deterministic, so every ciphertext + tag equals the serial reference;
@@ -27,7 +28,6 @@ include "lib/hashmap.cyr"
 include "lib/syscalls.cyr"
 include "lib/io.cyr"
 include "lib/fmt.cyr"
-include "lib/bayan.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
 include "lib/ct.cyr"
@@ -54,8 +54,6 @@ var _okB = 0;         # B: encryptions byte-identical to the serial reference
 var _badB = 0;        # B: encryptions that differed
 
 fn _wA(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _wB
     var fct[64]; var ftg[16]; var out[64];
     var i = 0;
     while (i < _iters) {
@@ -76,8 +74,6 @@ fn _wA(arg): i64 {
 }
 
 fn _wB(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);                   # pin: same lane as _wA
     var ct[64]; var tg[16];
     var i = 0;
     while (i < _iters) {
@@ -91,14 +87,12 @@ fn _wB(arg): i64 {
     return 0;
 }
 
-# ---- the handle-less streaming API, two threads on one lane ----
+# ---- the handle-less streaming API, two threads at once ----
 var _smsgA = 0; var _smsgB = 0;
 var _srefA[16]; var _srefB[16];
 var _sokA = 0; var _sbadA = 0; var _sokB = 0; var _sbadB = 0;
 
 fn _stream_worker(which): i64 {
-    cbank();
-    _crypto_lane_alias(1);
     var key = &_kA; var msg = _smsgA; var ref = &_srefA;
     if (which == 1) { key = &_kB; msg = _smsgB; ref = &_srefB; }
     var tag[16];
@@ -121,7 +115,6 @@ fn _stream_worker(which): i64 {
 
 fn main(): i64 {
     alloc_init();
-    cbank();
     var i = 0;
     while (i < 32) {
         store8(&_kA + i, (i * 7 + 1) & 0xFF);
@@ -136,11 +129,11 @@ fn main(): i64 {
         store8(&_ptB + i, (i * 31 + 3) & 0xFF);
         i = i + 1;
     }
-    # Serial references, on the main thread's own lane before any worker runs.
+    # Serial references, before any worker runs.
     chacha20poly1305_encrypt(&_kA, &_nA, 0, 0, &_ptA, 64, &_ctA, &_tgA);
     chacha20poly1305_encrypt(&_kB, &_nB, 0, 0, &_ptB, 64, &_ctB, &_tgB);
 
-    test_group("ChaCha20-Poly1305 under lane aliasing (both threads pinned to lane 1)");
+    test_group("ChaCha20-Poly1305, two threads at once (lane aliasing until 3.14.0)");
     var ta = thread_create(&_wA, 0);
     var tb = thread_create(&_wB, 0);
     thread_join(ta); thread_join(tb);
@@ -152,7 +145,7 @@ fn main(): i64 {
     assert_eq(_badB, 0, "EVERY encryption equals the serial ciphertext + tag");
     assert_eq(_okB, _iters, "  ...all of them");
 
-    test_group("Streaming Poly1305 (handle-less API) under lane aliasing");
+    test_group("Streaming Poly1305 (handle-less API), two threads at once");
     _smsgA = alloc(63); _smsgB = alloc(63);
     i = 0;
     while (i < 63) {
