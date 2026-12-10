@@ -1,0 +1,352 @@
+# revocation_hardening.tcyr — the 3.14.1 revocation-list repairs.
+#
+#   VT-2 / POLSYS-3  a content-hash revocation in any spelling but lowercase hex was accepted and
+#                    never matched (an uppercase digest from Get-FileHash or certutil revoked
+#                    nothing); rl_add now requires 64 / 96 / 128 hex digits and stores them
+#                    lowercase, and the loaders count a malformed one as a bad line
+#   POLSYS-2         rl_save / crl_save truncated the file in place before writing it; they now
+#                    replace it atomically, so an interrupted save leaves the old list intact
+#   POLSYS-7         the JSONL loaders copied every member name, skipped value and rejected
+#                    line onto the never-freed bump heap, and the savers left ~4x the output
+#                    there
+#   POLSYS-8         a malformed \u escape was loaded (and a code point cut to its low byte), so
+#                    distinct strings aliased
+#   POLSYS-12        rl_merge compared every incoming entry with every existing one
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+
+var _rh_lc = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+var _rh_uc = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+
+# "<prefix><i>" as a fresh NUL-terminated C-string.
+fn _rh_id(prefix, i): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, prefix);
+    str_builder_add_int(sb, i);
+    var total = load64(sb + 8);
+    var out = alloc(total + 1);
+    memcpy(out, load64(sb), total);
+    store8(out + total, 0);
+    return out;
+}
+
+# rl_from_jsonl over a C-string literal.
+fn _rh_rl(s): i64 { return rl_from_jsonl(s, strlen(s)); }
+
+# _rev_entry_from_jsonl over a C-string literal: the entry, or 0 when the line is rejected.
+fn _rh_entry(s): i64 { return _rev_entry_from_jsonl(s, strlen(s)); }
+
+# Whole contents of the open `fd`, read from its current offset, as a C string.
+fn _rh_read_fd(fd): i64 {
+    var cap = 1 << 20;
+    var buf = alloc(cap + 1);
+    var total = 0;
+    var n = file_read(fd, buf, cap);
+    while (n > 0) {
+        total = total + n;
+        if (total >= cap) { n = 0; }
+        else { n = file_read(fd, buf + total, cap - total); }
+    }
+    store8(buf + total, 0);
+    return buf;
+}
+
+fn _rh_write(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 384);
+    if (fd < 0) { return 0 - 1; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    ed25519_init();
+    assert(scratch_init("revh") != 0, "scratch directory created");
+
+    # ============================================================
+    # VT-2 / POLSYS-3
+    # ============================================================
+    test_group("VT-2: an uppercase content hash revokes the lowercase digest");
+    var rl = revocation_list_new();
+    assert_eq(rl_add(rl, revocation_entry_new(0, _rh_uc, "compromised", "ops")), SIGIL_ERR_NONE,
+      "uppercase SHA-256 accepted");
+    assert_eq(rl_is_artifact_revoked(rl, _rh_lc), 1, "and it revokes the lowercase digest hash_file produces");
+    assert_eq(rl_is_artifact_revoked_at(rl, _rh_lc, 12345), 1, "timed query too");
+    assert_eq(rl_is_artifact_revoked(rl, _rh_uc), 1, "an uppercase query matches as well");
+    assert_streq(rev_content_hash(vec_get(load64(rl), 0)), _rh_lc, "the entry now holds the lowercase hash");
+
+    test_group("VT-2: a content hash that is not 64 / 96 / 128 hex digits is refused");
+    var sha256p = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    assert_eq(rl_add(rl, revocation_entry_new(0, sha256p, "r", "ops")), SIGIL_ERR_INVALID_INPUT,
+      "a sha256: prefix is refused, not stored as a hash that never matches");
+    assert_eq(rl_add(rl, revocation_entry_new(0, "deadbeef1234", "r", "ops")), SIGIL_ERR_INVALID_INPUT,
+      "a short hash is refused");
+    var spaced = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0 ";
+    assert_eq(rl_add(rl, revocation_entry_new(0, spaced, "r", "ops")), SIGIL_ERR_INVALID_INPUT,
+      "a non-hex byte is refused");
+    assert_eq(rl_add(rl, revocation_entry_new("k_with_bad_hash", sha256p, "r", "ops")),
+      SIGIL_ERR_INVALID_INPUT, "a key revocation carrying a malformed hash is refused whole");
+    assert_eq(rl_is_key_revoked(rl, "k_with_bad_hash"), 0, "and its key is not indexed");
+    assert_eq(rl_len(rl), 1, "nothing was added by the refused entries");
+    var h96 = "38B060A751AC96384CD9327EB1B1E36A21FDB71114BE07434C0CC7BF63F6E1DA274EDEBFE76F65FBD51AD2F14898B95B";
+    var h128 = "DDAF35A193617ABACC417349AE20413112E6FA4E89A97EA20A9EEEE64B55D39A2192992A274FC1A836BA3C23A3FEEBBD454D4423643CE80E2A9AC94FA54CA49F";
+    assert_eq(rl_add(rl, revocation_entry_new(0, h96, "r", "ops")), SIGIL_ERR_NONE, "a SHA-384 hash is accepted");
+    assert_eq(rl_add(rl, revocation_entry_new(0, h128, "r", "ops")), SIGIL_ERR_NONE, "a SHA-512 hash is accepted");
+    assert_eq(rl_is_artifact_revoked(rl, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+      1, "the SHA-512 revocation matches lowercase");
+
+    test_group("VT-2: an empty content hash means none, as null does");
+    var ek_e = revocation_entry_new("k_empty_hash", "", "r", "ops");
+    assert_eq(rl_add(rl, ek_e), SIGIL_ERR_NONE, "a key revocation with \"\" for its hash is kept");
+    assert_eq(rev_content_hash(ek_e), 0, "the empty hash is dropped");
+    assert_eq(rl_is_key_revoked(rl, "k_empty_hash"), 1, "and the key is revoked");
+    assert_eq(rl_add(rl, revocation_entry_new(0, "", "r", "ops")), SIGIL_ERR_INVALID_INPUT, "\"\" alone names nothing");
+    var emp_l = "{\"key_id\":\"k_e2\",\"content_hash\":\"\"}\n";
+    var remp = rl_from_jsonl(emp_l, strlen(emp_l));
+    assert_eq(rl_load_bad_count(), 0, "a line with content_hash \"\" is not bad");
+    assert_eq(rl_is_key_revoked(remp, "k_e2"), 1, "and its key revocation loads");
+    var esc_l = "{\"content_hash\":\"\\u0039F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\"}\n";
+    var resc = rl_from_jsonl(esc_l, strlen(esc_l));
+    assert_eq(rl_load_bad_count(), 0, "a hash spelled with an escape loads");
+    assert_eq(rl_is_artifact_revoked(resc, _rh_lc), 1, "and matches");
+
+    test_group("a malformed hash never un-revokes the key beside it");
+    var kb = "{\"key_id\":\"evil_key\",\"content_hash\":\"sha256:abc\",\"reason\":\"r\",\"revoked_after\":5}\n";
+    var kl = rl_from_jsonl(kb, strlen(kb));
+    assert_eq(rl_is_key_revoked(kl, "evil_key"), 1, "JSONL: the key is revoked");
+    assert_eq(rl_load_bad_count(), 1, "and the line still counts as bad");
+    assert_eq(rl_is_key_revoked_at(kl, "evil_key", 4), 0, "its revoked_after cutoff is kept");
+    assert_eq(rl_is_key_revoked_at(kl, "evil_key", 6), 1, "and applies");
+    var ke = "{\"key_id\":\"\",\"content_hash\":\"sha256:abc\"}\n";
+    assert_eq(rl_len(rl_from_jsonl(ke, strlen(ke))), 0, "an empty key id saves nothing");
+    var kt = "{\"version\":1,\"issuer\":\"ca\",\"issued_at\":1,\"next_update\":0}\n{\"key_id\":\"evil_key\",\"content_hash\":\"sha256:abc\"}\n";
+    var kc = crl_from_jsonl(kt, strlen(kt));
+    var kr2 = revocation_list_new();
+    assert_eq(crl_apply_to(kc, kr2), 1, "CRL: one entry applied");
+    assert_eq(rl_is_key_revoked(kr2, "evil_key"), 1, "CRL: the key is revoked");
+    assert_eq(crl_load_bad_count(), 1, "CRL: the line counts as bad");
+    var kraw = crl_new(1, "ca");
+    crl_add_entry(kraw, revocation_entry_new("raw_key", "sha256:abc", "r", "b"));
+    var kr3 = revocation_list_new();
+    crl_apply_to(kraw, kr3);
+    assert_eq(rl_is_key_revoked(kr3, "raw_key"), 1, "crl_apply_to: an unvetted entry's key is revoked");
+    var ksrc = revocation_list_new();
+    vec_push(load64(ksrc), revocation_entry_new("merge_key", "sha256:abc", "r", "b"));
+    var kr4 = revocation_list_new();
+    assert_eq(rl_merge(kr4, ksrc), 1, "rl_merge: the key's revocation is added");
+    assert_eq(rl_is_key_revoked(kr4, "merge_key"), 1, "rl_merge: and revokes");
+    assert_eq(rl_merge(kr4, ksrc), 0, "rl_merge: a second merge adds nothing");
+
+    test_group("VT-2: the loaders count a malformed content hash as a bad line");
+    var bad_l = "{\"key_id\":null,\"content_hash\":\"sha256:abc\",\"reason\":\"r\"}\n{\"key_id\":\"kk\",\"content_hash\":null}\n";
+    var rb = rl_from_jsonl(bad_l, strlen(bad_l));
+    assert_eq(rl_len(rb), 1, "the good line loads");
+    assert_eq(rl_load_bad_count(), 1, "the sha256: line is counted bad");
+    var up_l = "{\"key_id\":null,\"content_hash\":\"9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\"}\n";
+    var ru = rl_from_jsonl(up_l, strlen(up_l));
+    assert_eq(rl_load_bad_count(), 0, "an uppercase line is not bad");
+    assert_eq(rl_is_artifact_revoked(ru, _rh_lc), 1, "and it revokes the lowercase digest");
+    var crl_t = "{\"version\":1,\"issuer\":\"ca\",\"issued_at\":1,\"next_update\":0}\n{\"content_hash\":\"9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\"}\n{\"content_hash\":\"sha256:9f86\"}\n";
+    var cu = crl_from_jsonl(crl_t, strlen(crl_t));
+    assert(cu != 0, "CRL parses");
+    assert_eq(crl_load_bad_count(), 1, "the CRL's malformed hash line is counted bad");
+    var rcu = revocation_list_new();
+    if (cu != 0) {
+        assert_eq(crl_apply_to(cu, rcu), 1, "one entry applied");
+        assert_eq(rl_is_artifact_revoked(rcu, _rh_lc), 1, "the CRL's uppercase hash revokes the digest");
+    }
+
+    test_group("VT-2: sv_verify_artifact rejects an artifact revoked by its uppercase hash");
+    var fa = scratch_path("artifact.bin");
+    assert_eq(_rh_write(fa, "artifact body\n"), 0, "artifact written");
+    var sk[64];
+    var pk[32];
+    var kid = generate_keypair(&sk, &pk);
+    var kr = keyring_new(0);
+    keyring_add_key(kr, key_version_new(kid, hex_encode(&pk, 32)));
+    var sv = sigil_verifier_new(kr, trust_policy_new());
+    assert(sv_sign_artifact(sv, fa, &sk, kid, ARTIFACT_SYSTEM_BINARY) != 0, "artifact signed");
+    assert_eq(vresult_passed(sv_verify_artifact(sv, fa, ARTIFACT_SYSTEM_BINARY)), 1, "verifies before the revocation");
+    var fh = hash_file(fa);
+    var fhu = alloc(65);
+    var fi = 0;
+    while (fi < 64) {
+        var fc = load8(fh + fi) & 0xFF;
+        if (fc >= 97) { fc = fc - 32; }
+        store8(fhu + fi, fc);
+        fi = fi + 1;
+    }
+    store8(fhu + 64, 0);
+    assert_eq(sv_add_revocation(sv, revocation_entry_new(0, fhu, "compromised build", "ops")), SIGIL_ERR_NONE,
+      "uppercase revocation accepted");
+    assert_eq(vresult_passed(sv_verify_artifact(sv, fa, ARTIFACT_SYSTEM_BINARY)), 0,
+      "the revoked artifact no longer verifies");
+    assert_eq(sv_check_revocation(sv, 0, fh), 1, "sv_check_revocation reports it revoked");
+
+    # ============================================================
+    # POLSYS-2
+    # ============================================================
+    test_group("POLSYS-2: rl_save replaces the file, never truncates it in place");
+    var r100 = revocation_list_new();
+    var r200 = revocation_list_new();
+    var i = 0;
+    while (i < 200) {
+        if (i < 100) { rl_add(r100, revocation_entry_new(_rh_id("old_", i), 0, "r", "ops")); }
+        rl_add(r200, revocation_entry_new(_rh_id("new_", i), 0, "r", "ops"));
+        i = i + 1;
+    }
+    var rp = scratch_path("list.jsonl");
+    assert_eq(rl_save(r100, rp), SIGIL_ERR_NONE, "first save");
+    var held = file_open(rp, O_RDONLY, 0);
+    assert(held >= 0, "the saved file is held open");
+    assert_eq(rl_save(r200, rp), SIGIL_ERR_NONE, "second save");
+    var seen = _rh_read_fd(held);
+    file_close(held);
+    assert_streq(seen, rl_to_jsonl(r100), "the open file still holds the first list: the save never truncated it");
+    var back = rl_load(rp);
+    assert(back != 0, "the saved list loads");
+    if (back != 0) { assert_eq(rl_len(back), 200, "with the second list's 200 entries"); }
+    assert_eq(rl_load_bad_count(), 0, "and nothing bad");
+
+    test_group("POLSYS-2: crl_save replaces the file, never truncates it in place");
+    var c1 = crl_new(1, "ca");
+    crl_add_entry(c1, revocation_entry_new("c_one", 0, "r", "ca"));
+    var c2 = crl_new(2, "ca");
+    crl_add_entry(c2, revocation_entry_new("c_two", 0, "r", "ca"));
+    crl_add_entry(c2, revocation_entry_new("c_three", 0, "r", "ca"));
+    var cp = scratch_path("list.crl");
+    assert_eq(crl_save(c1, cp), SIGIL_ERR_NONE, "first CRL save");
+    var cheld = file_open(cp, O_RDONLY, 0);
+    assert_eq(crl_save(c2, cp), SIGIL_ERR_NONE, "second CRL save");
+    var cseen = _rh_read_fd(cheld);
+    file_close(cheld);
+    assert_streq(cseen, crl_to_jsonl(c1), "the open file still holds the first CRL");
+    var cback = crl_load(cp);
+    assert(cback != 0, "the saved CRL loads");
+    if (cback != 0) { assert_eq(vec_len(crl_entries(cback)), 2, "with the second CRL's entries"); }
+
+    # ============================================================
+    # POLSYS-7
+    # ============================================================
+    test_group("POLSYS-7: an ignored 1 MiB field leaves nothing on the bump heap");
+    var pad = 1 << 20;
+    var big = alloc(pad + 128);
+    var bp = 0;
+    var pre = "{\"key_id\":\"kpad\",\"pad\":\"";
+    memcpy(big, pre, strlen(pre));
+    bp = strlen(pre);
+    memset(big + bp, 97, pad);
+    bp = bp + pad;
+    var post = "\",\"reason\":\"r\"}\n";
+    memcpy(big + bp, post, strlen(post));
+    bp = bp + strlen(post);
+    var before = alloc_used();
+    var k = 0;
+    while (k < 5) {
+        var rr = rl_from_jsonl(big, bp);
+        assert_eq(rl_len(rr), 1, "the padded line loads");
+        k = k + 1;
+    }
+    var grown = alloc_used() - before;
+    assert(grown < 262144, "5 loads of a 1 MiB-padded line grow the bump heap by < 256 KiB");
+
+    test_group("POLSYS-7: a rejected 1 MiB line leaves nothing on the bump heap");
+    store8(big + bp - 2, 32);   # '}' -> ' ': the object never closes
+    before = alloc_used();
+    k = 0;
+    while (k < 5) {
+        var rx = rl_from_jsonl(big, bp);
+        assert_eq(rl_len(rx), 0, "the cut line is rejected");
+        k = k + 1;
+    }
+    grown = alloc_used() - before;
+    assert(grown < 262144, "5 rejections of a 1 MiB line grow the bump heap by < 256 KiB");
+
+    test_group("POLSYS-7: rl_save of 10,000 entries leaves nothing on the bump heap");
+    var r10k = revocation_list_new();
+    i = 0;
+    while (i < 10000) {
+        rl_add(r10k, revocation_entry_new(_rh_id("bulk_key_", i), 0, "bulk", "ops"));
+        i = i + 1;
+    }
+    var bulk = scratch_path("bulk.jsonl");
+    before = alloc_used();
+    assert_eq(rl_save(r10k, bulk), SIGIL_ERR_NONE, "bulk save");
+    grown = alloc_used() - before;
+    assert(grown < 65536, "rl_save grows the bump heap by < 64 KiB (was ~4x its output)");
+    var bback = rl_load(bulk);
+    assert(bback != 0, "bulk list loads");
+    if (bback != 0) { assert_eq(rl_len(bback), 10000, "all 10,000 entries"); }
+    assert_eq(rl_load_bad_count(), 0, "and nothing bad");
+
+    # ============================================================
+    # POLSYS-8
+    # ============================================================
+    test_group("POLSYS-8: malformed \\u escapes are rejected, code points are not cut to a byte");
+    assert_eq(_rh_entry("{\"key_id\":\"abc\\u12\"}"), 0, "a \\u with two digits is rejected");
+    assert_eq(_rh_entry("{\"key_id\":\"a\\u00zzb\"}"), 0, "a \\u with non-hex digits is rejected");
+    assert_eq(_rh_entry("{\"key_id\":\"a\\u0000b\"}"), 0, "\\u0000 (would cut the C string) is rejected");
+    assert_eq(_rh_entry("{\"key_id\":\"a\\ud83db\"}"), 0, "a lone high surrogate is rejected");
+    assert_eq(_rh_entry("{\"key_id\":\"a\\ude00b\"}"), 0, "a lone low surrogate is rejected");
+    assert_eq(_rh_entry("{\"key_id\":\"a\\qb\"}"), 0, "an escape JSON does not define is rejected");
+    assert_eq(_rh_entry("{\"key_id\":\"k\",\"x\":\"bad\\u12\"}"), 0, "a malformed escape in an ignored field is rejected too");
+    var ea = _rh_entry("{\"key_id\":\"\\u0041\"}");
+    assert(ea != 0, "\\u0041 loads");
+    if (ea != 0) { assert_streq(rev_key_id(ea), "A", "as A"); }
+    var el = _rh_entry("{\"key_id\":\"\\u0141BC\"}");
+    assert(el != 0, "\\u0141BC loads");
+    if (el != 0) {
+        assert(streq(rev_key_id(el), "ABC") == 0, "U+0141 is not folded onto A");
+        assert_eq(strlen(rev_key_id(el)), 4, "it is the 2-byte UTF-8 of U+0141 then BC");
+        assert_eq(load8(rev_key_id(el)) & 0xFF, 0xC5, "UTF-8 lead byte");
+        assert_eq(load8(rev_key_id(el) + 1) & 0xFF, 0x81, "UTF-8 continuation byte");
+    }
+    var es = _rh_entry("{\"key_id\":\"\\ud83d\\ude00\"}");
+    assert(es != 0, "a surrogate pair loads");
+    if (es != 0) {
+        assert_eq(strlen(rev_key_id(es)), 4, "as one 4-byte UTF-8 sequence");
+        assert_eq(load8(rev_key_id(es)) & 0xFF, 0xF0, "U+1F600 lead byte");
+        assert_eq(load8(rev_key_id(es) + 3) & 0xFF, 0x80, "U+1F600 last byte");
+    }
+    var en = _rh_entry("{\"key_id\":\"tab\\there \\\"q\\\" back\\\\slash\\/\"}");
+    assert(en != 0, "the short escapes load");
+    if (en != 0) { assert_streq(rev_key_id(en), "tab\there \"q\" back\\slash/", "and decode"); }
+    var ek = _rh_entry("{\"key\\u005fid\":\"via_escaped_name\"}");
+    assert(ek != 0, "an escaped member name loads");
+    if (ek != 0) { assert_streq(rev_key_id(ek), "via_escaped_name", "and still names key_id"); }
+    var bad_u = "{\"key_id\":\"abc\\u12\"}\n{\"key_id\":\"abc\"}\n";
+    var ru2 = rl_from_jsonl(bad_u, strlen(bad_u));
+    assert_eq(rl_len(ru2), 1, "only the well-formed line loads");
+    assert_eq(rl_load_bad_count(), 1, "the malformed one is counted bad, not loaded as abc");
+
+    # ============================================================
+    # POLSYS-12
+    # ============================================================
+    test_group("POLSYS-12: rl_merge of 8,000 distinct entries into 8,000 is not quadratic");
+    var ma = revocation_list_new();
+    var mb = revocation_list_new();
+    i = 0;
+    while (i < 8000) {
+        rl_add(ma, revocation_entry_new(_rh_id("merge_a_", i), 0, "r", "ops"));
+        rl_add(mb, revocation_entry_new(_rh_id("merge_b_", i), 0, "r", "ops"));
+        i = i + 1;
+    }
+    var t0 = clock_now_ms();
+    assert_eq(rl_merge(ma, mb), 8000, "all 8,000 merged");
+    var dt = clock_now_ms() - t0;
+    assert(dt < 1000, "in under a second (was ~4 s, quadratic)");
+    assert_eq(rl_len(ma), 16000, "16,000 entries");
+    assert_eq(rl_merge(ma, mb), 0, "a second merge adds nothing");
+    var mc = revocation_list_new();
+    rl_add(mc, revocation_entry_new("merge_a_7", _rh_uc, "r", "ops"));
+    assert_eq(rl_merge(ma, mc), 1, "same key with a hash is a different entry");
+    assert_eq(rl_merge(ma, mc), 0, "and a duplicate the second time");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

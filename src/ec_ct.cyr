@@ -1,12 +1,24 @@
 # ec_ct.cyr — constant-time NIST P-256 / P-384 arithmetic for SECRET scalars (3.13.8)
 #
+# Include-guard marker (3.14.1): src/ecdsa_p256.cyr pulls this module (and ecdsa_p384.cyr,
+# which it needs) in through an `#ifndef`-guarded include, so a single-file consumer of the
+# verify module links. The dist bundles already inline this module, and distlib strips the
+# `include "src/..."` line from the fold; the marker keeps the guarded include from firing
+# wherever this file has already been read. Same pattern as mul64.cyr / sha_ni.cyr.
+#define _SIGIL_EC_CT_INCLUDED
+#
 # WHAT RUNS HERE
 #   Every elliptic-curve computation in sigil that involves a SECRET scalar: ECDH key
 #   generation and shared-secret derivation (src/ecdh.cyr), and ECDSA signing's nonce
 #   point k·G together with its mod-n arithmetic s = k^-1·(e + r·d) (src/ecdsa_sign.cyr).
 #   `pt_scalarmul_secret` / `pt384_scalarmul_secret` are routed here as well.
-#   Verification consumes only public data and stays on the fast, non-constant-time code in
-#   ecdsa_p256.cyr / ecdsa_p384.cyr; nothing in this file is on the verify path.
+#   Verification consumes only public data. Its point formulas, tables and branches stay in
+#   ecdsa_p256.cyr / ecdsa_p384.cyr, but since 3.14.1 it borrows this file's FIELD operations
+#   (_ect_add / _ect_sub / _ect_mul / _ect_inv and the Montgomery conversions, on the contexts
+#   below): the P-256 verify runs its point arithmetic in Montgomery form on them, and both
+#   verifies take s^-1 mod n from _ect_inv. Running constant-time code on public data is
+#   harmless; the reverse never happens: nothing here calls the variable-time verify code
+#   with a secret.
 #
 # WHY A SEPARATE ENGINE
 #   The verify-side arithmetic (fp_p256_* / fp_p384_*, u256_* / u384_*, pt_add / pt_double)
@@ -49,7 +61,10 @@
 # THREADS
 #   Working state is per-call stack storage (array locals are per-thread since cyrius 6.3.15;
 #   CLAUDE.md quirk #1, revised). The only globals are the four field contexts and the curve
-#   constants, built once through `_sigil_once_*` and read-only afterwards. The public point's
+#   constants, built once through `_sigil_once_*` and read-only afterwards. Their storage is
+#   allocated BEFORE the once-claim and checked (3.14.1): a refused allocation makes the init
+#   return -1 with nothing claimed, so no half-built context is ever published and every entry
+#   point reports the failure instead of storing through address 0. The public point's
 #   affine form comes from `pt_to_affine` / `pt384_to_affine`, which keep their scratch on the
 #   stack too since 3.14.0. (3.13.14 to 3.13.15 ran them in a crypto-lane scope: with every lane
 #   in use they answered "infinity", and `pt_scalarmul_secret` / `pt384_scalarmul_secret` then
@@ -90,10 +105,10 @@ var _ect384_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 var _ecs256_inited = 0;
 var _ecs384_inited = 0;
 
-# Builds a field context for the odd modulus `m` (nl LE limbs; top bit set, which holds for
-# p256, n256, p384 and n384). Init-time only, public data. Returns the 272-byte block.
-fn _ect_ctx_new(m, nl): i64 {
-    var c = alloc(272);
+# Fills the 272-byte field context at `c` for the odd modulus `m` (nl LE limbs; top bit set,
+# which holds for p256, n256, p384 and n384). Init-time only, public data; the caller owns the
+# storage (3.14.1: it was an unchecked alloc here). Returns c.
+fn _ect_ctx_init(c, m, nl): i64 {
     memset(c, 0, 272);
     store64(c, nl);
     memcpy(c + 16, m, nl * 8);
@@ -710,10 +725,13 @@ fn _ect_reduce_once(r, a, m, nl): i64 {
 # public size, so the branch is public. Stores are 8 bytes wide (the byte-loop memset made a
 # 160 KB burn cost a measurable share of a signature). Returns 0.
 #
-# The caller must NOT itself hold a `secret var`: the compiler's epilogue for one spills live
-# registers into the 64 bytes below the frame AFTER its own wipe (cyrius EDEFER_SAVE), so the
-# burn would run before the spill. Keep the secret work in a callee and burn from a plain
-# wrapper. CHANGELOG [3.13.8].
+# Convention: the caller does not itself hold a `secret var`; the secret work sits in a callee
+# and a plain wrapper burns after it returns. The reason it was introduced is historical: under
+# cyrius 6.6.9 a `secret var` epilogue spilled live registers into the 64 bytes below the frame
+# AFTER its own wipe (EDEFER_SAVE), so a burn in the same function ran before the spill.
+# cyrius 6.6.15 zeroes that area, and sigil 3.13.11 lifted the quirk (CLAUDE.md quirk #10,
+# architecture note 005); the wrapper shape is kept so every burn still runs last, after
+# everything the call tree wrote. CHANGELOG [3.13.8].
 fn _ect_burn_stack(n): i64 {
     var pad[16384];
     var m = n;
@@ -732,17 +750,23 @@ fn _ect_burn_stack(n): i64 {
 # Curve set-up (once, race-free) — public constants only
 # ----------------------------------------------------------------
 
-# Builds the P-256 contexts: field and scalar Montgomery contexts, b and G in Montgomery form.
-# Race-free first use (_sigil_once_*). Returns 0.
+# Builds the P-256 contexts: field and scalar Montgomery contexts, b and G in Montgomery form,
+# in one block (2 x 272 + 32 + 96 B). Race-free first use (_sigil_once_*). The block is
+# allocated and checked BEFORE the claim, so a refusal returns -1 with nothing claimed or
+# published (3.14.1; the allocations were unchecked, and a refusal stored through address 0
+# inside the claim). A thread that loses the claim abandons its 672 B, once. Returns 0, or -1
+# when an allocation was refused.
 fn _ect256_init(): i64 {
     if (atomic_load(&_ect256_inited) == 2) { return _sigil_once_acquired(); }
+    if (_p256_init() != 0) { return 0 - 1; }
+    var blk = alloc(672);
+    if (blk == 0) { return 0 - 1; }
     if (_sigil_once_claim(&_ect256_inited) == 0) { return 0; }
-    _p256_init();
-    _ect_fp256 = _ect_ctx_new(_p256_p, 4);
-    _ect_fn256 = _ect_ctx_new(_p256_n, 4);
-    _ect_b256 = alloc(32);
+    _ect_fp256 = _ect_ctx_init(blk, _p256_p, 4);
+    _ect_fn256 = _ect_ctx_init(blk + 272, _p256_n, 4);
+    _ect_b256 = blk + 544;
     _ect_to_mont(_ect_b256, _p256_b, _ect_fp256);
-    _ect_g256 = alloc(96);
+    _ect_g256 = blk + 576;
     _ect_to_mont(_ect_g256, _p256_gx, _ect_fp256);
     _ect_to_mont(_ect_g256 + 32, _p256_gy, _ect_fp256);
     memcpy(_ect_g256 + 64, _ect_fp256 + 144, 32);
@@ -751,16 +775,20 @@ fn _ect256_init(): i64 {
     return 0;
 }
 
-# Builds the P-384 contexts (the P-256 init's twin at six limbs). Returns 0.
+# Builds the P-384 contexts (the P-256 init's twin at six limbs, one 2 x 272 + 48 + 144 B
+# block allocated and checked before the claim). Returns 0, or -1 when an allocation was
+# refused.
 fn _ect384_init(): i64 {
     if (atomic_load(&_ect384_inited) == 2) { return _sigil_once_acquired(); }
+    if (_p384_init() != 0) { return 0 - 1; }
+    var blk = alloc(736);
+    if (blk == 0) { return 0 - 1; }
     if (_sigil_once_claim(&_ect384_inited) == 0) { return 0; }
-    _p384_init();
-    _ect_fp384 = _ect_ctx_new(_p384_p, 6);
-    _ect_fn384 = _ect_ctx_new(_p384_n, 6);
-    _ect_b384 = alloc(48);
+    _ect_fp384 = _ect_ctx_init(blk, _p384_p, 6);
+    _ect_fn384 = _ect_ctx_init(blk + 272, _p384_n, 6);
+    _ect_b384 = blk + 544;
     _ect_to_mont(_ect_b384, _p384_b, _ect_fp384);
-    _ect_g384 = alloc(144);
+    _ect_g384 = blk + 592;
     _ect_to_mont(_ect_g384, _p384_gx, _ect_fp384);
     _ect_to_mont(_ect_g384 + 48, _p384_gy, _ect_fp384);
     memcpy(_ect_g384 + 96, _ect_fp384 + 144, 48);
@@ -774,54 +802,77 @@ fn _ect384_init(): i64 {
 # ----------------------------------------------------------------
 
 # out = k·P for a SECRET 256-bit scalar k (four LE limbs; any value, k >= n gives
-# (k mod n)·P) and a PUBLIC point P (96-byte Jacobian, ordinary form — the generator or a
-# peer's key). Constant-time in k: the work runs on the engine above. out is written in
-# Jacobian form with Z = 1, i.e. the affine point, or as the point at infinity (all zero)
-# when k·P = O, so no further field operation on a secret-derived Z is needed. 3.13.8: until
-# then this was a Montgomery ladder over the variable-time verify arithmetic.
+# (k mod n)·P) and a PUBLIC point P (96-byte Jacobian, ordinary form — the generator, or a
+# peer's key, which this function validates). Constant-time in k: the work runs on the engine
+# above. out is written in Jacobian form with Z = 1, i.e. the affine point, so no further
+# field operation on a secret-derived Z is needed. Returns 0, or -1 with out the point at
+# infinity (all zero) when P is the identity, P is not on the curve, k·P is the identity
+# (k ≡ 0 mod n), or the engine's init was refused memory. Callers MUST treat -1 / an infinity
+# output as failure. For Diffie-Hellman over encoded keys use ecdh_p256_shared, which also
+# checks the key's encoding and the scalar's range. 3.13.8: until then this was a Montgomery
+# ladder over the variable-time verify arithmetic; 3.14.1: P is checked against the curve
+# (it was not, so an off-curve P ran the secret scalar outside the prime-order group) and
+# the refusals return -1 (they returned 0).
 fn pt_scalarmul_secret(out, k, P): i64 {
-    _ect256_init();
+    if (_ect256_init() != 0) {
+        pt_set_infinity(out);
+        return 0 - 1;
+    }
     var Q[96];
     var R[96];
     var ax[32];
     var ay[32];
-    if (pt_to_affine(&ax, &ay, P) == 0) {          # P is public: a plain branch
+    if (pt_to_affine(&ax, &ay, P) == 0) {          # P is public: plain branches
         pt_set_infinity(out);
-        return 0;
+        return 0 - 1;
     }
     _ect_to_mont(&Q, &ax, _ect_fp256);
     _ect_to_mont(&Q + 32, &ay, _ect_fp256);
     memcpy(&Q + 64, _ect_fp256 + 144, 32);
+    if (_ect_on_curve(&Q, &Q + 32, _ect_fp256, _ect_b256) == 0) {
+        pt_set_infinity(out);
+        return 0 - 1;
+    }
     _ect_smul(&R, k, &Q, _ect_fp256, _ect_b256);
     var ok = _ect_affine(out, out + 32, &R, _ect_fp256);
     memset(out + 64, 0, 32);
     store64(out + 64, ok);                         # Z = 1, or 0 (with x = y = 0) at infinity
     memset(&R, 0, 96);
     _ect_burn_stack(8192);
-    return 0;
+    return ok - 1;                                 # 0, or -1 at infinity: no branch on ok
 }
 
 # out = k·P for a SECRET 384-bit scalar k (six LE limbs) and a PUBLIC point P (144-byte
 # Jacobian, ordinary form): the P-384 twin of pt_scalarmul_secret, constant-time in k, out in
-# Jacobian form with Z = 1, or the point at infinity (all zero). 3.13.8.
+# Jacobian form with Z = 1. Returns 0, or -1 with out the point at infinity (all zero) for an
+# identity or off-curve P, an identity result, or a refused init; callers MUST treat -1 as
+# failure (ecdh_p384_shared is the DH entry point). 3.13.8; P validated and the refusals
+# made -1 at 3.14.1.
 fn pt384_scalarmul_secret(out, k, P): i64 {
-    _ect384_init();
+    if (_ect384_init() != 0) {
+        pt384_set_infinity(out);
+        return 0 - 1;
+    }
     var Q[144];
     var R[144];
     var ax[48];
     var ay[48];
-    if (pt384_to_affine(&ax, &ay, P) == 0) {       # P is public: a plain branch
+    if (pt384_to_affine(&ax, &ay, P) == 0) {       # P is public: plain branches
         pt384_set_infinity(out);
-        return 0;
+        return 0 - 1;
     }
     _ect_to_mont(&Q, &ax, _ect_fp384);
     _ect_to_mont(&Q + 48, &ay, _ect_fp384);
     memcpy(&Q + 96, _ect_fp384 + 144, 48);
+    if (_ect_on_curve(&Q, &Q + 48, _ect_fp384, _ect_b384) == 0) {
+        pt384_set_infinity(out);
+        return 0 - 1;
+    }
     _ect_smul(&R, k, &Q, _ect_fp384, _ect_b384);
     var ok = _ect_affine(out, out + 48, &R, _ect_fp384);
     memset(out + 96, 0, 48);
     store64(out + 96, ok);
     memset(&R, 0, 144);
     _ect_burn_stack(8192);
-    return 0;
+    return ok - 1;
 }

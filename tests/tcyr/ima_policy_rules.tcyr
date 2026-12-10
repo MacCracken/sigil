@@ -9,6 +9,12 @@
 #     off for every exec.
 # obj_type is now an SELinux type identifier ([A-Za-z0-9_.-], 1..255 bytes), and the line and
 # policy buffers are sized from what they hold rather than a fixed 512 per rule.
+#
+# 3.14.1 (audit OSI-9): fsuuid took only 32 bare hex digits, which the kernel's uuid_parse
+# refuses — and one refused line throws away the whole policy write. The canonical 36-character
+# 8-4-4-4-12 form is accepted and rendered; 32 hex digits are rendered with the dashes added.
+# 3.14.1 (audit OSI-10): an unknown action or target rendered as "measure" / "FILE_CHECK", and a
+# uid or fowner below -1 was dropped from the line — each makes a dont_* rule broader.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -28,10 +34,13 @@ include "lib/process.cyr"
 include "lib/slice.cyr"
 include "lib/sys.cyr"
 
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
 include "src/error.cyr"
 include "src/sys_error.cyr"
 include "src/sys_util.cyr"
 include "src/ima_core.cyr"
+include "src/sha256.cyr"   # ima_core's binary-log and xattr checks hash with it (3.14.1)
 
 fn rule_with_obj_type(ot): i64 {
     var r = ima_rule_new(IMA_MEASURE, IMA_FILE_CHECK);
@@ -41,6 +50,23 @@ fn rule_with_obj_type(ot): i64 {
 
 fn obj_type_rejected(ot): i64 {
     var t, v = ima_rule_validate(rule_with_obj_type(ot));
+    return is_err_result(t);
+}
+
+fn rule_rejected(r): i64 {
+    var t, v = ima_rule_validate(r);
+    return is_err_result(t);
+}
+
+fn fsuuid_rule(u): i64 {
+    var r = ima_rule_new(IMA_DONT_MEASURE, IMA_FILE_CHECK);
+    ima_rule_set_fsuuid(r, u);
+    return r;
+}
+
+# 1 if rendering `r` fails, else 0.
+fn render_fails(r): i64 {
+    var t, v = ima_rule_to_policy_line(r);
     return is_err_result(t);
 }
 
@@ -81,16 +107,83 @@ fn main() {
 
     test_group("rendered line fits every legal field combination");
     var r = rule_with_obj_type(run_of(255));
-    ima_rule_set_uid(r, 0 - 9223372036854775807 - 1);
-    ima_rule_set_fowner(r, 9223372036854775807);
+    ima_rule_set_action(r, IMA_DONT_APPRAISE);
+    ima_rule_set_target(r, IMA_FIRMWARE_CHECK);
+    ima_rule_set_uid(r, 4294967294);
+    ima_rule_set_fowner(r, 4294967294);
     ima_rule_set_fsuuid(r, "0123456789abcdef0123456789abcdef");
     ima_rule_set_mask(r, "MAY_APPEND");
     var bt, big = ima_rule_to_policy_line(r);
     assert_eq(is_err_result(bt), 0, "maximal legal rule renders");
     if (is_err_result(bt) == 0) {
-        assert(strlen(big) > 300, "and carries every clause");
+        assert_eq(strlen(big), 391, "391 bytes, the bound the renderer documents");
         assert_eq(load8(big + strlen(big)), 0, "NUL-terminated");
     }
+
+    # ============================================================
+    # OSI-9: fsuuid in the form the kernel's uuid_parse accepts
+    # ============================================================
+    test_group("fsuuid: the canonical dashed UUID");
+    var dashed = "8bcbe394-4f13-4144-be8e-5aa9ea2ce2f6";
+    assert_eq(rule_rejected(fsuuid_rule(dashed)), 0, "8-4-4-4-12 is accepted");
+    var ut, ul = ima_rule_to_policy_line(fsuuid_rule(dashed));
+    assert_eq(is_err_result(ut), 0, "and renders");
+    if (is_err_result(ut) == 0) {
+        assert_eq(streq(ul, "dont_measure func=FILE_CHECK fsuuid=8bcbe394-4f13-4144-be8e-5aa9ea2ce2f6"), 1,
+          "as fsuuid=<the canonical UUID>");
+    }
+    var vt, vl = ima_rule_to_policy_line(fsuuid_rule("8bcbe3944f134144be8e5aa9ea2ce2f6"));
+    assert_eq(is_err_result(vt), 0, "32 hex digits still validate");
+    if (is_err_result(vt) == 0) {
+        assert_eq(streq(vl, "dont_measure func=FILE_CHECK fsuuid=8bcbe394-4f13-4144-be8e-5aa9ea2ce2f6"), 1,
+          "and render WITH the dashes (the kernel refuses the bare form)");
+    }
+    assert_eq(rule_rejected(fsuuid_rule("8BCBE394-4F13-4144-BE8E-5AA9EA2CE2F6")), 0, "uppercase hex accepted");
+    assert_eq(rule_rejected(fsuuid_rule("8bcbe3944-f13-4144-be8e-5aa9ea2ce2f6")), 1, "a dash out of place is refused");
+    assert_eq(rule_rejected(fsuuid_rule("8bcbe394-4f13-4144-be8e-5aa9ea2ce2fg")), 1, "a non-hex digit is refused");
+    assert_eq(rule_rejected(fsuuid_rule("8bcbe394-4f13-4144-be8e-5aa9ea2ce2f")), 1, "35 characters are refused");
+    assert_eq(rule_rejected(fsuuid_rule("8bcbe394-4f13-4144-be8e-5aa9ea2ce2f6\n")), 1, "a newline is refused");
+    assert_eq(rule_rejected(fsuuid_rule("8bcbe394\n4f13-4144-be8e-5aa9ea2ce2f6")), 1, "a newline at a dash is refused");
+    assert_eq(rule_rejected(fsuuid_rule("")), 1, "an empty fsuuid is refused");
+
+    # ============================================================
+    # OSI-10: action, target, uid and fowner are range-checked
+    # ============================================================
+    test_group("action / target / uid / fowner ranges");
+    assert_eq(rule_rejected(ima_rule_new(IMA_DONT_MEASURE, 99)), 1, "an unknown target is refused");
+    assert_eq(render_fails(ima_rule_new(IMA_DONT_MEASURE, 99)), 1,
+      "and does not render (it rendered as func=FILE_CHECK)");
+    assert_eq(rule_rejected(ima_rule_new(IMA_DONT_MEASURE, 0 - 1)), 1, "a negative target is refused");
+    assert_eq(rule_rejected(ima_rule_new(6, IMA_BPRM_CHECK)), 1, "an unknown action is refused");
+    assert_eq(render_fails(ima_rule_new(6, IMA_BPRM_CHECK)), 1, "and does not render (it rendered as measure)");
+    assert_eq(rule_rejected(ima_rule_new(IMA_DONT_APPRAISE, IMA_POLICY_CHECK)), 0,
+      "the last action and target are legal");
+    assert_eq(ima_action_str(6), 0, "ima_action_str: 0 for an unknown code");
+    assert_eq(ima_target_str(6), 0, "ima_target_str: 0 for an unknown code");
+    assert_eq(streq(ima_target_str(IMA_POLICY_CHECK), "POLICY_CHECK"), 1, "known codes still render");
+    var ru = ima_rule_new(IMA_DONT_MEASURE, IMA_BPRM_CHECK);
+    ima_rule_set_uid(ru, 0 - 2);
+    assert_eq(rule_rejected(ru), 1, "uid -2 is refused (it was silently dropped)");
+    ima_rule_set_uid(ru, 4294967295);
+    assert_eq(rule_rejected(ru), 1, "uid 4294967295 ((uid_t)-1) is refused");
+    ima_rule_set_uid(ru, 0);
+    assert_eq(rule_rejected(ru), 0, "uid 0 is legal");
+    var lt2, ll2 = ima_rule_to_policy_line(ru);
+    if (is_err_result(lt2) == 0) {
+        assert_eq(streq(ll2, "dont_measure func=BPRM_CHECK uid=0"), 1, "and renders");
+    }
+    ima_rule_set_uid(ru, 0 - 1);
+    ima_rule_set_fowner(ru, 0 - 2);
+    assert_eq(rule_rejected(ru), 1, "fowner -2 is refused");
+    ima_rule_set_fowner(ru, 4294967296);
+    assert_eq(rule_rejected(ru), 1, "fowner past 32 bits is refused");
+    ima_rule_set_fowner(ru, 0 - 1);
+    assert_eq(rule_rejected(ru), 0, "-1 (not set) is legal for both");
+    var policy = vec_new();
+    vec_push(policy, ima_rule_new(IMA_MEASURE, IMA_BPRM_CHECK));
+    vec_push(policy, ima_rule_new(IMA_DONT_MEASURE, 42));
+    var wt, wv = ima_write_policy(policy);
+    assert_eq(is_err_result(wt), 1, "ima_write_policy refuses a policy holding a bad rule, before any write");
 
     # 3.14.0: ima_status_to_json is hand-written (the derive pulled lib/bayan.cyr in); these are
     # the bytes `#derive(Serialize)` wrote, captured from it under cyrius 6.7.18.
@@ -99,11 +192,13 @@ fn main() {
     var sb = str_builder_new();
     ima_status_to_json(st, sb);
     var js = str_builder_build(sb);
-    assert_eq(str_eq_cstr(js, "{\"active\":1,\"measurement_count\":1234567,\"policy_loaded\":0}"), 1, "active, count, no custom policy");
+    assert_eq(str_eq_cstr(js, "{\"active\":1,\"measurement_count\":1234567,\"policy_loaded\":0}"), 1,
+      "active, count, no custom policy");
     var st2 = ima_status_new(0, 0 - 5, 1);
     var sb2 = str_builder_new();
     ima_status_to_json(st2, sb2);
-    assert_eq(str_eq_cstr(str_builder_build(sb2), "{\"active\":0,\"measurement_count\":-5,\"policy_loaded\":1}"), 1, "a negative count and a policy");
+    assert_eq(str_eq_cstr(str_builder_build(sb2), "{\"active\":0,\"measurement_count\":-5,\"policy_loaded\":1}"), 1,
+      "a negative count and a policy");
 
     return assert_summary();
 }

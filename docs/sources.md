@@ -194,6 +194,9 @@ their specs inline; this file is the cross-module overview.
 - **NIST CAVP GCMVS** — test vector format for AES-GCM
   validation.
   - https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/cavp-testing-block-cipher-modes
+- **S. Gueron, M. Kounavis, "Intel Carry-Less Multiplication Instruction and its Usage for
+  Computing the GCM Mode"**, rev. 2.02 — the PCLMULQDQ GHASH (3.14.1). Length limits: SP 800-38D
+  §5.2.1.1; for ChaCha20-Poly1305, RFC 8439 §2.8.
 
 ### AES-NI hardware dispatch — `src/aes_ni.cyr`
 
@@ -386,10 +389,14 @@ their specs inline; this file is the cross-module overview.
   RSA PKCS#1 v1.5 SHA-256 / SHA-384 against an RSA issuer (3.6.5 —
   real AMD ARK/ASK links are RSA-4096 + SHA-384); Ed25519 (3.7.9).
   Standalone RSA verify lives in `rsa.cyr` (3.6.2).
-- Scope cuts deliberately taken: no policy mapping; no name
-  constraints; no CRL fetching. The root is a trust anchor — its
+- Scope cuts deliberately taken: no policy mapping (name
+  constraints came in 3.13.14); no CRL fetching. The root is a trust anchor — its
   self-signature and basicConstraints are not re-checked; trust
   establishment belongs to sigil's caller.
+- **RFC 4055 §3.1** (RSASSA-PSS-params and its defaults), **X.690 §10.1** (DER minimal lengths),
+  **RFC 5280 §4.2** (one instance per extension), **§4.2.1.10** (nameConstraints) and **§6.1.4(n)**
+  (keyCertSign), and the **CA/B Forum Baseline Requirements §7.1.3.2** (the RSASSA-PSS
+  AlgorithmIdentifier encodings) — 3.14.1.
 
 ### PEM decoder — `src/pem.cyr`
 
@@ -419,6 +426,9 @@ their specs inline; this file is the cross-module overview.
   (P-256), TDX 1.5+ corresponds to att_key_type=3 (P-384).
 - **Intel TDX Quoting Library Specification** — the TD_QUOTE_BODY
   layout (584 bytes, MRTD / MRSEAM / RTMR0..3 / report_data).
+- **Intel PCS QE Identity v4** (api.trustedservices.intel.com, `sgx|tdx/certification/v4/qe/identity`, read
+  2026-12-10) and Intel DCAP 1.16 QVL `QuoteConstants.h` — the quoting-enclave vendor, MRSIGNER and
+  ISVPRODID that `sgx_` / `tdx_quote_verify_full` require, and certification data type 6 (3.14.1).
 
 ### AMD SEV-SNP attestation report — `src/sev_snp.cyr`
 
@@ -427,6 +437,8 @@ their specs inline; this file is the cross-module overview.
   report structure, signature encoding (LE-padded r/s in 72-byte
   slots), and VCEK chain shape.
   - https://www.amd.com/system/files/TechDocs/56860.pdf
+- **google/go-sev-guest** `kds/kds.go` — the VCEK's AMD extension OIDs (SPLs, hwID) that
+  `snp_report_matches_vcek` reads (3.14.1).
 
 ### SGX sealing — `src/seal.cyr`
 

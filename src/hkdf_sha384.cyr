@@ -20,8 +20,12 @@
 #
 # Security hygiene mirrors `src/hkdf.cyr`:
 #   - The PRK is zeroized before return in the combined helper.
-#   - Every HMAC intermediate (T(i-1) / T(i)) is `secret var`,
-#     zeroed on scope exit.
+#   - T(i-1) / T(i) are per-call stack arrays, explicitly wiped before
+#     return (not `secret var`, whatever this header said through 3.14.0).
+#     The HMAC is `_hmac_sha384_seg3` (src/hmac_sha384.cyr), the one
+#     HMAC-SHA384 body, which wipes its K' / ipad / opad, inner hash and
+#     SHA-384 context — whose final state is T(i). Through 3.14.0 HKDF-SHA384
+#     ran its own copy that left those last two in dead stack.
 #   - No branch on secret data: the loop count derives from out_len,
 #     which is public.
 #
@@ -37,7 +41,7 @@
 # ikm       : pointer to input keying material
 # ikm_len   : length of IKM in bytes
 # prk_out48 : caller-provided 48-byte output buffer; receives the PRK
-# Returns 0 on success, non-zero on input-validation failure.
+# Returns 0 on success, -1 on a negative length.
 fn hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk_out48): i64 {
     if (salt_len < 0) { return (0 - 1); }
     if (ikm_len < 0) { return (0 - 1); }
@@ -46,13 +50,11 @@ fn hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk_out48): i64 {
     if (salt_len == 0) {
         # A per-call stack array (3.14.0; per crypto lane from 3.9.6).
         var zero_salt384[48];   var zsb = &zero_salt384;
-        memset(zsb, 0, 48);
-        hmac_sha384(zsb, 48, ikm, ikm_len, prk_out48);
-        return 0;
+        _sigil_wipe64(zsb, 48);
+        return hmac_sha384(zsb, 48, ikm, ikm_len, prk_out48);
     }
 
-    hmac_sha384(salt, salt_len, ikm, ikm_len, prk_out48);
-    return 0;
+    return hmac_sha384(salt, salt_len, ikm, ikm_len, prk_out48);
 }
 
 # ================================================================
@@ -70,49 +72,6 @@ fn hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk_out48): i64 {
 #  -1   on negative-length input
 #  -2   on out_len > 255*48 (RFC 5869 §2.3 cap)
 
-# HMAC-SHA384 over the concatenation s1 || s2 || s3 (any segment may be
-# empty — pass len 0). Writes the 48-byte MAC to `out`. Thread-safe
-# (3.9.6; per-call stack scratch since 3.14.0): the SHA-384 analogue of `_hkdf_hmac_seg3`. Lets
-# hkdf_expand_sha384 compute T(i) = HMAC(PRK, T(i-1) || info || counter)
-# WITHOUT the pre-3.9.6 process-global `fl_alloc`'d concat scratch
-# (`_hkdf384_scratch`) that raced + crashed under concurrent
-# TLS_AES_256_GCM_SHA384 handshakes. Block B = 128, digest L = 48.
-fn _hkdf384_hmac_seg3(key, key_len, s1, l1, s2, l2, s3, l3, out): i64 {
-    var kprime384[128];     var kprime384b = &kprime384;
-    var ipad384[128];       var ipad384b = &ipad384;
-    var opad384[128];       var opad384b = &opad384;
-    var inner_hash384[48]; var inner_hash384b = &inner_hash384;
-    var hctx[208];         var hctxb = &hctx;   # (reused)
-
-    memset(kprime384b, 0, 128);
-    if (key_len > 128) {
-        sha384(key, key_len, kprime384b);
-    } else {
-        memcpy(kprime384b, key, key_len);
-    }
-
-    var i = 0;
-    while (i < 128) { store8(ipad384b + i, (load8(kprime384b + i) & 0xFF) ^ 0x36); i = i + 1; }
-    sha384_init_into(hctxb);
-    sha384_update(hctxb, ipad384b, 128);
-    if (l1 > 0) { sha384_update(hctxb, s1, l1); }
-    if (l2 > 0) { sha384_update(hctxb, s2, l2); }
-    if (l3 > 0) { sha384_update(hctxb, s3, l3); }
-    sha384_finalize(hctxb, inner_hash384b);
-
-    i = 0;
-    while (i < 128) { store8(opad384b + i, (load8(kprime384b + i) & 0xFF) ^ 0x5c); i = i + 1; }
-    sha384_init_into(hctxb);
-    sha384_update(hctxb, opad384b, 128);
-    sha384_update(hctxb, inner_hash384b, 48);
-    sha384_finalize(hctxb, out);
-
-    memset(kprime384b, 0, 128);
-    memset(ipad384b, 0, 128);
-    memset(opad384b, 0, 128);
-    return 0;
-}
-
 # Expands `prk` into `out_len` bytes of output keying material bound to
 # `info` (RFC 5869 §2.3). Returns 0 on success, -1 on negative-length
 # input, -2 when out_len exceeds the 255*48 = 12240-byte HashLen cap.
@@ -128,11 +87,12 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
     # Per-call stack round state (3.14.0; per crypto lane 3.9.6 to 3.13.x).
     # t384_prev/t384_current are HMAC outputs (key material per RFC 5869),
     # wiped on return; cbuf holds the 1-byte round counter. The HMAC input
-    # is streamed via `_hkdf384_hmac_seg3`.
+    # T(i-1) || info || counter is streamed through `_hmac_sha384_seg3`
+    # (src/hmac_sha384.cyr).
     var t384_prev[48];    var t384_prevb = &t384_prev;
     var t384_current[48]; var t384_currb = &t384_current;
     var cbuf[8];           var cbufb = &cbuf;   # the 1-byte counter
-    memset(t384_prevb, 0, 48);
+    _sigil_wipe64(t384_prevb, 48);
 
     var produced = 0;
     var counter = 1;   # RFC 5869: i starts at 1
@@ -143,7 +103,7 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
         # (counter==1): T(0) is empty, so feed segment 1 with length 0.
         var l_prev = 48;
         if (counter == 1) { l_prev = 0; }
-        _hkdf384_hmac_seg3(prk, prk_len, t384_prevb, l_prev, info, info_len, cbufb, 1, t384_currb);
+        _hmac_sha384_seg3(prk, prk_len, t384_prevb, l_prev, info, info_len, cbufb, 1, t384_currb);
 
         # Copy min(48, out_len - produced) bytes into the output.
         var take = 48;
@@ -157,8 +117,8 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
     }
 
     # Secret zeroization, explicit on return.
-    memset(t384_prevb, 0, 48);
-    memset(t384_currb, 0, 48);
+    _sigil_wipe64(t384_prevb, 48);
+    _sigil_wipe64(t384_currb, 48);
     return 0;
 }
 
@@ -166,8 +126,8 @@ fn hkdf_expand_sha384(prk, prk_len, info, info_len, out, out_len): i64 {
 # hkdf_sha384 — extract + expand convenience wrapper
 # ================================================================
 # One-shot HKDF-SHA384. Derives out_len bytes of OKM from
-# (salt, IKM, info). The intermediate 48-byte PRK is a `secret var`,
-# used and zeroized on every return path — callers never see it.
+# (salt, IKM, info). The intermediate 48-byte PRK is a per-call stack
+# array, explicitly wiped on every return path — callers never see it.
 #
 # Returns:
 #   0   on success
@@ -178,8 +138,8 @@ fn hkdf_sha384(salt, salt_len, ikm, ikm_len, info, info_len, out, out_len): i64 
     # return path, including the extract-error path.
     var prk384[48];   var prk384b = &prk384;
     var rc1 = hkdf_extract_sha384(salt, salt_len, ikm, ikm_len, prk384b);
-    if (rc1 != 0) { memset(prk384b, 0, 48); return rc1; }
+    if (rc1 != 0) { _sigil_wipe64(prk384b, 48); return rc1; }
     var rc2 = hkdf_expand_sha384(prk384b, 48, info, info_len, out, out_len);
-    memset(prk384b, 0, 48);
+    _sigil_wipe64(prk384b, 48);
     return rc2;
 }

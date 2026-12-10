@@ -17,9 +17,9 @@
 # real entry point is `argon2id_into`, which takes the arena from the caller and
 # touches no allocator — safe to call concurrently (all other working state is
 # per-call stack scratch). `argon2id` is a convenience wrapper that fl_alloc/fl_frees
-# the arena; `fl_alloc` is not thread-safe (quirk #7), so concurrent callers
-# should use `argon2id_into` with their own buffer (size it with
-# `argon2_mem_bytes`).
+# the arena (an mmap per call at these sizes; fl_alloc is thread-safe since cyrius
+# 6.5.19, CLAUDE.md quirk #7). Callers that own their memory use `argon2id_into`
+# with their own buffer, sized with `argon2_mem_bytes`.
 #
 # ⚠ 3.12.10 — `argon2_mem_bytes` GREW by `_ARGON2_SCR_LANE` (5,504 bytes). The
 # per-call working lane now lives on the tail of the caller's arena instead of
@@ -28,12 +28,18 @@
 # buffer by hand rather than through `argon2_mem_bytes` is now 5,504 bytes
 # short — the whole reason the sizing function exists.
 #
-# ⚠ `argon2id`/`argon2i`/`argon2d` remain UNSAFE FOR PID 1, and not only for
-# thread-safety. `fl_alloc`'s large path stores through the raw `_fl_mmap`
-# return without checking it (freelist.cyr:404-406), and that return is a small
-# negative errno on failure — so on exhaustion it faults instead of returning
-# the 0 that the `if (mem == 0)` guard below expects. Use `argon2id_into` with
-# an arena from `alloc()`, which checks its mmap and returns 0.
+# `argon2id`/`argon2i`/`argon2d` on exhaustion: at the 6.7.18 pin fl_alloc's large
+# path checks its mmap (`if (blk <= 0) { return 0; }`, lib/freelist.cyr), so a
+# refused arena comes back as 0 and the `if (mem == 0)` guard below returns
+# SIGIL_ERR_CRYPTO. Through cyrius 6.6.x it stored through the raw negative errno
+# and faulted, which is why this header used to call the allocating wrappers unsafe
+# for PID 1; that no longer holds.
+#
+# BOUNDS — RFC 9106 §3.1 caps m, t, T and every input length at 2^32 - 1, and H0
+# encodes each as LE32. argon2_hash_into and the allocating wrappers enforce all
+# of them (3.14.1): through 3.14.0 only the m floor was checked, so at m = 2^54
+# `m' * 1024` wrapped, argon2_mem_bytes returned the 5,504-byte lane alone, and the
+# fill wrote password-derived blocks across the heap past that arena.
 #
 # COST — the memory cost is real: one m=19456 hash allocates and touches ~19 MiB.
 # That is the point (it is what makes GPU cracking expensive), but a login
@@ -46,10 +52,10 @@ enum Argon2Type {
     ARGON2_TYPE_ID = 2;
 }
 
-var ARGON2_VERSION_13 = 0x13;    # v1.3 — the current version (RFC 9106)
-var ARGON2_BLOCK_SIZE = 1024;    # bytes per block
-var ARGON2_SYNC_POINTS = 4;      # slices per lane per pass
-var ARGON2_ADDRESSES_IN_BLOCK = 128;   # 1024/8 pseudo-random values per address block
+const ARGON2_VERSION_13 = 0x13;    # v1.3 — the current version (RFC 9106)
+const ARGON2_BLOCK_SIZE = 1024;    # bytes per block
+const ARGON2_SYNC_POINTS = 4;      # slices per lane per pass
+const ARGON2_ADDRESSES_IN_BLOCK = 128;   # 1024/8 pseudo-random values per address block
 
 # Per-call working state, on the tail of the caller's arena (3.12.10). Layout of one 5504-byte lane:
 #   +0     G scratch: R(1024) | Q(1024) | col(128)      = 2176
@@ -58,7 +64,7 @@ var ARGON2_ADDRESSES_IN_BLOCK = 128;   # 1024/8 pseudo-random values per address
 #   +4224  address block                                 = 1024
 #   +5248  H0                                            = 64
 #   +5312  H' input (H0 || LE32(i) || LE32(lane))        = 72
-var _ARGON2_SCR_LANE = 5504;
+const _ARGON2_SCR_LANE = 5504;
 
 # Store `v` as a 4-byte little-endian integer.
 fn _argon2_le32(p, v): i64 {
@@ -89,7 +95,7 @@ fn _argon2_h_prime(out, outlen, msg, msglen): i64 {
         blake2b_update(ctx, lebuf, 4);
         blake2b_update(ctx, msg, msglen);
         blake2b_finalize(ctx, out);
-        memset(hs, 0, 320);
+        _sigil_wipe64(hs, 320);
         return 0;
     }
 
@@ -111,7 +117,7 @@ fn _argon2_h_prime(out, outlen, msg, msglen): i64 {
     }
     # Final: V_{r+1} = H^{T-32r}(Vr) — emitted whole.
     blake2b(V, 64, out + pos, remaining);
-    memset(hs, 0, 320);
+    _sigil_wipe64(hs, 320);
     return 0;
 }
 
@@ -294,7 +300,7 @@ fn _argon2_h0(out64, pwd, pwdlen, salt, saltlen, sec, seclen, ad, adlen,
     if (adlen > 0) { blake2b_update(ctx, ad, adlen); }
     blake2b_finalize(ctx, out64);
 
-    memset(hc, 0, 232);
+    _sigil_wipe64(hc, 232);
     return 0;
 }
 
@@ -317,9 +323,9 @@ fn _argon2_fill_segment(mem, s, atype, pass, lane, slice, lanes, lane_length,
     }
 
     if (data_independent == 1) {
-        memset(zero_b, 0, 1024);
-        memset(addr_b, 0, 1024);
-        memset(input_b, 0, 1024);
+        _sigil_wipe64(zero_b, 1024);
+        _sigil_wipe64(addr_b, 1024);
+        _sigil_wipe64(input_b, 1024);
         store64(input_b + 0,  pass);
         store64(input_b + 8,  lane);
         store64(input_b + 16, slice);
@@ -408,9 +414,15 @@ fn _argon2_fill_segment(mem, s, atype, pass, lane, slice, lanes, lane_length,
 #
 # 0 propagates safely: `argon2_mem_bytes` returns `_ARGON2_SCR_LANE` alone,
 # and `argon2_hash_into` rejects the parameters before touching the arena.
+#
+# The m ceiling (3.14.1) closes the last wrap: RFC 9106 §3.1 caps m at 2^32 - 1,
+# and above about 2^53 `m' * 1024` in argon2_mem_bytes overflowed i64 — at m = 2^54
+# to exactly 0, so the arena came out as the lane alone while m' stayed positive.
+# With m <= 2^32 - 1, m' * 1024 <= 2^42.
 fn argon2_mem_blocks(m_cost, parallelism): i64 {
     if (parallelism < 1) { return 0; }
     if (parallelism > 16777215) { return 0; }   # RFC 9106 §3.1: p <= 2^24 - 1
+    if ((m_cost < 0) || (m_cost > 4294967295)) { return 0; }   # RFC 9106 §3.1: m <= 2^32 - 1
     if (m_cost < (8 * parallelism)) { return 0; }
     var seg = m_cost / (ARGON2_SYNC_POINTS * parallelism);
     return ARGON2_SYNC_POINTS * parallelism * seg;
@@ -442,23 +454,30 @@ fn argon2_mem_bytes(m_cost, parallelism): i64 {
 # Full RFC 9106 Argon2 with a caller-provided arena — the allocator-free entry
 # point (safe to call concurrently). `mem` must be at least
 # argon2_mem_bytes(m_cost, parallelism) bytes. `atype` is ARGON2_TYPE_{D,I,ID}.
-# `sec`/`ad` are optional (pass 0/0). Returns SIGIL_ERR_NONE, or
-# SIGIL_ERR_INVALID_INPUT on out-of-range parameters.
+# `sec`/`ad` are optional (pass 0/0). Returns SIGIL_ERR_NONE,
+# SIGIL_ERR_INVALID_INPUT on out-of-range parameters (RFC 9106 §3.1, every
+# upper bound included since 3.14.1), or SIGIL_ERR_CRYPTO when BLAKE2b's
+# tables could not be allocated (3.14.1).
 fn argon2_hash_into(mem, atype, pwd, pwdlen, salt, saltlen, sec, seclen, ad, adlen,
   t_cost, m_cost, parallelism, out, outlen): i64 {
-    # RFC 9106 §3.1 parameter ranges (the ones a caller can realistically trip).
+    # RFC 9106 §3.1 parameter ranges. Every length and cost is at most 2^32 - 1
+    # (H0 encodes each as LE32); m and t also bound the arena and the run time.
     if (parallelism < 1) { return SIGIL_ERR_INVALID_INPUT; }
-    if (t_cost < 1) { return SIGIL_ERR_INVALID_INPUT; }
-    if (outlen < 4) { return SIGIL_ERR_INVALID_INPUT; }
-    if (saltlen < 8) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((t_cost < 1) || (t_cost > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((outlen < 4) || (outlen > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((saltlen < 8) || (saltlen > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((pwdlen < 0) || (pwdlen > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((seclen < 0) || (seclen > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((adlen < 0) || (adlen > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
     if (parallelism > 16777215) { return SIGIL_ERR_INVALID_INPUT; }  # RFC 9106 §3.1
+    if ((m_cost < 0) || (m_cost > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
     if (m_cost < (8 * parallelism)) { return SIGIL_ERR_INVALID_INPUT; }
     if ((atype != ARGON2_TYPE_D) && (atype != ARGON2_TYPE_I) && (atype != ARGON2_TYPE_ID)) {
         return SIGIL_ERR_INVALID_INPUT;
     }
     if (mem == 0) { return SIGIL_ERR_INVALID_INPUT; }
 
-    blake2b_global_init();
+    if (blake2b_global_init() != 0) { return SIGIL_ERR_CRYPTO; }
 
     # The working lane, off the TAIL of the caller's arena — see
     # argon2_mem_bytes for why it is not a banked static. `mem` is
@@ -533,9 +552,11 @@ fn argon2_hash_into(mem, atype, pwd, pwdlen, salt, saltlen, sec, seclen, ad, adl
     }
     _argon2_h_prime(out, outlen, final_block, 1024);
 
-    # The arena and this lane's scratch are password-derived: wipe both.
-    memset(s, 0, _ARGON2_SCR_LANE);
-    memset(mem, 0, m_prime * 1024);
+    # The arena and this lane's scratch are password-derived: wipe both. Word
+    # stores (3.14.1): the byte-wise memset over a 19 MiB arena was about an eighth
+    # of an m=19456 hash. m' * 1024 and the 5,504-byte lane are multiples of 8.
+    _sigil_wipe64(s, _ARGON2_SCR_LANE);
+    _sigil_wipe64(mem, m_prime * 1024);
     return SIGIL_ERR_NONE;
 }
 
@@ -546,11 +567,14 @@ fn argon2id_into(mem, pwd, pwdlen, salt, saltlen, t_cost, m_cost, parallelism, o
       t_cost, m_cost, parallelism, out, outlen);
 }
 
-# Argon2id, allocating its own arena. Convenience for serial callers; `fl_alloc`
-# is not thread-safe (quirk #7) — concurrent callers want `argon2id_into`.
+# Argon2id, allocating its own arena (fl_alloc / fl_free, an mmap at these sizes).
+# Callers that own their memory want `argon2id_into`. m is checked against
+# RFC 9106's 2^32 - 1 before the arena is sized (3.14.1); argon2_hash_into checks
+# the rest.
 fn argon2id(pwd, pwdlen, salt, saltlen, t_cost, m_cost, parallelism, out, outlen): i64 {
     if (parallelism < 1) { return SIGIL_ERR_INVALID_INPUT; }
     if (parallelism > 16777215) { return SIGIL_ERR_INVALID_INPUT; }  # RFC 9106 §3.1
+    if ((m_cost < 0) || (m_cost > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
     if (m_cost < (8 * parallelism)) { return SIGIL_ERR_INVALID_INPUT; }
     var mem = fl_alloc(argon2_mem_bytes(m_cost, parallelism));
     if (mem == 0) { return SIGIL_ERR_CRYPTO; }
@@ -563,6 +587,7 @@ fn argon2id(pwd, pwdlen, salt, saltlen, t_cost, m_cost, parallelism, out, outlen
 fn argon2i(pwd, pwdlen, salt, saltlen, t_cost, m_cost, parallelism, out, outlen): i64 {
     if (parallelism < 1) { return SIGIL_ERR_INVALID_INPUT; }
     if (parallelism > 16777215) { return SIGIL_ERR_INVALID_INPUT; }  # RFC 9106 §3.1
+    if ((m_cost < 0) || (m_cost > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
     if (m_cost < (8 * parallelism)) { return SIGIL_ERR_INVALID_INPUT; }
     var mem = fl_alloc(argon2_mem_bytes(m_cost, parallelism));
     if (mem == 0) { return SIGIL_ERR_CRYPTO; }
@@ -576,6 +601,7 @@ fn argon2i(pwd, pwdlen, salt, saltlen, t_cost, m_cost, parallelism, out, outlen)
 fn argon2d(pwd, pwdlen, salt, saltlen, t_cost, m_cost, parallelism, out, outlen): i64 {
     if (parallelism < 1) { return SIGIL_ERR_INVALID_INPUT; }
     if (parallelism > 16777215) { return SIGIL_ERR_INVALID_INPUT; }  # RFC 9106 §3.1
+    if ((m_cost < 0) || (m_cost > 4294967295)) { return SIGIL_ERR_INVALID_INPUT; }
     if (m_cost < (8 * parallelism)) { return SIGIL_ERR_INVALID_INPUT; }
     var mem = fl_alloc(argon2_mem_bytes(m_cost, parallelism));
     if (mem == 0) { return SIGIL_ERR_CRYPTO; }

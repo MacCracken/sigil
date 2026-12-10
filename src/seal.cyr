@@ -50,31 +50,40 @@
 # specific enclave measurement. SGX historically called these
 # "POLICY_MRSIGNER" (re-deploys with the same signer can unseal)
 # and "POLICY_MRENCLAVE" (only this exact build can unseal).
-var SGX_SEAL_POLICY_MRSIGNER  = 0;
-var SGX_SEAL_POLICY_MRENCLAVE = 1;
+const SGX_SEAL_POLICY_MRSIGNER = 0;
+const SGX_SEAL_POLICY_MRENCLAVE = 1;
 
 # Output key width. Sigil seals either an AES-256 (32-byte) or an
 # AES-128 (16-byte) key — pass the desired width to
 # `sgx_derive_seal_key_n` (3.6.7). `SGX_SEAL_KEY_SIZE` stays the
 # back-compatible default (256-bit) used by the original 7-arg
 # `sgx_derive_seal_key` / `sgx_seal_key` / `sgx_unseal_key`.
-var SGX_SEAL_KEY_SIZE_128     = 16;
-var SGX_SEAL_KEY_SIZE_256     = 32;
-var SGX_SEAL_KEY_SIZE         = 32;
+const SGX_SEAL_KEY_SIZE_128 = 16;
+const SGX_SEAL_KEY_SIZE_256 = 32;
+const SGX_SEAL_KEY_SIZE = 32;
 
 # Maximum caller-supplied `key_id` length. The info buffer is
 # stack-allocated below at a fixed size; cap key_id so info never
 # exceeds the scratch capacity. 256 bytes is generous for the
 # binding-tag use case (typical key_ids are ASCII labels under 64
 # bytes).
-var SGX_SEAL_MAX_KEY_ID       = 256;
+#
+# 3.14.1 (AEAD-9): the hard bound is _SGX_SEAL_KEY_ID_CAP, the capacity the
+# info buffer is sized from. SGX_SEAL_MAX_KEY_ID stays the public, readable
+# limit, and a program may lower it to accept less; raising it past the
+# capacity changes nothing. Through 3.14.0 it was the only bound, so a
+# program that raised it past 261 turned the key_id copy into a stack
+# overflow past the 296-byte info buffer.
+const _SGX_SEAL_KEY_ID_CAP = 256;
+const _SGX_SEAL_INFO_CAP = 296;   # 35 + _SGX_SEAL_KEY_ID_CAP = 291, rounded up to 8
+var SGX_SEAL_MAX_KEY_ID       = _SGX_SEAL_KEY_ID_CAP;
 
 # Domain-separation salt — pins the KDF to sigil's seal surface so
 # the same sealing_root used in an unrelated HKDF call elsewhere
 # cannot derive the same key. v1 reserves room for future
 # protocol-level bumps.
-var SGX_SEAL_SALT             = "sigil-sgx-seal-v1";
-var SGX_SEAL_SALT_LEN         = 17;
+const SGX_SEAL_SALT = "sigil-sgx-seal-v1";
+const SGX_SEAL_SALT_LEN = 17;
 
 # HKDF info layout (35 + key_id_len bytes), built per call in a stack buffer (3.13.1: it was
 # one module-level buffer with a non-atomic init flag, so concurrent key derivations
@@ -93,7 +102,8 @@ var SGX_SEAL_SALT_LEN         = 17;
 #   measurement   — 32 bytes (MRSIGNER for policy=0, MRENCLAVE for 1)
 #   isvsvn        — 16-bit unsigned (≥ 0, < 2^16)
 #   key_id        — caller-supplied binding bytes
-#   key_id_len    — length of key_id (0 ≤ len ≤ SGX_SEAL_MAX_KEY_ID)
+#   key_id_len    — length of key_id (0 ≤ len ≤ SGX_SEAL_MAX_KEY_ID, and
+#                   never more than 256 whatever that var holds)
 #   out_key       — output buffer (≥ out_key_len bytes)
 #   out_key_len   — 16 (AES-128) or 32 (AES-256); others rejected
 #
@@ -112,7 +122,7 @@ var SGX_SEAL_SALT_LEN         = 17;
 # sgx_derive_seal_key_n — KDF with a caller-chosen key width (3.6.7).
 fn sgx_derive_seal_key_n(sealing_root, policy, measurement, isvsvn,
   key_id, key_id_len, out_key, out_key_len): i64 {
-    var info[296];   # 35 + SGX_SEAL_MAX_KEY_ID (256) = 291 bytes max; per call, per thread
+    var info[_SGX_SEAL_INFO_CAP];   # 35 + key_id: 291 bytes max; per call, per thread
 
     # Validate inputs.
     if (policy != SGX_SEAL_POLICY_MRSIGNER) {
@@ -121,7 +131,8 @@ fn sgx_derive_seal_key_n(sealing_root, policy, measurement, isvsvn,
     if (isvsvn < 0) { return 0; }
     if (isvsvn > 65535) { return 0; }
     if (key_id_len < 0) { return 0; }
-    if (key_id_len > SGX_SEAL_MAX_KEY_ID) { return 0; }
+    if (key_id_len > _SGX_SEAL_KEY_ID_CAP) { return 0; }    # the buffer's own bound
+    if (key_id_len > SGX_SEAL_MAX_KEY_ID) { return 0; }     # a program's narrower one
     # Only the two AES key widths sigil owns.
     if (out_key_len != SGX_SEAL_KEY_SIZE_128) {
         if (out_key_len != SGX_SEAL_KEY_SIZE_256) { return 0; }

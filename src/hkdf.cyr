@@ -14,7 +14,10 @@
 #     used. When callers drive extract+expand themselves, they own
 #     the PRK buffer and are responsible for zeroization.
 #   - T(i-1) and every HMAC intermediate is zeroized after the last
-#     block is emitted.
+#     block is emitted. The HMAC is `_hmac_sha256_seg3` (src/hmac.cyr),
+#     the one HMAC-SHA256 body, which wipes its K' / ipad / opad, inner
+#     hash and SHA-256 context — the context's final state is T(i). Through
+#     3.14.0 HKDF ran its own copy that left those last two in dead stack.
 #   - No branch on secret data: the loop count is derived from
 #     out_len which is public.
 #
@@ -35,7 +38,7 @@
 # ikm     : pointer to input keying material
 # ikm_len : length of IKM in bytes
 # prk_out : caller-provided 32-byte output buffer; receives the PRK
-# Returns 0 on success, non-zero on input-validation failure.
+# Returns 0 on success, -1 on a negative length.
 fn hkdf_extract(salt, salt_len, ikm, ikm_len, prk_out): i64 {
     if (salt_len < 0) { return (0 - 1); }
     if (ikm_len < 0) { return (0 - 1); }
@@ -44,13 +47,11 @@ fn hkdf_extract(salt, salt_len, ikm, ikm_len, prk_out): i64 {
     if (salt_len == 0) {
         # A per-call stack array (3.14.0; per crypto lane from 3.9.6).
         var zero_salt[32];   var zsb = &zero_salt;
-        memset(zsb, 0, 32);
-        hmac_sha256(zsb, 32, ikm, ikm_len, prk_out);
-        return 0;
+        _sigil_wipe64(zsb, 32);
+        return hmac_sha256(zsb, 32, ikm, ikm_len, prk_out);
     }
 
-    hmac_sha256(salt, salt_len, ikm, ikm_len, prk_out);
-    return 0;
+    return hmac_sha256(salt, salt_len, ikm, ikm_len, prk_out);
 }
 
 # ================================================================
@@ -68,53 +69,6 @@ fn hkdf_extract(salt, salt_len, ikm, ikm_len, prk_out): i64 {
 #  -1   on negative-length input
 #  -2   on out_len > 255*32 (RFC 5869 §2.3 cap)
 
-# HMAC-SHA256 over the concatenation s1 || s2 || s3 (any segment may be
-# empty — pass len 0). Writes the 32-byte MAC to `out`. Thread-safe
-# (3.9.6; per-call stack scratch since 3.14.0): used by hkdf_expand to compute each round's
-# T(i) = HMAC(PRK, T(i-1) || info || counter) WITHOUT a variable-size
-# concat buffer — the pre-3.9.6 code built that input in a process-global
-# `fl_alloc`'d scratch (`_hkdf_scratch`) guarded by module-global
-# pointers, which raced + crashed under concurrent TLS handshakes (the
-# issue's PRIMARY crash site). Streaming the three segments through the
-# stack SHA-256 `_into` ctx removes the shared scratch entirely while
-# preserving the exact RFC 5869 contract (no info-length cap, no leak).
-# The secret K'/ipad/opad buffers are wiped explicitly on return.
-fn _hkdf_hmac_seg3(key, key_len, s1, l1, s2, l2, s3, l3, out): i64 {
-    var kprime[64];     var kprimeb = &kprime;
-    var ipad[64];       var ipadb = &ipad;
-    var opad[64];       var opadb = &opad;
-    var inner_hash[32]; var inner_hashb = &inner_hash;
-    var hctx[144];       var hctxb = &hctx;   # (reused)
-
-    memset(kprimeb, 0, 64);
-    if (key_len > 64) {
-        sha256(key, key_len, kprimeb);
-    } else {
-        memcpy(kprimeb, key, key_len);
-    }
-
-    var i = 0;
-    while (i < 64) { store8(ipadb + i, (load8(kprimeb + i) & 0xFF) ^ 0x36); i = i + 1; }
-    sha256_init_into(hctxb);
-    sha256_update(hctxb, ipadb, 64);
-    if (l1 > 0) { sha256_update(hctxb, s1, l1); }
-    if (l2 > 0) { sha256_update(hctxb, s2, l2); }
-    if (l3 > 0) { sha256_update(hctxb, s3, l3); }
-    sha256_finalize(hctxb, inner_hashb);
-
-    i = 0;
-    while (i < 64) { store8(opadb + i, (load8(kprimeb + i) & 0xFF) ^ 0x5c); i = i + 1; }
-    sha256_init_into(hctxb);
-    sha256_update(hctxb, opadb, 64);
-    sha256_update(hctxb, inner_hashb, 32);
-    sha256_finalize(hctxb, out);
-
-    memset(kprimeb, 0, 64);
-    memset(ipadb, 0, 64);
-    memset(opadb, 0, 64);
-    return 0;
-}
-
 # Expands `prk` into `out_len` bytes of output keying material bound to
 # `info` (RFC 5869 §2.3). Returns 0 on success, -1 on negative-length
 # input, -2 when out_len exceeds the 255*32 = 8160-byte HashLen cap.
@@ -131,12 +85,14 @@ fn hkdf_expand(prk, prk_len, info, info_len, out, out_len): i64 {
     # after the `secret var` statics before it raced under concurrent
     # handshakes). t_prev/t_current are HMAC outputs, i.e. key material per
     # RFC 5869, wiped on return; cbuf holds the 1-byte round counter. The
-    # HMAC input is streamed via `_hkdf_hmac_seg3` (no concat scratch — see
-    # note above).
+    # HMAC input T(i-1) || info || counter is streamed through
+    # `_hmac_sha256_seg3` (src/hmac.cyr) — no concat scratch, no info-length
+    # cap. Through 3.9.5 it was built in a process-global `fl_alloc`'d
+    # scratch that raced under concurrent TLS handshakes.
     var t_prev[32];    var t_prevb = &t_prev;
     var t_current[32]; var t_currb = &t_current;
     var cbuf[8];        var cbufb = &cbuf;   # the 1-byte counter
-    memset(t_prevb, 0, 32);
+    _sigil_wipe64(t_prevb, 32);
 
     var produced = 0;
     var counter = 1;     # RFC 5869: i starts at 1
@@ -148,7 +104,7 @@ fn hkdf_expand(prk, prk_len, info, info_len, out, out_len): i64 {
         # with length 0.
         var l_prev = 32;
         if (counter == 1) { l_prev = 0; }
-        _hkdf_hmac_seg3(prk, prk_len, t_prevb, l_prev, info, info_len, cbufb, 1, t_currb);
+        _hmac_sha256_seg3(prk, prk_len, t_prevb, l_prev, info, info_len, cbufb, 1, t_currb);
 
         # Copy min(32, out_len - produced) bytes into the output.
         var take = 32;
@@ -162,8 +118,8 @@ fn hkdf_expand(prk, prk_len, info, info_len, out, out_len): i64 {
     }
 
     # Secret zeroization, explicit on return.
-    memset(t_prevb, 0, 32);
-    memset(t_currb, 0, 32);
+    _sigil_wipe64(t_prevb, 32);
+    _sigil_wipe64(t_currb, 32);
     return 0;
 }
 
@@ -184,8 +140,8 @@ fn hkdf(salt, salt_len, ikm, ikm_len, info, info_len, out, out_len): i64 {
     # written part of it.
     var prk[32];   var prkb = &prk;
     var rc1 = hkdf_extract(salt, salt_len, ikm, ikm_len, prkb);
-    if (rc1 != 0) { memset(prkb, 0, 32); return rc1; }
+    if (rc1 != 0) { _sigil_wipe64(prkb, 32); return rc1; }
     var rc2 = hkdf_expand(prkb, 32, info, info_len, out, out_len);
-    memset(prkb, 0, 32);
+    _sigil_wipe64(prkb, 32);
     return rc2;
 }

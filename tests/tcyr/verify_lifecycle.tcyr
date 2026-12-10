@@ -1,0 +1,300 @@
+# verify_lifecycle.tcyr — 3.14.1 regression tests for src/verify.cyr memory and failure paths:
+#   VT-13  results can be released (verify_result_free, sv_verify_batch_free, the agent /
+#          package _into variants) and the boot chain no longer copies the store per failure
+#   VT-12  a refused VerifyScratch or batch pool, and an oversized batch, fail closed without
+#          faulting
+#   VT-4   a batch worker thread that cannot be started runs its share on the calling thread
+#   VT-5   the locked audit-log accessors (sv_audit_count / _save / _clear)
+#
+# SIGIL_TEST_HOOKS turns on src/verify.cyr's fault-injection counters. The 3.14.0 tree has none
+# of this API, so this file does not build there; VT-4 is shown red on 3.14.0 by running a batch
+# under `ulimit -u` instead (see the 3.14.1 CHANGELOG entry).
+
+#define SIGIL_TEST_HOOKS
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "src/integrity.cyr"
+include "src/policy.cyr"
+include "src/audit.cyr"
+include "src/verify.cyr"
+include "tests/scratch.cyr"
+
+fn write_str_file(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    if (fd < 0) { return 0; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return path;
+}
+
+# 1 if `vr` holds a check named `name`, else 0.
+fn has_check(vr, name): i64 {
+    var checks = vresult_checks(vr);
+    var i = 0;
+    while (i < vec_len(checks)) {
+        if (streq(check_name(vec_get(checks, i)), name) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A packed {path, type} array of `n` records cycling over the 4 paths in `paths`.
+fn batch_of(paths, n): i64 {
+    var arts = alloc(n * 16);
+    var i = 0;
+    while (i < n) {
+        store64(arts + i * 16, load64(paths + (i % 4) * 8));
+        store64(arts + i * 16 + 8, ARTIFACT_CONFIG);
+        i = i + 1;
+    }
+    return arts;
+}
+
+# Number of results in `results` whose passed flag is 1.
+fn passed_count(results): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(results)) {
+        if (vresult_passed(vec_get(results, i)) == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("verify_lifecycle") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    ed25519_init();
+
+    var sk = alloc(64);
+    var pk = alloc(32);
+    var kid = generate_keypair(sk, pk);
+    var kr = keyring_new(0);
+    keyring_add_key(kr, key_version_new(kid, hex_encode(pk, 32)));
+    var sv = sigil_verifier_new(kr, trust_policy_new());
+    var paths = alloc(32);
+    store64(paths, write_str_file(scratch_path("p0.bin"), "lifecycle artifact 0"));
+    store64(paths + 8, write_str_file(scratch_path("p1.bin"), "lifecycle artifact 1"));
+    store64(paths + 16, write_str_file(scratch_path("p2.bin"), "lifecycle artifact 2"));
+    store64(paths + 24, write_str_file(scratch_path("p3.bin"), "lifecycle artifact 3"));
+    var pi = 0;
+    while (pi < 4) {
+        sv_sign_artifact(sv, load64(paths + pi * 8), sk, kid, ARTIFACT_CONFIG);
+        pi = pi + 1;
+    }
+    var f0 = load64(paths);
+    var f1 = load64(paths + 8);
+
+    # ============================================================
+    # VT-13 — single results are released and their blocks reused
+    # ============================================================
+    test_group("VT-13 verify_result_free");
+    var vr1 = sv_verify_artifact(sv, f0, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vr1), 1, "first verify passes");
+    var h0 = hash_file(f0);
+    assert_eq(verify_result_free(vr1), 1, "a single result is freed");
+    var vr2 = sv_verify_artifact(sv, f1, ARTIFACT_CONFIG);
+    assert_eq(vr2, vr1, "the freed block is reused by the next verify");
+    var log = sv_audit_log(sv);
+    var ev_prev = vec_get(alog_events(log), alog_len(log) - 2);
+    assert_eq(streq(ae_content_hash(ev_prev), h0), 1,
+      "the earlier event keeps its own content hash after its result is freed");
+    assert_eq(verify_result_free(vr2), 1, "freed again");
+    var same = 1;
+    var li = 0;
+    while (li < 500) {
+        var v = sv_verify_artifact(sv, load64(paths + (li % 4) * 8), ARTIFACT_CONFIG);
+        if (v != vr1) { same = 0; }
+        verify_result_free(v);
+        li = li + 1;
+    }
+    assert_eq(same, 1, "500 verify + free cycles reuse one block");
+    assert_eq(verify_result_free(0), 0, "a 0 result is not freed");
+
+    test_group("VT-13 agent / package results are scratch-only");
+    var fu = write_str_file(scratch_path("unsigned.bin"), "an unsigned agent");
+    var ag = sv_verify_agent(sv, fu);
+    assert_eq(has_check(ag, "unsigned_agent"), 1, "the unsigned_agent check is recorded");
+    assert_eq(vresult_passed(ag), 0, "an unsigned agent fails");
+    assert_eq(verify_result_free(ag), 1, "an agent result is freed");
+    var ag2 = sv_verify_agent(sv, f0);
+    assert_eq(vresult_passed(ag2), 1, "control: a signed agent passes");
+    assert_eq(has_check(ag2, "unsigned_agent"), 0, "control: no unsigned_agent check");
+    assert_eq(verify_result_free(ag2), 1, "freed");
+    var pkg = sv_verify_package(sv, f0, h0);
+    assert_eq(has_check(pkg, "expected_hash"), 1, "the expected_hash check is recorded");
+    assert_eq(verify_result_free(pkg), 1, "a package result is freed");
+    var s_in = verify_scratch_new();
+    var pin = sv_verify_package_into(sv, f0, "00", s_in);
+    assert_eq(vresult_passed(pin), 0, "package_into: a hash mismatch fails");
+    assert_eq(has_check(pin, "expected_hash"), 1, "package_into: check recorded");
+    var ain = sv_verify_agent_into(sv, f1, s_in);
+    assert_eq(ain, pin, "the _into variants reuse the caller's scratch");
+    assert_eq(verify_result_free(ain), 1, "the caller's scratch is freed");
+
+    test_group("VT-13 batch results and pool are released");
+    var arts = batch_of(paths, 256);
+    var u0 = alloc_used();
+    var bi = 0;
+    var all_ok = 1;
+    while (bi < 3) {
+        var res = sv_verify_batch(sv, arts, 256);
+        if (passed_count(res) != 256) { all_ok = 0; }
+        if (sv_verify_batch_free(res) != 256) { all_ok = 0; }
+        bi = bi + 1;
+    }
+    var du = alloc_used() - u0;
+    assert_eq(all_ok, 1, "three 256-artifact batches pass and free all 256 results");
+    # Through 3.14.0 each such batch took 256 * 776 + 224 bytes of bump memory for its pool and
+    # slots (about 600 KiB for three). What is left is thread_create's own per-thread handle and
+    # TLS block (cyrius lib/thread.cyr), about 4 KiB a worker.
+    assert(du < 3 * 64 * 1024, "batch bump-heap growth stays at the threads' own blocks");
+    var small = sv_verify_batch(sv, arts, 3);
+    assert_eq(passed_count(small), 3, "serial batch passes");
+    assert_eq(sv_verify_batch_free(small), 3, "serial batch results freed");
+    assert_eq(sv_verify_batch_free(sv_verify_batch(sv, arts, 0)), 0, "empty batch freed");
+    assert_eq(sv_verify_batch_free(0), 0, "a 0 vec is not freed");
+
+    test_group("VT-13 boot chain over a large store does not copy it per failure");
+    var svb = sigil_verifier_new(kr, trust_policy_new());
+    var hb = alloc(32);
+    var k = 0;
+    while (k < 2000) {
+        memset(hb, 0, 32);
+        store64(hb, k + 1);
+        var a = trusted_artifact_new("/opt/lifecycle/none", ARTIFACT_CONFIG, hex_encode(hb, 32));
+        artifact_set_trust_level(a, TRUST_VERIFIED);
+        sv_register_trusted(svb, a);
+        k = k + 1;
+    }
+    var comps = vec_new();
+    k = 0;
+    while (k < 40) {
+        vec_push(comps, scratch_path("missing.bin"));
+        k = k + 1;
+    }
+    var ub = alloc_used();
+    var rep = sv_verify_boot_chain(svb, comps);
+    var dub = alloc_used() - ub;
+    assert_eq(load64(rep), 40, "40 components reported");
+    assert_eq(load64(rep + 8), 0, "none verified");
+    # Through 3.14.0 each missing component built a map_keys vec of the whole store (~16 KiB
+    # of bump memory here, ~640 KiB for 40).
+    assert(dub < 16 * 1024, "boot chain bump-heap growth does not scale with the store");
+
+    # ============================================================
+    # VT-12 — refused memory fails closed, without a fault
+    # ============================================================
+    test_group("VT-12 refused VerifyScratch");
+    var n_before = sv_audit_count(sv);
+    _sv_test_scratch_refuse = 1;
+    var vo = sv_verify_artifact(sv, f0, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vo), 0, "no scratch: the result fails");
+    assert_eq(vec_len(vresult_checks(vo)), 0, "no scratch: no checks");
+    assert_eq(verify_result_free(vo), 0, "the shared out-of-memory result is not freed");
+    assert_eq(sv_audit_count(sv), n_before + 1, "the failure is still audited");
+    var last = vec_get(alog_events(sv_audit_log(sv)), sv_audit_count(sv) - 1);
+    assert_eq(ae_passed(last), 0, "audited as a failure");
+    _sv_test_scratch_refuse = 1;
+    var vo2 = sv_verify_agent(sv, f0);
+    assert_eq(vresult_passed(vo2), 0, "agent without scratch fails");
+    assert_eq(vo2, vo, "the same shared result, unchanged");
+    assert_eq(vec_len(vresult_checks(vo2)), 0, "nothing was added to it");
+    _sv_test_scratch_refuse = 1;
+    assert_eq(vresult_passed(sv_verify_package(sv, f0, h0)), 0, "package without scratch fails");
+    assert_eq(vresult_passed(sv_verify_artifact_into(sv, f0, ARTIFACT_CONFIG, 0)), 0,
+      "a 0 scratch fails");
+    _sv_test_scratch_refuse = 1;
+    var bc = vec_new();
+    vec_push(bc, f0);
+    var brep = sv_verify_boot_chain(sv, bc);
+    assert_eq(load64(brep + 8), 0, "boot chain without scratch verifies nothing");
+    assert_eq(vec_len(load64(brep + 24)), 1, "and reports the component as an error");
+    var vgood = sv_verify_artifact(sv, f0, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vgood), 1, "the next verify, with memory, passes");
+    verify_result_free(vgood);
+
+    test_group("VT-12 refused batch pool and oversized batch run serially");
+    var arts8 = batch_of(paths, 8);
+    _sv_test_pool_refuse = 1;
+    var rp = sv_verify_batch(sv, arts8, 8);
+    assert_eq(_sv_test_pool_refuse, 0, "the pool allocation was attempted and refused");
+    assert_eq(vec_len(rp), 8, "8 results");
+    assert_eq(passed_count(rp), 8, "all 8 pass on the serial path");
+    assert_eq(sv_verify_batch_free(rp), 8, "serial-fallback results freed");
+    _SIGIL_BATCH_POOL_MAX = 4;
+    var ro = sv_verify_batch(sv, arts8, 8);
+    _SIGIL_BATCH_POOL_MAX = 0;
+    assert_eq(passed_count(ro), 8, "a batch over the pool bound runs serially and passes");
+    assert_eq(sv_verify_batch_free(ro), 8, "its results freed");
+    assert_eq(vec_len(sv_verify_batch(sv, arts8, 0 - 5)), 0, "a negative count is an empty batch");
+
+    # ============================================================
+    # VT-4 — a worker that cannot be started runs inline
+    # ============================================================
+    test_group("VT-4 refused worker threads");
+    var nb = sv_audit_count(sv);
+    _sv_test_spawn_refuse = 2;
+    var rs = sv_verify_batch(sv, arts8, 8);
+    assert_eq(_sv_test_spawn_refuse, 0, "two spawns refused");
+    assert_eq(vec_len(rs), 8, "8 results");
+    assert_eq(passed_count(rs), 8, "every artifact verified, the refused shares inline");
+    assert_eq(sv_audit_count(sv), nb + 8, "8 audit events");
+    assert_eq(sv_verify_batch_free(rs), 8, "results freed");
+    _sv_test_spawn_refuse = 4;
+    var ra = sv_verify_batch(sv, arts, 256);
+    assert_eq(passed_count(ra), 256, "no thread at all: all 256 verified on the calling thread");
+    assert_eq(sv_verify_batch_free(ra), 256, "results freed");
+    _sv_test_spawn_refuse = 0;
+
+    # ============================================================
+    # VT-5 — the locked audit-log accessors
+    # ============================================================
+    test_group("VT-5 sv_audit_count / sv_audit_save / sv_audit_clear");
+    assert_eq(sv_audit_count(sv), alog_len(sv_audit_log(sv)), "count matches the log");
+    var lp = scratch_path("audit.jsonl");
+    assert_eq(sv_audit_save(sv, lp), SIGIL_ERR_NONE, "saved");
+    var ln = 0;
+    var lb = file_read_whole(lp, &ln);
+    assert(lb != 0, "the saved log is readable");
+    assert_gt(ln, 0, "and not empty");
+    assert_eq(sv_audit_clear(sv), sv, "cleared");
+    assert_eq(sv_audit_count(sv), 0, "empty after clear");
+
+    scratch_cleanup();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

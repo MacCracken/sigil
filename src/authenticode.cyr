@@ -17,23 +17,37 @@
 # A "der value" (dv) is a 16-byte handle {ptr, len}. Leaves are built first,
 # then wrapped in SEQUENCE/SET headers, concatenating upward. Definite-length
 # DER only (the sizes here are always known before emit). Heap-allocated via
-# alloc(); freed at process exit (signing is a one-shot tool path).
+# alloc(), which has no free: every node a signature builds stays on the bump
+# heap for the life of the process. Every builder returns
+# 0 when an allocation is refused or a child it was handed is 0, so a failure
+# anywhere below propagates to the top instead of writing through address 0
+# (3.14.1, AUTH-7).
 # ================================================================
 
 # A "dv" is a 16-byte {ptr, len} DER-value handle. `dv_new` boxes a byte
-# span; `dv_ptr` / `dv_len` read its pointer and length back out.
-fn dv_new(ptr, len): i64 { var d = alloc(16); store64(d, ptr); store64(d + 8, len); return d; }
+# span; `dv_ptr` / `dv_len` read its pointer and length back out. Returns 0
+# if the 16-byte handle cannot be allocated.
+fn dv_new(ptr, len): i64 {
+    var d = alloc(16);
+    if (d == 0) { return 0; }
+    store64(d, ptr);
+    store64(d + 8, len);
+    return d;
+}
 # Byte pointer held by DER-value handle `d` (its +0 field).
 fn dv_ptr(d): i64 { return load64(d); }
 # Byte length held by DER-value handle `d` (its +8 field).
 fn dv_len(d): i64 { return load64(d + 8); }
+
+# Largest content length the encoder writes: the 0x83 form carries 24 bits.
+const DER_MAX_CONTENT = 16777215;
 
 # Number of bytes a DER definite length field occupies for content length `n`.
 fn _der_len_nbytes(n): i64 {
     if (n < 128) { return 1; }
     if (n < 256) { return 2; }
     if (n < 65536) { return 3; }
-    return 4;   # up to 2^24-1; ample for a PKCS#7 blob
+    return 4;   # up to 2^24-1 (DER_MAX_CONTENT); ample for a PKCS#7 blob
 }
 
 # Write the DER length for `n` at buf+pos; return the offset just past it.
@@ -55,23 +69,80 @@ fn _der_put_len(buf, pos, n): i64 {
     return pos + 4;
 }
 
-# Wrap `clen` bytes at `content` in a TLV of `tag`; return a dv.
+# Tag + length bytes in front of the content of a TLV this module built
+# itself (`p` points at its tag): 2 for a short length, 2 + n for 0x8n.
+fn _der_hdr_len(p): i64 {
+    var b1 = load8(p + 1) & 0xFF;
+    if (b1 < 0x80) { return 2; }
+    return 2 + (b1 & 0x7F);
+}
+
+# Wrap `clen` bytes at `content` in a TLV of `tag`; return a dv, or 0 if
+# clen is out of range or the allocation is refused.
 fn der_tlv(tag, content, clen): i64 {
+    if (clen < 0) { return 0; }
+    if (clen > DER_MAX_CONTENT) { return 0; }
     var hl = 1 + _der_len_nbytes(clen);
     var out = alloc(hl + clen);
+    if (out == 0) { return 0; }
     store8(out, tag & 0xFF);
     var p = _der_put_len(out, 1, clen);
     if (clen > 0) { memcpy(out + p, content, clen); }
     return dv_new(out, hl + clen);
 }
 
+# TLV of `tag` over the concatenation of the first `n` (0..5) of the dvs
+# a..e, written in one allocation. Returns 0 if any of those children is 0 —
+# the failure of a builder below — or if this allocation is refused.
+fn _der_wrap(tag, n, a, b, c, d, e): i64 {
+    var kids[40];
+    store64(&kids, a);
+    store64(&kids + 8, b);
+    store64(&kids + 16, c);
+    store64(&kids + 24, d);
+    store64(&kids + 32, e);
+    if (n < 0) { return 0; }
+    if (n > 5) { return 0; }
+    var total = 0;
+    var i = 0;
+    while (i < n) {
+        var k = load64(&kids + i * 8);
+        if (k == 0) { return 0; }
+        total = total + dv_len(k);
+        i = i + 1;
+    }
+    if (total > DER_MAX_CONTENT) { return 0; }
+    var hl = 1 + _der_len_nbytes(total);
+    var out = alloc(hl + total);
+    if (out == 0) { return 0; }
+    store8(out, tag & 0xFF);
+    var p = _der_put_len(out, 1, total);
+    i = 0;
+    while (i < n) {
+        var k2 = load64(&kids + i * 8);
+        if (dv_len(k2) > 0) { memcpy(out + p, dv_ptr(k2), dv_len(k2)); }
+        p = p + dv_len(k2);
+        i = i + 1;
+    }
+    return dv_new(out, hl + total);
+}
+
 # Concatenate the raw bytes of `count` dvs (from a vec) into one buffer; return (ptr,len) as a dv.
+# Returns 0 if `dvs` or any child is 0, or an allocation is refused.
 fn _dv_concat(dvs): i64 {
+    if (dvs == 0) { return 0; }
     var total = 0;
     var i = 0;
     var n = vec_len(dvs);
-    while (i < n) { total = total + dv_len(vec_get(dvs, i)); i = i + 1; }
+    while (i < n) {
+        var d0 = vec_get(dvs, i);
+        if (d0 == 0) { return 0; }
+        total = total + dv_len(d0);
+        i = i + 1;
+    }
+    if (total == 0) { return dv_new(0, 0); }
     var out = alloc(total);
+    if (out == 0) { return 0; }
     var pos = 0;
     i = 0;
     while (i < n) {
@@ -83,13 +154,24 @@ fn _dv_concat(dvs): i64 {
     return dv_new(out, total);
 }
 
-# SEQUENCE (0x30) of a vec of dv children — concatenates the children and wraps.
-fn der_seq(dvs): i64 { var c = _dv_concat(dvs); return der_tlv(0x30, dv_ptr(c), dv_len(c)); }
-# SET (0x31) of a vec of dv children — same as der_seq with the SET tag.
-fn der_set(dvs): i64 { var c = _dv_concat(dvs); return der_tlv(0x31, dv_ptr(c), dv_len(c)); }
+# SEQUENCE (0x30) of a vec of dv children — concatenates the children and wraps. 0 on failure.
+fn der_seq(dvs): i64 {
+    var c = _dv_concat(dvs);
+    if (c == 0) { return 0; }
+    return der_tlv(0x30, dv_ptr(c), dv_len(c));
+}
+# SET (0x31) of a vec of dv children — same as der_seq with the SET tag. 0 on failure.
+fn der_set(dvs): i64 {
+    var c = _dv_concat(dvs);
+    if (c == 0) { return 0; }
+    return der_tlv(0x31, dv_ptr(c), dv_len(c));
+}
 
-# Explicit context tag [n] wrapping one dv child (constructed, 0xA0|n).
-fn der_ctx(n, child): i64 { return der_tlv(0xA0 | (n & 0x1F), dv_ptr(child), dv_len(child)); }
+# Explicit context tag [n] wrapping one dv child (constructed, 0xA0|n). 0 if `child` is 0.
+fn der_ctx(n, child): i64 {
+    if (child == 0) { return 0; }
+    return der_tlv(0xA0 | (n & 0x1F), dv_ptr(child), dv_len(child));
+}
 
 # INTEGER from a small non-negative i64. Minimal encoding; a leading 0x00 is
 # prepended when the top bit of the first byte is set (so it stays positive).
@@ -113,10 +195,12 @@ fn der_int_small(v): i64 {
 
 # INTEGER from raw big-endian bytes (already canonical, e.g. a serial number
 # copied verbatim from a cert). Caller supplies the *value* bytes; a positive
-# guard 0x00 is prepended if the top bit is set.
+# guard 0x00 is prepended if the top bit is set. 0 on a refused allocation.
 fn der_int_bytes(be, len): i64 {
+    if (len < 0) { return 0; }
     if (len > 0) { if ((load8(be) & 0x80) != 0) {
             var out = alloc(len + 1);
+            if (out == 0) { return 0; }
             store8(out, 0);
             memcpy(out + 1, be, len);
             return der_tlv(0x02, out, len + 1);
@@ -130,15 +214,19 @@ fn der_octet(bytes, len): i64 { return der_tlv(0x04, bytes, len); }
 fn der_oid_raw(oid_bytes, len): i64 { return der_tlv(0x06, oid_bytes, len); }
 # NULL (0x05) — zero-length.
 fn der_null(): i64 { return der_tlv(0x05, 0, 0); }
-# Copy raw pre-encoded DER (e.g. a whole cert, or an issuer Name subtree) as-is.
-fn der_raw(bytes, len): i64 { var out = alloc(len); memcpy(out, bytes, len); return dv_new(out, len); }
+# Copy raw pre-encoded DER (e.g. a whole cert, or an issuer Name subtree) as-is. 0 on failure.
+fn der_raw(bytes, len): i64 {
+    if (len < 0) { return 0; }
+    if (len == 0) { return dv_new(0, 0); }
+    var out = alloc(len);
+    if (out == 0) { return 0; }
+    memcpy(out, bytes, len);
+    return dv_new(out, len);
+}
 
 # AlgorithmIdentifier ::= SEQUENCE { OID, NULL }  (the common params-are-NULL form).
 fn der_algid_null(oid_bytes, oid_len): i64 {
-    var v = vec_new();
-    vec_push(v, der_oid_raw(oid_bytes, oid_len));
-    vec_push(v, der_null());
-    return der_seq(v);
+    return _der_wrap(0x30, 2, der_oid_raw(oid_bytes, oid_len), der_null(), 0, 0, 0);
 }
 
 # ================================================================
@@ -175,6 +263,9 @@ fn _pe_rd32(pe, off): i64 {
 #   * `NumberOfRvaAndSizes >= 5` — without it, an image declaring fewer than
 #     five data directories has its SECTION-HEADER bytes read as a security
 #     directory entry (in-file, so memory-safe, but semantically wrong).
+# 3.14.1 (AUTH-6) adds the fourth: data directory 4 must end inside the
+# optional header as COFF SizeOfOptionalHeader sizes it, for the same reason
+# — past that point the bytes are the section table.
 fn _ac_pe_dirs(pe, pe_len, out_checksum_off, out_secdir_off): i64 {
     if (pe_len < 0x40) { return 0 - 1; }             # e_lfanew lives at 0x3C..0x3F
     var lfanew = _pe_rd32(pe, 0x3C);
@@ -201,6 +292,8 @@ fn _ac_pe_dirs(pe, pe_len, out_checksum_off, out_secdir_off): i64 {
     if (_pe_rd32(pe, nrva_off) < 5) { return 0 - 1; }   # no entry 4 to read
     var secdir_off = ddir_off + 4 * 8;        # IMAGE_DIRECTORY_ENTRY_SECURITY (index 4)
     if (secdir_off + 8 > pe_len) { return 0 - 1; }
+    # COFF SizeOfOptionalHeader (lfanew + 4 + 16; inside the 24 bytes checked above).
+    if (secdir_off + 8 > opt + _pe_rd16(pe, lfanew + 20)) { return 0 - 1; }
     store64(out_checksum_off, opt + 64);
     store64(out_secdir_off, secdir_off);
     return 0;
@@ -239,6 +332,32 @@ fn _ac_cert_table(pe, pe_len, out_off, out_size): i64 {
     return 0;
 }
 
+# The section table and every section's raw data lie in [0, end_off), the
+# span the image hash covers (3.14.1, AUTH-6). A section reaching past it
+# would map file bytes the signature does not cover — on a signed image, the
+# certificate table's unsigned parts (crls, unsignedAttrs, padding): the
+# CVE-2013-3900 class. Sections with SizeOfRawData 0 (.bss) map no file
+# bytes and are not checked. Every field is a u16 / u32 from `_pe_rd16` /
+# `_pe_rd32`, so no sum here can wrap an i64. Call after `_ac_pe_dirs` has
+# validated the headers it reads. Returns 0, or -1.
+fn _ac_pe_sections_ok(pe, end_off): i64 {
+    var lfanew = _pe_rd32(pe, 0x3C);
+    var nsec = _pe_rd16(pe, lfanew + 6);              # COFF NumberOfSections
+    var st = lfanew + 24 + _pe_rd16(pe, lfanew + 20); # after SizeOfOptionalHeader bytes
+    if (st + nsec * 40 > end_off) { return 0 - 1; }
+    var i = 0;
+    while (i < nsec) {
+        var sh = st + i * 40;
+        var rsz = _pe_rd32(pe, sh + 16);              # SizeOfRawData
+        var rptr = _pe_rd32(pe, sh + 20);             # PointerToRawData
+        if (rsz != 0) {
+            if (rptr + rsz > end_off) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # Shared Authenticode digest core: SHA-256 over the image with the two
 # spec-mandated skips — the 4-byte optional-header CheckSum and the 8-byte
 # security data-directory entry — and a caller-chosen END for the final
@@ -250,6 +369,11 @@ fn _ac_cert_table(pe, pe_len, out_off, out_size): i64 {
 # `fl_free`, which `authenticode_pe_hash` never did (a 144-byte leak per call
 # through 3.12.1). On the stack the digest path is allocator-free and
 # race-free (3.12.2 to 3.13.x carved it per crypto lane).
+#
+# 3.14.1 (AUTH-6): the span is hashed flat, which equals the specification's
+# section-by-section hash only when the section table and every section's raw
+# data lie inside it. `_ac_pe_sections_ok` refuses any other image, on the sign
+# path as on the verify path.
 fn _ac_pe_hash_range(pe, pe_len, end_off, out32): i64 {
     var cks = 0;
     var sec = 0;
@@ -258,6 +382,7 @@ fn _ac_pe_hash_range(pe, pe_len, end_off, out32): i64 {
     if (sec < cks + 4) { return 0 - 1; }
     if (end_off < sec + 8) { return 0 - 1; }
     if (end_off > pe_len) { return 0 - 1; }
+    if (_ac_pe_sections_ok(pe, end_off) != 0) { return 0 - 1; }
 
     var ctx[144];                             # per call (PUBLIC data)
     var c = &ctx;
@@ -272,7 +397,9 @@ fn _ac_pe_hash_range(pe, pe_len, end_off, out32): i64 {
 # Authenticode SHA-256 digest of an UNSIGNED PE image. Hashes the whole file
 # *skipping* the 4-byte optional-header CheckSum and the 8-byte security
 # data-directory entry (per the Authenticode spec), then to EOF. Writes 32
-# bytes to `out32`; returns 0 on success, -1 if the PE is malformed.
+# bytes to `out32`; returns 0 on success, -1 if the PE is malformed —
+# including, since 3.14.1, a section table or section raw data that runs past
+# the end of the image (AUTH-6).
 # For an already-signed image use `authenticode_pe_hash_signed`.
 fn authenticode_pe_hash(pe, pe_len, out32): i64 {
     return _ac_pe_hash_range(pe, pe_len, pe_len, out32);
@@ -282,7 +409,8 @@ fn authenticode_pe_hash(pe, pe_len, out32): i64 {
 # `authenticode_pe_hash`, but the final segment stops at the attribute-
 # certificate table instead of running to EOF — hashing the signature into
 # the digest it authenticates would make verification unsatisfiable.
-# Returns 0, or -1 if the PE is malformed or carries no cert table.
+# Returns 0, or -1 if the PE is malformed (as above, with the table's start
+# as the end of the image) or carries no cert table.
 fn authenticode_pe_hash_signed(pe, pe_len, out32): i64 {
     var tab_off = 0;
     var tab_size = 0;
@@ -307,6 +435,10 @@ var _OID_ATTR_MSGDIGEST[9];    # 1.2.840.113549.1.9.4
 var _OID_RSA_SHA256[9];        # 1.2.840.113549.1.1.11  sha256WithRSAEncryption
 var _OID_ECDSA_SHA256[8];      # 1.2.840.10045.4.3.2    ecdsa-with-SHA256
 var _OID_EC_PUBKEY[7];         # 1.2.840.10045.2.1      id-ecPublicKey
+# 3.14.1 (AUTH-4): the chain-mode signer's extendedKeyUsage check.
+var _OID_EXT_KEY_USAGE[3];     # 2.5.29.37              extendedKeyUsage
+var _OID_KP_CODE_SIGNING[8];   # 1.3.6.1.5.5.7.3.3      id-kp-codeSigning
+var _OID_ANY_EKU[4];           # 2.5.29.37.0            anyExtendedKeyUsage
 var _ac_oids_ready = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 fn _ob(p, i, b): i64 { store8(p + i, b); return 0; }
@@ -343,44 +475,45 @@ fn _ac_oids_init(): i64 {
     p = &_OID_EC_PUBKEY;                                      # 1.2.840.10045.2.1
     _ob(p,0,0x2a);_ob(p,1,0x86);_ob(p,2,0x48);_ob(p,3,0xce);
     _ob(p,4,0x3d);_ob(p,5,0x02);_ob(p,6,0x01);
+    p = &_OID_EXT_KEY_USAGE;                                  # 2.5.29.37
+    _ob(p,0,0x55);_ob(p,1,0x1d);_ob(p,2,0x25);
+    p = &_OID_KP_CODE_SIGNING;                                # 1.3.6.1.5.5.7.3.3
+    _ob(p,0,0x2b);_ob(p,1,0x06);_ob(p,2,0x01);_ob(p,3,0x05);
+    _ob(p,4,0x05);_ob(p,5,0x07);_ob(p,6,0x03);_ob(p,7,0x03);
+    p = &_OID_ANY_EKU;                                        # 2.5.29.37.0
+    _ob(p,0,0x55);_ob(p,1,0x1d);_ob(p,2,0x25);_ob(p,3,0x00);
     _sigil_once_publish(&_ac_oids_ready);
     return 0;
 }
 
 # SpcPeImageData with the canonical "obsolete" SpcLink (file [2] EXPLICIT
 # { unicode [0] IMPLICIT BMPString "<<<Obsolete>>>" }); flags omitted (DEFAULT).
-# Matches what sbsign/osslsigncode emit.
-var _OBSOLETE[28];
+# Matches what sbsign/osslsigncode emit. The UCS-2 string is built per call on
+# the stack (it was a module global every signer rewrote until 3.14.1).
 fn _spc_pe_image_data(): i64 {
-    var w = &_OBSOLETE;
-    var chars[14]; store8(&chars,0x3c);store8(&chars+1,0x3c);store8(&chars+2,0x3c);store8(&chars+3,0x4f);
+    var w[32];
+    var chars[16];
+    store8(&chars,0x3c);store8(&chars+1,0x3c);store8(&chars+2,0x3c);store8(&chars+3,0x4f);
     store8(&chars+4,0x62);store8(&chars+5,0x73);store8(&chars+6,0x6f);store8(&chars+7,0x6c);store8(&chars+8,0x65);
     store8(&chars+9,0x74);store8(&chars+10,0x65);store8(&chars+11,0x3e);store8(&chars+12,0x3e);store8(&chars+13,0x3e);
     var i = 0;
-    while (i < 14) { store8(w + i*2, 0); store8(w + i*2 + 1, load8(&chars + i)); i = i + 1; }
-    var uni = der_tlv(0x80, w, 28);              # [0] IMPLICIT BMPString (unicode)
-    var v = vec_new(); vec_push(v, uni);
-    var file = der_tlv(0xa2, dv_ptr(_dv_concat(v)), dv_len(_dv_concat(v)));   # [2] EXPLICIT (file)
-    var s = vec_new(); vec_push(s, file);
-    return der_seq(s);
+    while (i < 14) { store8(&w + i*2, 0); store8(&w + i*2 + 1, load8(&chars + i)); i = i + 1; }
+    var uni = der_tlv(0x80, &w, 28);                      # [0] IMPLICIT BMPString (unicode)
+    var file = _der_wrap(0xa2, 1, uni, 0, 0, 0, 0);       # [2] EXPLICIT (file)
+    return _der_wrap(0x30, 1, file, 0, 0, 0, 0);
 }
 
 # SpcIndirectDataContent ::= SEQUENCE { data SpcAttributeTypeAndOptionalValue,
 #                                       messageDigest DigestInfo }
+# Returns the whole TLV as a dv, or 0. NOTE what is signed is its CONTENTS,
+# without this SEQUENCE's tag and length (`_der_hdr_len`; AUTH-1).
 fn _spc_indirect_data(pe_hash32): i64 {
     _ac_oids_init();
     # data = SEQUENCE { OID SPC_PE_IMAGE, SpcPeImageData }
-    var dv = vec_new();
-    vec_push(dv, der_oid_raw(&_OID_SPC_PE_IMAGE, 10));
-    vec_push(dv, _spc_pe_image_data());
-    var data = der_seq(dv);
+    var data = _der_wrap(0x30, 2, der_oid_raw(&_OID_SPC_PE_IMAGE, 10), _spc_pe_image_data(), 0, 0, 0);
     # messageDigest = SEQUENCE { AlgorithmIdentifier(sha256,NULL), OCTET STRING(hash) }
-    var mv = vec_new();
-    vec_push(mv, der_algid_null(&_OID_SHA256, 9));
-    vec_push(mv, der_octet(pe_hash32, 32));
-    var mdg = der_seq(mv);
-    var sv = vec_new(); vec_push(sv, data); vec_push(sv, mdg);
-    return der_seq(sv);
+    var mdg = _der_wrap(0x30, 2, der_algid_null(&_OID_SHA256, 9), der_octet(pe_hash32, 32), 0, 0, 0);
+    return _der_wrap(0x30, 2, data, mdg, 0, 0, 0);
 }
 
 # ================================================================
@@ -389,100 +522,116 @@ fn _spc_indirect_data(pe_hash32): i64 {
 # tbsCertificate ::= SEQUENCE { [0] version, serialNumber INTEGER,
 #                               signature AlgId, issuer Name, ... }
 # Returns a dv: SEQUENCE { issuer(raw Name), serialNumber INTEGER }, or 0 on parse error.
+# Each field is walked inside its parent (3.14.1, as everywhere in this module).
 # ================================================================
 fn _cert_issuer_and_serial(cert, clen): i64 {
     var c1 = 0; var n1 = 0;
     if (der_walk(cert, clen, 0, 0x30, &c1, &n1) < 0) { return 0; }        # Certificate
     var t1 = 0; var t2 = 0;
-    if (der_walk(cert, clen, c1, 0x30, &t1, &t2) < 0) { return 0; }        # tbsCertificate
+    if (der_walk(cert, n1, c1, 0x30, &t1, &t2) < 0) { return 0; }         # tbsCertificate
     # tbs content starts at t1. First: [0] version (0xA0) — optional but present here.
     var pos = t1;
     var vc = 0; var vn = 0;
-    if (der_walk(cert, clen, pos, 0xA0, &vc, &vn) >= 0) { pos = vn; }      # skip [0] version if present
+    if (der_walk(cert, t2, pos, 0xA0, &vc, &vn) >= 0) { pos = vn; }       # skip [0] version if present
     # serialNumber INTEGER
     var sc = 0; var sn = 0;
-    var slen = der_walk(cert, clen, pos, 0x02, &sc, &sn);
+    var slen = der_walk(cert, t2, pos, 0x02, &sc, &sn);
     if (slen < 0) { return 0; }
     var serial = der_raw(cert + pos, sn - pos);       # copy the whole INTEGER TLV verbatim
     pos = sn;
     # signature AlgorithmIdentifier SEQUENCE — skip
     var ac = 0; var an = 0;
-    if (der_walk(cert, clen, pos, 0x30, &ac, &an) < 0) { return 0; }
+    if (der_walk(cert, t2, pos, 0x30, &ac, &an) < 0) { return 0; }
     pos = an;
     # issuer Name SEQUENCE — copy the whole TLV verbatim
     var ic = 0; var iin = 0;
-    var ilen = der_walk(cert, clen, pos, 0x30, &ic, &iin);
+    var ilen = der_walk(cert, t2, pos, 0x30, &ic, &iin);
     if (ilen < 0) { return 0; }
     var issuer = der_raw(cert + pos, iin - pos);
-    var v = vec_new(); vec_push(v, issuer); vec_push(v, serial);
-    return der_seq(v);
+    return _der_wrap(0x30, 2, issuer, serial, 0, 0, 0);
+}
+
+# SignerInfo ::= SEQUENCE { version 1, issuerAndSerialNumber, digestAlgorithm
+# (sha256), digestEncryptionAlgorithm `encalg`, encryptedDigest OCTET STRING }
+# with no signedAttrs — shared by the three PKCS#7 builders. Returns a dv, or 0.
+fn _ac_signer_info(cert, clen, encalg, sig, siglen): i64 {
+    return _der_wrap(0x30, 5, der_int_small(1), _cert_issuer_and_serial(cert, clen),
+      der_algid_null(&_OID_SHA256, 9), encalg, der_octet(sig, siglen));
+}
+
+# ContentInfo { signedData, [0] EXPLICIT SignedData { version 1,
+# digestAlgorithms { sha256 }, `eci`, certificates [0] IMPLICIT { cert },
+# signerInfos { `si` } } } — shared by the three PKCS#7 builders. Returns the
+# whole ContentInfo as a dv, or 0 (including when it would exceed AC_MAX_P7,
+# the most the verifier reads, so no caller ever receives a longer blob).
+fn _ac_content_info(eci, cert, clen, si): i64 {
+    var digalgs = _der_wrap(0x31, 1, der_algid_null(&_OID_SHA256, 9), 0, 0, 0, 0);
+    var certs = der_tlv(0xa0, cert, clen);
+    var sis = _der_wrap(0x31, 1, si, 0, 0, 0, 0);
+    var sd = _der_wrap(0x30, 5, der_int_small(1), digalgs, eci, certs, sis);
+    var sd0 = _der_wrap(0xa0, 1, sd, 0, 0, 0, 0);
+    var ci = _der_wrap(0x30, 2, der_oid_raw(&_OID_SIGNED_DATA, 9), sd0, 0, 0, 0);
+    if (ci == 0) { return 0; }
+    if (dv_len(ci) > AC_MAX_P7) { return 0; }
+    return ci;
+}
+
+# A signer certificate the builders accept: 1 .. AC_MAX_P7 bytes. Anything
+# longer cannot fit a PKCS#7 the verifier would read, and refusing it first
+# keeps every allocation below bounded by a small multiple of AC_MAX_P7.
+fn _ac_cert_len_ok(clen): bool {
+    if (clen < 1) { return false; }
+    if (clen > AC_MAX_P7) { return false; }
+    return true;
+}
+
+# Copy a builder's dv into the caller's `out`; return its length, or -1 when
+# the builder failed (dv 0).
+fn _ac_dv_out(ci, out): i64 {
+    if (ci == 0) { return 0 - 1; }
+    memcpy(out, dv_ptr(ci), dv_len(ci));
+    return dv_len(ci);
+}
+
+# The RSA Authenticode PKCS#7 over `pe_hash32`, as a dv (0 on any failure).
+#
+# 3.14.1 (AUTH-1): the signature covers SpcIndirectDataContent's CONTENTS,
+# without its SEQUENCE tag and length — PKCS#7 v1.5 section 9.3, and what
+# EDK2's AuthenticodeVerify hands Pkcs7Verify (it skips the 2-4 header bytes),
+# osslsigncode and Windows compute. Through 3.14.0 sigil signed the whole TLV,
+# so EDK2 firmware refused every image sigil signed.
+# 3.14.1 (AUTH-2): the signature buffer holds the largest modulus the signer
+# takes (512 bytes, RSA-4096) and the length is the signer's return value.
+# Through 3.14.0 it was 256 bytes, and an RSA-3072/4096 key wrote 128-256
+# bytes past it before the `!= 256` check ran.
+fn _ac_p7_rsa(pe_hash32, key, cert, clen): i64 {
+    if (_ac_cert_len_ok(clen) != 1) { return 0; }
+    var nlen = load64(key + RSAK_NLEN);
+    if (nlen < 1) { return 0; }
+    if (nlen > 512) { return 0; }
+    _ac_oids_init();
+    var spc = _spc_indirect_data(pe_hash32);
+    if (spc == 0) { return 0; }
+    var h = _der_hdr_len(dv_ptr(spc));
+    var sig[512];
+    var siglen = rsa_pkcs1v15_sign_sha256(key, dv_ptr(spc) + h, dv_len(spc) - h, &sig);
+    if (siglen < 1) { return 0; }
+    var si = _ac_signer_info(cert, clen, der_algid_null(&_OID_RSA, 9), &sig, siglen);
+    var eci = _der_wrap(0x30, 2, der_oid_raw(&_OID_SPC_INDIRECT, 10), _der_wrap(0xa0, 1, spc, 0, 0, 0, 0), 0, 0, 0);
+    return _ac_content_info(eci, cert, clen, si);
 }
 
 # ================================================================
 # authenticode_pkcs7_sign — build the Authenticode PKCS#7 SignedData DER over a
-# PE Authenticode hash. `key` = a loaded rsa privkey (rsa_privkey_from_der);
-# `cert`/`clen` = the signer's X.509 cert DER. Writes the DER into `out` (caller
-# buffer, must be large enough) and returns its length, or -1.
+# PE Authenticode hash. `key` = a loaded rsa privkey (rsa_privkey_from_der,
+# up to RSA-4096); `cert`/`clen` = the signer's X.509 cert DER. Writes the DER
+# into `out` (caller buffer; AC_MAX_P7 bytes always suffice — a PKCS#7 that
+# would be longer is refused) and returns its length, or -1.
 # SignerInfo uses no signed attributes: encryptedDigest = RSA-PKCS1v15-SHA256
-# over the SpcIndirectDataContent DER.
+# over the CONTENTS of SpcIndirectDataContent (no SEQUENCE header; 3.14.1).
 # ================================================================
 fn authenticode_pkcs7_sign(pe_hash32, key, cert, clen, out): i64 {
-    _ac_oids_init();
-    var spc = _spc_indirect_data(pe_hash32);
-    # sign SHA-256 over the SpcIndirectDataContent DER
-    var digest[32];
-    sha256(dv_ptr(spc), dv_len(spc), &digest);
-    var sig[256];
-    if (rsa_pkcs1v15_sign_sha256(key, dv_ptr(spc), dv_len(spc), &sig) != 256) { return 0 - 1; }
-    var siglen = 256;
-
-    # SignerInfo
-    var ias = _cert_issuer_and_serial(cert, clen);
-    if (ias == 0) { return 0 - 1; }
-    var si = vec_new();
-    vec_push(si, der_int_small(1));                             # version
-    vec_push(si, ias);                                          # issuerAndSerialNumber
-    vec_push(si, der_algid_null(&_OID_SHA256, 9));              # digestAlgorithm
-    vec_push(si, der_algid_null(&_OID_RSA, 9));                 # digestEncryptionAlgorithm
-    vec_push(si, der_octet(&sig, siglen));                      # encryptedDigest
-    var signerinfo = der_seq(si);
-    var siset = vec_new(); vec_push(siset, signerinfo);
-    var signerinfos = der_set(siset);
-
-    # encapContentInfo = SEQUENCE { OID SPC_INDIRECT_DATA, [0] EXPLICIT SpcIndirectDataContent }
-    var eciv = vec_new();
-    vec_push(eciv, der_oid_raw(&_OID_SPC_INDIRECT, 10));
-    var ec0 = vec_new(); vec_push(ec0, spc);
-    vec_push(eciv, der_tlv(0xa0, dv_ptr(_dv_concat(ec0)), dv_len(_dv_concat(ec0))));
-    var eci = der_seq(eciv);
-
-    # certificates [0] IMPLICIT { cert }
-    var certdv = der_raw(cert, clen);
-    var cv = vec_new(); vec_push(cv, certdv);
-    var certs = der_tlv(0xa0, dv_ptr(_dv_concat(cv)), dv_len(_dv_concat(cv)));
-
-    # digestAlgorithms SET { AlgId(sha256) }
-    var dav = vec_new(); vec_push(dav, der_algid_null(&_OID_SHA256, 9));
-    var digalgs = der_set(dav);
-
-    # SignedData
-    var sd = vec_new();
-    vec_push(sd, der_int_small(1));      # version
-    vec_push(sd, digalgs);
-    vec_push(sd, eci);
-    vec_push(sd, certs);
-    vec_push(sd, signerinfos);
-    var signeddata = der_seq(sd);
-
-    # ContentInfo = SEQUENCE { OID signedData, [0] EXPLICIT SignedData }
-    var civ = vec_new();
-    vec_push(civ, der_oid_raw(&_OID_SIGNED_DATA, 9));
-    var c0 = vec_new(); vec_push(c0, signeddata);
-    vec_push(civ, der_tlv(0xa0, dv_ptr(_dv_concat(c0)), dv_len(_dv_concat(c0))));
-    var ci = der_seq(civ);
-
-    memcpy(out, dv_ptr(ci), dv_len(ci));
-    return dv_len(ci);
+    return _ac_dv_out(_ac_p7_rsa(pe_hash32, key, cert, clen), out);
 }
 
 # ================================================================
@@ -498,61 +647,79 @@ fn _wr32(buf, off, v): i64 {
     store8(buf + off + 2, (v >> 16) & 0xFF); store8(buf + off + 3, (v >> 24) & 0xFF); return 0;
 }
 
+# Shared sign core for every entry point. `alg` 0 = RSA (`key` an RSAK
+# struct), 1 = ECDSA P-256 (`key` the 32-byte scalar). `out_cap` < 0 means
+# the caller sized `out` by the documented bound (pe_len + 7 + 8 + AC_MAX_P7
+# + 7, which always suffices); otherwise nothing is written at or past
+# out + out_cap. Writes 0 to `out_len` on failure.
+#
+# Lay the image down FIRST, including the alignment pad, then hash `out` up to
+# `cert_start`. 3.12.2 correctness fix: through 3.12.1 this hashed
+# `pe[0, pe_len)` — EXCLUDING the `cert_start - pe_len` zero pad it then wrote
+# into the file. The Authenticode spec hashes the image up to the start of the
+# attribute-certificate table, which INCLUDES that pad, and that is what
+# firmware / sbverify / Windows recompute; for a `pe_len` not a multiple of 8
+# the signature covered a different span than any spec verifier checks.
+# `tests/tcyr/authenticode.tcyr` signs a 253-byte image to pin this.
+fn _ac_pe_sign_core(pe, pe_len, alg, key, cert, clen, out, out_cap, out_len): i64 {
+    store64(out_len, 0);
+    if (pe_len < 0x40) { return 0 - 1; }
+    if (pe_len > 0xFFFFFFFF - AC_MAX_P7 - 32) { return 0 - 1; }   # table offset/size are u32
+    var cert_start = (pe_len + 7) & (0 - 8);      # 8-byte-align the image end
+    if (out_cap >= 0) { if (cert_start > out_cap) { return 0 - 1; } }
+    memcpy(out, pe, pe_len);
+    memset(out + pe_len, 0, cert_start - pe_len);           # header-alignment pad
+
+    var cks = 0;
+    var sec = 0;
+    if (_ac_pe_dirs(out, cert_start, &cks, &sec) != 0) { return 0 - 1; }
+    var h[32];
+    if (_ac_pe_hash_range(out, cert_start, cert_start, &h) != 0) { return 0 - 1; }
+    var ci = 0;
+    if (alg == 0) { ci = _ac_p7_rsa(&h, key, cert, clen); }
+    if (alg == 1) { ci = _ac_p7_p256(&h, key, cert, clen); }
+    if (ci == 0) { return 0 - 1; }
+    var p7len = dv_len(ci);
+
+    var dwLength = 8 + p7len;                      # WIN_CERTIFICATE header + cert
+    var entry = (dwLength + 7) & (0 - 8);          # padded to 8-byte multiple
+    var total = cert_start + entry;
+    if (out_cap >= 0) { if (total > out_cap) { return 0 - 1; } }
+
+    _wr32(out, cert_start, dwLength);
+    _wr16(out, cert_start + 4, 0x0200);                    # WIN_CERT_REVISION_2_0
+    _wr16(out, cert_start + 6, 0x0002);                    # WIN_CERT_TYPE_PKCS_SIGNED_DATA
+    memcpy(out + cert_start + 8, dv_ptr(ci), p7len);
+    memset(out + cert_start + 8 + p7len, 0, entry - dwLength);   # cert-entry pad
+
+    # point the Security data directory (index 4) at the cert table
+    _wr32(out, sec, cert_start);          # RVA field holds the FILE OFFSET for the cert table
+    _wr32(out, sec + 4, entry);           # size of the cert table
+
+    store64(out_len, total);
+    return 0;
+}
+
 # Authenticode-sign a PE for UEFI Secure Boot (the top-level entry point, the
 # sovereign equivalent of `sbsign`). Computes the Authenticode hash, wraps it in
 # a PKCS#7 SignedData signed with the db RSA `key` + `cert` (clen bytes, raw DER),
 # and appends the WIN_CERTIFICATE-framed blob to the PE, updating the security
 # data directory. Writes the signed image to `out` and its length to `out_len`
-# (an i64* cell). Returns 0 on success, -1 on failure. `out` must have room for
-# pe_len + ~(clen + a few KB); callers size it at pe_len + clen + 4096.
+# (an i64* cell). Returns 0 on success, -1 on failure. `out` must hold
+# pe_len + 7 + 8 + AC_MAX_P7 + 7 bytes, which always suffices (the PKCS#7 never
+# exceeds AC_MAX_P7); `authenticode_pe_sign_ex` takes a capacity instead.
+# Since 3.14.1 the image's section table and section raw data must lie inside
+# the image (AUTH-6), and the signature covers SpcIndirectDataContent's
+# contents as EDK2 checks it (AUTH-1).
 fn authenticode_pe_sign(pe, pe_len, key, cert, clen, out, out_len): i64 {
-    var cert_start = (pe_len + 7) & (0 - 8);      # 8-byte-align the image end
+    return _ac_pe_sign_core(pe, pe_len, 0, key, cert, clen, out, 0 - 1, out_len);
+}
 
-    # Lay the image down FIRST, including the alignment pad, then hash `out`
-    # up to `cert_start`.
-    #
-    # 3.12.2 correctness fix. Through 3.12.1 this hashed `pe[0, pe_len)` —
-    # i.e. it EXCLUDED the `cert_start - pe_len` zero pad that it then wrote
-    # into the file. The Authenticode spec hashes the image up to the start
-    # of the attribute-certificate table, which INCLUDES that pad, and that is
-    # what firmware / sbverify / Windows recompute. For any `pe_len` not a
-    # multiple of 8 the signature therefore covered a different byte range
-    # than a spec verifier checks, producing a structurally valid signature on
-    # an image firmware would REJECT. It went unnoticed because PE file
-    # alignment is 512 and the test fixture is 256 bytes — both 8-aligned,
-    # where the two spans coincide and the emitted bytes are identical.
-    # `tests/tcyr/authenticode.tcyr` now signs a 253-byte image to pin this.
-    memcpy(out, pe, pe_len);
-    memset(out + pe_len, 0, cert_start - pe_len);           # header-alignment pad
-
-    var h[32];
-    if (_ac_pe_hash_range(out, cert_start, cert_start, &h) != 0) { return 0 - 1; }
-    var p7 = alloc(32768);
-    var p7len = authenticode_pkcs7_sign(&h, key, cert, clen, p7);
-    if (p7len < 0) { return 0 - 1; }
-
-    var dwLength = 8 + p7len;                      # WIN_CERTIFICATE header + cert
-    var entry = (dwLength + 7) & (0 - 8);          # padded to 8-byte multiple
-    var total = cert_start + entry;
-
-    _wr32(out, cert_start, dwLength);
-    _wr16(out, cert_start + 4, 0x0200);                    # WIN_CERT_REVISION_2_0
-    _wr16(out, cert_start + 6, 0x0002);                    # WIN_CERT_TYPE_PKCS_SIGNED_DATA
-    memcpy(out + cert_start + 8, p7, p7len);
-    memset(out + cert_start + 8 + p7len, 0, entry - dwLength);   # cert-entry pad
-
-    # point the Security data directory (index 4) at the cert table
-    var lfanew = _pe_rd32(out, 0x3C);
-    var opt = lfanew + 24;
-    var magic = _pe_rd16(out, opt);
-    var ddir = opt + 112;
-    if (magic == 0x10B) { ddir = opt + 96; }
-    var secdir = ddir + 4 * 8;
-    _wr32(out, secdir, cert_start);       # RVA field holds the FILE OFFSET for the cert table
-    _wr32(out, secdir + 4, entry);        # size of the cert table
-
-    store64(out_len, total);
-    return 0;
+# As `authenticode_pe_sign`, writing nothing at or past out + out_cap: returns
+# -1 (and 0 in `out_len`) when the signed image would not fit. 3.14.1.
+fn authenticode_pe_sign_ex(pe, pe_len, key, cert, clen, out, out_cap, out_len): i64 {
+    if (out_cap < 0) { store64(out_len, 0); return 0 - 1; }
+    return _ac_pe_sign_core(pe, pe_len, 0, key, cert, clen, out, out_cap, out_len);
 }
 
 # ================================================================
@@ -577,65 +744,82 @@ fn authenticode_pe_sign(pe, pe_len, key, cert, clen, out, out_len): i64 {
 # to know *why* use the `_ex` forms, which write an AC_VERR_* code.
 #
 # WHAT IS CHECKED, in order:
-#   1. PE headers parse and declare a security data directory.
+#   1. PE headers parse and declare a security data directory, which ends
+#      inside the optional header (SizeOfOptionalHeader).
 #   2. The attribute-certificate table lies inside the file, is 8-byte
 #      aligned, and is the file trailer.
 #   3. The WIN_CERTIFICATE header is rev 0x0200 / type PKCS_SIGNED_DATA and
 #      its dwLength accounts for the whole table (no un-inspected entries).
-#   4. The PKCS#7 ContentInfo/SignedData/SpcIndirectDataContent parses.
-#   5. The Authenticode image hash, recomputed over the signed image with the
-#      signature region excluded, equals the embedded messageDigest.
+#   4. The PKCS#7 ContentInfo/SignedData/SpcIndirectDataContent parses, every
+#      child TLV inside its parent (3.14.1, AUTH-5).
+#   5. The section table and every section's raw data lie before the table
+#      (3.14.1, AUTH-6), and the Authenticode image hash, recomputed over the
+#      signed image with the signature region excluded, equals the embedded
+#      messageDigest.
 #   6. The SignerInfo's issuerAndSerialNumber selects one of the embedded
 #      certificates, and that certificate parses as X.509 v3.
-#   7. That certificate is trusted (anchor equality, or a chain to a root).
+#   7. That certificate is trusted (anchor equality, or a chain to a root —
+#      and in chain mode a leaf fit for code signing: keyUsage, when present,
+#      has digitalSignature, and extendedKeyUsage, when present, lists
+#      codeSigning or anyExtendedKeyUsage; 3.14.1, AUTH-4).
 #   8. The signature over the signed content verifies under its public key.
+#      The signed content is SpcIndirectDataContent's CONTENTS, without its
+#      SEQUENCE tag and length, as EDK2 / osslsigncode / Windows have it
+#      (3.14.1, AUTH-1; sigil hashed the whole TLV through 3.14.0).
 # A failure at any step is a failure of the whole predicate.
+#
+# THREADING (3.14.1, AUTH-3): every verify is self-contained — its descriptor,
+# digests, cert structs and RSA key blocks live in its own stack frame — so
+# any number of threads may verify at once. Through 3.14.0 the cert structs
+# came from one module-global arena reset by every call, and two concurrent
+# verifies crashed or checked one image's signature with the other's key.
 # ================================================================
 
-var WIN_CERT_REVISION_2_0          = 0x0200;
-var WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002;
+const WIN_CERT_REVISION_2_0 = 0x0200;
+const WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002;
 
 # Work bounds. These cap parse effort on hostile input; they are not
-# protocol limits. AC_MAX_P7 mirrors the sign path's alloc(32768).
-var AC_MAX_P7             = 32768;
-var AC_MAX_SIGNED_ATTRS   = 8192;
-var AC_MAX_EMBEDDED_CERTS = 8;
+# protocol limits. The sign path refuses to build a PKCS#7 longer than
+# AC_MAX_P7, so everything sigil signs, sigil can read.
+const AC_MAX_P7 = 32768;
+const AC_MAX_SIGNED_ATTRS = 8192;
+const AC_MAX_EMBEDDED_CERTS = 8;
 
 # Diagnostic reason codes for the `_ex` entry points. 0 == verified.
-var AC_VOK             = 0;
-var AC_VERR_PE         = 1;    # DOS/PE header malformed or truncated
-var AC_VERR_NO_SIG     = 2;    # security data directory empty (unsigned image)
-var AC_VERR_CERTTAB    = 3;    # cert-table offset/size out of bounds or unaligned
-var AC_VERR_WINCERT    = 4;    # WIN_CERTIFICATE header bad (dwLength/rev/type)
-var AC_VERR_PKCS7      = 5;    # ContentInfo / SignedData structure malformed
-var AC_VERR_CONTENT    = 6;    # SpcIndirectDataContent malformed / wrong OID / digest != 32B
-var AC_VERR_IMAGE_HASH = 7;    # recomputed PE hash != embedded messageDigest
-var AC_VERR_SIGNER     = 8;    # signer cert absent / issuerAndSerial mismatch / bad key
-var AC_VERR_ATTRS      = 9;    # signedAttrs malformed or its messageDigest mismatched
-var AC_VERR_SIGNATURE  = 10;   # signature verify failed
-var AC_VERR_TRUST      = 11;   # signer cert is not trusted
-var AC_VERR_EXPIRED    = 12;   # signer cert outside its validity window
+const AC_VOK = 0;
+const AC_VERR_PE = 1;    # DOS/PE header or section table malformed or truncated
+const AC_VERR_NO_SIG = 2;    # security data directory empty (unsigned image)
+const AC_VERR_CERTTAB = 3;    # cert-table offset/size out of bounds or unaligned
+const AC_VERR_WINCERT = 4;    # WIN_CERTIFICATE header bad (dwLength/rev/type)
+const AC_VERR_PKCS7 = 5;    # ContentInfo / SignedData structure malformed
+const AC_VERR_CONTENT = 6;    # SpcIndirectDataContent malformed / wrong OID / digest != 32B
+const AC_VERR_IMAGE_HASH = 7;    # recomputed PE hash != embedded messageDigest
+const AC_VERR_SIGNER = 8;    # signer cert absent / issuerAndSerial mismatch / bad key
+const AC_VERR_ATTRS = 9;    # signedAttrs malformed or its messageDigest mismatched
+const AC_VERR_SIGNATURE = 10;   # signature verify failed
+const AC_VERR_TRUST = 11;   # signer cert not trusted (or, chain mode, unfit for code signing)
+const AC_VERR_EXPIRED = 12;   # signer cert outside its validity window
 
 # Parsed-PKCS#7 descriptor layout. All offsets are relative to the start of
 # the PKCS#7 blob. Note the deliberate asymmetry, which exists so the
 # issuerAndSerialNumber match can compare like with like against x509.cyr's
 # cert struct: ISS is a FULL TLV (matching the cert's issuer at +48/+56)
 # while SER is INTEGER **content** (matching the cert's serial at +32/+40).
-var AC_P7_SPC_OFF  = 0;    # SpcIndirectDataContent, FULL TLV
-var AC_P7_SPC_LEN  = 8;
-var AC_P7_MD_OFF   = 16;   # the 32 messageDigest octets inside SpcIndirectData
-var AC_P7_CERTS_OFF = 24;  # certificates [0] IMPLICIT content span
-var AC_P7_CERTS_LEN = 32;
-var AC_P7_SIG_OFF  = 40;   # encryptedDigest OCTET STRING content
-var AC_P7_SIG_LEN  = 48;
-var AC_P7_ATTR_OFF = 56;   # [0] IMPLICIT signedAttrs FULL TLV, or 0 if absent
-var AC_P7_ATTR_LEN = 64;
-var AC_P7_ISS_OFF  = 72;   # SignerInfo issuer Name, FULL TLV
-var AC_P7_ISS_LEN  = 80;
-var AC_P7_SER_OFF  = 88;   # SignerInfo serialNumber INTEGER content
-var AC_P7_SER_LEN  = 96;
-var AC_P7_SIGALG   = 104;  # 0 = RSA PKCS#1 v1.5, 1 = ECDSA P-256
-var AC_P7_SIZE     = 112;
+const AC_P7_SPC_OFF = 0;    # SpcIndirectDataContent CONTENTS (after its SEQUENCE header; 3.14.1)
+const AC_P7_SPC_LEN = 8;
+const AC_P7_MD_OFF = 16;   # the 32 messageDigest octets inside SpcIndirectData
+const AC_P7_CERTS_OFF = 24;  # certificates [0] IMPLICIT content span
+const AC_P7_CERTS_LEN = 32;
+const AC_P7_SIG_OFF = 40;   # encryptedDigest OCTET STRING content
+const AC_P7_SIG_LEN = 48;
+const AC_P7_ATTR_OFF = 56;   # [0] IMPLICIT signedAttrs FULL TLV, or 0 if absent
+const AC_P7_ATTR_LEN = 64;
+const AC_P7_ISS_OFF = 72;   # SignerInfo issuer Name, FULL TLV
+const AC_P7_ISS_LEN = 80;
+const AC_P7_SER_OFF = 88;   # SignerInfo serialNumber INTEGER content
+const AC_P7_SER_LEN = 96;
+const AC_P7_SIGALG = 104;  # 0 = RSA PKCS#1 v1.5, 1 = ECDSA P-256
+const AC_P7_SIZE = 112;
 
 # Parse and validate the WIN_CERTIFICATE header at `tab_off`, yielding the
 # embedded PKCS#7 span. Mirror image of what `authenticode_pe_sign` emits.
@@ -660,19 +844,29 @@ fn _ac_win_cert(pe, pe_len, tab_off, tab_size, out_p7_off, out_p7_len): i64 {
     return 0;
 }
 
+# CHILD INSIDE PARENT (3.14.1, AUTH-5). Every der_walk below passes the END of
+# the enclosing TLV as its bound — never the blob's length — so a child that
+# runs past its parent fails to parse, as x509_parse_into and
+# rsa_pubkey_from_der have required since 6.7.18's D1. Through 3.14.0 the
+# inner walks were bounded by the whole blob, and an AlgorithmIdentifier
+# straddling the digestAlgorithms SET (unsigned bytes) still verified: a parse
+# OpenSSL and EDK2 refuse.
+
 # Walk a SEQUENCE OF AlgorithmIdentifier looking for one whose OID equals
-# `oid`/`oid_len`. `pos`/`end` bound the SET/SEQUENCE content. Returns 1/0.
+# `oid`/`oid_len`. `pos`/`end` bound the SET/SEQUENCE content; `p7_len` is
+# not a bound here (each entry is walked inside `end`). Returns 1/0.
 fn _ac_algid_set_has(p7, p7_len, pos, end, oid, oid_len): i64 {
+    if (end > p7_len) { return 0; }
     var cur = pos;
     var guard = 0;
     while (cur < end) {
         if (guard > 16) { return 0; }
         guard = guard + 1;
         var ac = 0; var an = 0;
-        if (der_walk(p7, p7_len, cur, 0x30, &ac, &an) < 0) { return 0; }
+        if (der_walk(p7, end, cur, 0x30, &ac, &an) < 0) { return 0; }
         if (an <= cur) { return 0; }               # cursor must advance
         var oc = 0; var on = 0;
-        var ol = der_walk(p7, p7_len, ac, 0x06, &oc, &on);
+        var ol = der_walk(p7, an, ac, 0x06, &oc, &on);
         if (ol >= 0) {
             if (_oid_eq(p7, oc, ol, oid, oid_len) == 1) { return 1; }
         }
@@ -681,12 +875,14 @@ fn _ac_algid_set_has(p7, p7_len, pos, end, oid, oid_len): i64 {
     return 0;
 }
 
-# Match one AlgorithmIdentifier TLV at `pos` against `oid`. Returns 1/0.
-fn _ac_algid_is(p7, p7_len, pos, oid, oid_len): i64 {
+# Match one AlgorithmIdentifier TLV at `pos` against `oid`. `bound` is the end
+# of the enclosing TLV: the AlgId lies inside it and its OID inside the AlgId.
+# Returns 1/0.
+fn _ac_algid_is(p7, bound, pos, oid, oid_len): i64 {
     var ac = 0; var an = 0;
-    if (der_walk(p7, p7_len, pos, 0x30, &ac, &an) < 0) { return 0; }
+    if (der_walk(p7, bound, pos, 0x30, &ac, &an) < 0) { return 0; }
     var oc = 0; var on = 0;
-    var ol = der_walk(p7, p7_len, ac, 0x06, &oc, &on);
+    var ol = der_walk(p7, an, ac, 0x06, &oc, &on);
     if (ol < 0) { return 0; }
     return _oid_eq(p7, oc, ol, oid, oid_len);
 }
@@ -695,59 +891,62 @@ fn _ac_algid_is(p7, p7_len, pos, oid, oid_len): i64 {
 #   SpcIndirectDataContent ::= SEQUENCE {
 #       data          SEQUENCE { OID spcPEImage, SpcPeImageData },
 #       messageDigest SEQUENCE { AlgorithmIdentifier(sha256), OCTET STRING } }
-# `spc_off` is the TLV's tag position. Returns the content offset of the
-# 32-byte digest, or -1.
-fn _ac_spc_digest(p7, p7_len, spc_off): i64 {
+# `spc_off` is the TLV's tag position and `bound` the end of the [0] that
+# holds it. Returns the content offset of the 32-byte digest, or -1.
+fn _ac_spc_digest(p7, bound, spc_off): i64 {
     var sc = 0; var sn = 0;
-    if (der_walk(p7, p7_len, spc_off, 0x30, &sc, &sn) < 0) { return 0 - 1; }
+    if (der_walk(p7, bound, spc_off, 0x30, &sc, &sn) < 0) { return 0 - 1; }
     var spc_end = sn;
     # data SEQUENCE — its OID must be spcPEImage; the SpcPeImageData body is
     # not load-bearing for the digest, so it is skipped wholesale.
     var dc = 0; var dn = 0;
-    if (der_walk(p7, p7_len, sc, 0x30, &dc, &dn) < 0) { return 0 - 1; }
+    if (der_walk(p7, spc_end, sc, 0x30, &dc, &dn) < 0) { return 0 - 1; }
     var doc = 0; var don = 0;
-    var dol = der_walk(p7, p7_len, dc, 0x06, &doc, &don);
+    var dol = der_walk(p7, dn, dc, 0x06, &doc, &don);
     if (dol < 0) { return 0 - 1; }
     if (_oid_eq(p7, doc, dol, &_OID_SPC_PE_IMAGE, 10) != 1) { return 0 - 1; }
     # messageDigest SEQUENCE
     var mc = 0; var mn = 0;
-    if (der_walk(p7, p7_len, dn, 0x30, &mc, &mn) < 0) { return 0 - 1; }
+    if (der_walk(p7, spc_end, dn, 0x30, &mc, &mn) < 0) { return 0 - 1; }
     if (mn != spc_end) { return 0 - 1; }           # no trailing slack
-    if (_ac_algid_is(p7, p7_len, mc, &_OID_SHA256, 9) != 1) { return 0 - 1; }
+    if (_ac_algid_is(p7, mn, mc, &_OID_SHA256, 9) != 1) { return 0 - 1; }
     var ac = 0; var an = 0;
-    if (der_walk(p7, p7_len, mc, 0x30, &ac, &an) < 0) { return 0 - 1; }
+    if (der_walk(p7, mn, mc, 0x30, &ac, &an) < 0) { return 0 - 1; }
     var oc = 0; var on = 0;
-    var olen = der_walk(p7, p7_len, an, 0x04, &oc, &on);
+    var olen = der_walk(p7, mn, an, 0x04, &oc, &on);
     if (olen != 32) { return 0 - 1; }              # EXACTLY 32, not >= 32
     if (on != mn) { return 0 - 1; }                # no trailing slack
     return oc;
 }
 
 # Locate a CMS Attribute by OID inside a signedAttrs span and return its
-# single value TLV. `attr_c`/`attr_end` bound the [0] IMPLICIT content.
+# single value TLV. `attr_c`/`attr_end` bound the [0] IMPLICIT content: each
+# Attribute lies inside it, and its OID, SET and value inside the Attribute.
 # Writes the value's tag position and total TLV length; returns 1/0.
 fn _ac_attr_find(p7, p7_len, attr_c, attr_end, oid, oid_len, out_val_off, out_val_len): i64 {
+    if (attr_end > p7_len) { return 0; }
     var cur = attr_c;
     var guard = 0;
     while (cur < attr_end) {
         if (guard > 32) { return 0; }
         guard = guard + 1;
         var ac = 0; var an = 0;
-        if (der_walk(p7, p7_len, cur, 0x30, &ac, &an) < 0) { return 0; }
+        if (der_walk(p7, attr_end, cur, 0x30, &ac, &an) < 0) { return 0; }
         if (an <= cur) { return 0; }
         var oc = 0; var on = 0;
-        var ol = der_walk(p7, p7_len, ac, 0x06, &oc, &on);
+        var ol = der_walk(p7, an, ac, 0x06, &oc, &on);
         if (ol < 0) { return 0; }
         if (_oid_eq(p7, oc, ol, oid, oid_len) == 1) {
             var vc = 0; var vn = 0;
-            if (der_walk(p7, p7_len, on, 0x31, &vc, &vn) < 0) { return 0; }   # SET OF
+            if (der_walk(p7, an, on, 0x31, &vc, &vn) < 0) { return 0; }   # SET OF
             if (vn != an) { return 0; }            # the SET must end the Attribute
+            if (vc >= vn) { return 0; }            # an empty SET has no value
             # Exactly one value, filling the SET. The value's tag is whatever
             # the attribute defines (OID for contentType, OCTET STRING for
             # messageDigest), so it is read from the buffer and re-asserted
             # through der_walk rather than assumed.
             var ic = 0; var inx = 0;
-            if (der_walk(p7, p7_len, vc, load8(p7 + vc) & 0xFF, &ic, &inx) < 0) { return 0; }
+            if (der_walk(p7, vn, vc, load8(p7 + vc) & 0xFF, &ic, &inx) < 0) { return 0; }
             if (inx != vn) { return 0; }
             store64(out_val_off, vc);
             store64(out_val_len, inx - vc);
@@ -776,50 +975,50 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     if (der_walk(p7, p7_len, 0, 0x30, &ci_c, &ci_n) < 0) { return 0 - 1; }
     if (ci_n != p7_len) { return 0 - 1; }              # no trailing garbage
     var oc = 0; var on = 0;
-    var ol = der_walk(p7, p7_len, ci_c, 0x06, &oc, &on);
+    var ol = der_walk(p7, ci_n, ci_c, 0x06, &oc, &on);
     if (ol < 0) { return 0 - 1; }
     if (_oid_eq(p7, oc, ol, &_OID_SIGNED_DATA, 9) != 1) { return 0 - 1; }
     var e_c = 0; var e_n = 0;
-    if (der_walk(p7, p7_len, on, 0xA0, &e_c, &e_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, ci_n, on, 0xA0, &e_c, &e_n) < 0) { return 0 - 1; }
     if (e_n != ci_n) { return 0 - 1; }
 
     # ---- SignedData --------------------------------------------------
     var sd_c = 0; var sd_n = 0;
-    if (der_walk(p7, p7_len, e_c, 0x30, &sd_c, &sd_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, e_n, e_c, 0x30, &sd_c, &sd_n) < 0) { return 0 - 1; }
     if (sd_n != e_n) { return 0 - 1; }
     var sd_end = sd_n;
 
     var vc = 0; var vn = 0;
-    var vl = der_walk(p7, p7_len, sd_c, 0x02, &vc, &vn);
+    var vl = der_walk(p7, sd_end, sd_c, 0x02, &vc, &vn);
     if (vl != 1) { return 0 - 1; }
     if ((load8(p7 + vc) & 0xFF) != 1) { return 0 - 1; }   # SignedData version 1
     var cur = vn;
 
     # digestAlgorithms SET — must advertise SHA-256.
     var da_c = 0; var da_n = 0;
-    if (der_walk(p7, p7_len, cur, 0x31, &da_c, &da_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, sd_end, cur, 0x31, &da_c, &da_n) < 0) { return 0 - 1; }
     if (_ac_algid_set_has(p7, p7_len, da_c, da_n, &_OID_SHA256, 9) != 1) { return 0 - 1; }
     cur = da_n;
 
     # encapContentInfo = SEQUENCE { OID spcIndirectData, [0] EXPLICIT Spc... }
     var ec_c = 0; var ec_n = 0;
-    if (der_walk(p7, p7_len, cur, 0x30, &ec_c, &ec_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, sd_end, cur, 0x30, &ec_c, &ec_n) < 0) { return 0 - 1; }
     var eo_c = 0; var eo_n = 0;
-    var eo_l = der_walk(p7, p7_len, ec_c, 0x06, &eo_c, &eo_n);
+    var eo_l = der_walk(p7, ec_n, ec_c, 0x06, &eo_c, &eo_n);
     if (eo_l < 0) { return 0 - 1; }
     if (_oid_eq(p7, eo_c, eo_l, &_OID_SPC_INDIRECT, 10) != 1) { return 0 - 1; }
     var x0_c = 0; var x0_n = 0;
-    if (der_walk(p7, p7_len, eo_n, 0xA0, &x0_c, &x0_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, ec_n, eo_n, 0xA0, &x0_c, &x0_n) < 0) { return 0 - 1; }
     if (x0_n != ec_n) { return 0 - 1; }
-    # The [0] must hold exactly one TLV, consuming all of it. `spc_off` is the
-    # SpcIndirectDataContent's TAG position — that whole TLV is what the
-    # signature covers, so its exact span matters.
+    # The [0] must hold exactly one TLV, consuming all of it. The signature
+    # covers that SpcIndirectDataContent's CONTENTS — sp_c .. sp_n, without
+    # its SEQUENCE tag and length — so that is the span recorded (AUTH-1).
     var sp_c = 0; var sp_n = 0;
-    if (der_walk(p7, p7_len, x0_c, 0x30, &sp_c, &sp_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, x0_n, x0_c, 0x30, &sp_c, &sp_n) < 0) { return 0 - 1; }
     if (sp_n != x0_n) { return 0 - 1; }
-    store64(d + AC_P7_SPC_OFF, x0_c);
-    store64(d + AC_P7_SPC_LEN, sp_n - x0_c);
-    var md = _ac_spc_digest(p7, p7_len, x0_c);
+    store64(d + AC_P7_SPC_OFF, sp_c);
+    store64(d + AC_P7_SPC_LEN, sp_n - sp_c);
+    var md = _ac_spc_digest(p7, x0_n, x0_c);
     if (md < 0) { return 0 - 1; }
     store64(d + AC_P7_MD_OFF, md);
     cur = ec_n;
@@ -828,7 +1027,7 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     # out-of-band cert store to fall back on).
     if (cur >= sd_end) { return 0 - 1; }
     var cs_c = 0; var cs_n = 0;
-    if (der_walk(p7, p7_len, cur, 0xA0, &cs_c, &cs_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, sd_end, cur, 0xA0, &cs_c, &cs_n) < 0) { return 0 - 1; }
     store64(d + AC_P7_CERTS_OFF, cs_c);
     store64(d + AC_P7_CERTS_LEN, cs_n - cs_c);
     cur = cs_n;
@@ -837,35 +1036,35 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     if (cur < sd_end) {
         if ((load8(p7 + cur) & 0xFF) == 0xA1) {
             var rc = 0; var rn = 0;
-            if (der_walk(p7, p7_len, cur, 0xA1, &rc, &rn) < 0) { return 0 - 1; }
+            if (der_walk(p7, sd_end, cur, 0xA1, &rc, &rn) < 0) { return 0 - 1; }
             cur = rn;
         }
     }
 
     # ---- signerInfos SET: exactly one SignerInfo ----------------------
     var si_c = 0; var si_n = 0;
-    if (der_walk(p7, p7_len, cur, 0x31, &si_c, &si_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, sd_end, cur, 0x31, &si_c, &si_n) < 0) { return 0 - 1; }
     if (si_n != sd_end) { return 0 - 1; }
     var s1_c = 0; var s1_n = 0;
-    if (der_walk(p7, p7_len, si_c, 0x30, &s1_c, &s1_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, si_n, si_c, 0x30, &s1_c, &s1_n) < 0) { return 0 - 1; }
     if (s1_n != si_n) { return 0 - 1; }        # exactly one signer, no slack
     var s_end = s1_n;
 
     var sv_c = 0; var sv_n = 0;
-    var sv_l = der_walk(p7, p7_len, s1_c, 0x02, &sv_c, &sv_n);
+    var sv_l = der_walk(p7, s_end, s1_c, 0x02, &sv_c, &sv_n);
     if (sv_l != 1) { return 0 - 1; }
     if ((load8(p7 + sv_c) & 0xFF) != 1) { return 0 - 1; }   # SignerInfo version 1
     cur = sv_n;
 
     # issuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber INTEGER }
     var ias_c = 0; var ias_n = 0;
-    if (der_walk(p7, p7_len, cur, 0x30, &ias_c, &ias_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, s_end, cur, 0x30, &ias_c, &ias_n) < 0) { return 0 - 1; }
     var iss_c = 0; var iss_n = 0;
-    if (der_walk(p7, p7_len, ias_c, 0x30, &iss_c, &iss_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, ias_n, ias_c, 0x30, &iss_c, &iss_n) < 0) { return 0 - 1; }
     store64(d + AC_P7_ISS_OFF, ias_c);              # FULL TLV (matches cert +48)
     store64(d + AC_P7_ISS_LEN, iss_n - ias_c);
     var ser_c = 0; var ser_n = 0;
-    var ser_l = der_walk(p7, p7_len, iss_n, 0x02, &ser_c, &ser_n);
+    var ser_l = der_walk(p7, ias_n, iss_n, 0x02, &ser_c, &ser_n);
     if (ser_l < 1) { return 0 - 1; }
     if (ser_l > 64) { return 0 - 1; }               # sanity bound on a serial
     if (ser_n != ias_n) { return 0 - 1; }
@@ -874,9 +1073,9 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     cur = ias_n;
 
     # digestAlgorithm AlgId — must be SHA-256.
-    if (_ac_algid_is(p7, p7_len, cur, &_OID_SHA256, 9) != 1) { return 0 - 1; }
+    if (_ac_algid_is(p7, s_end, cur, &_OID_SHA256, 9) != 1) { return 0 - 1; }
     var dg_c = 0; var dg_n = 0;
-    if (der_walk(p7, p7_len, cur, 0x30, &dg_c, &dg_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, s_end, cur, 0x30, &dg_c, &dg_n) < 0) { return 0 - 1; }
     cur = dg_n;
 
     # signedAttrs [0] IMPLICIT OPTIONAL. sigil's own signer emits none;
@@ -884,7 +1083,7 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     if (cur < s_end) {
         if ((load8(p7 + cur) & 0xFF) == 0xA0) {
             var at_c = 0; var at_n = 0;
-            if (der_walk(p7, p7_len, cur, 0xA0, &at_c, &at_n) < 0) { return 0 - 1; }
+            if (der_walk(p7, s_end, cur, 0xA0, &at_c, &at_n) < 0) { return 0 - 1; }
             if (at_n - cur > AC_MAX_SIGNED_ATTRS) { return 0 - 1; }
             store64(d + AC_P7_ATTR_OFF, cur);       # FULL TLV (tag position)
             store64(d + AC_P7_ATTR_LEN, at_n - cur);
@@ -895,18 +1094,18 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     # digestEncryptionAlgorithm AlgId — selects the signature scheme.
     if (cur >= s_end) { return 0 - 1; }
     var sa_c = 0; var sa_n = 0;
-    if (der_walk(p7, p7_len, cur, 0x30, &sa_c, &sa_n) < 0) { return 0 - 1; }
+    if (der_walk(p7, s_end, cur, 0x30, &sa_c, &sa_n) < 0) { return 0 - 1; }
     var alg = 0 - 1;
-    if (_ac_algid_is(p7, p7_len, cur, &_OID_RSA, 9) == 1) { alg = 0; }
-    if (_ac_algid_is(p7, p7_len, cur, &_OID_RSA_SHA256, 9) == 1) { alg = 0; }
-    if (_ac_algid_is(p7, p7_len, cur, &_OID_ECDSA_SHA256, 8) == 1) { alg = 1; }
+    if (_ac_algid_is(p7, s_end, cur, &_OID_RSA, 9) == 1) { alg = 0; }
+    if (_ac_algid_is(p7, s_end, cur, &_OID_RSA_SHA256, 9) == 1) { alg = 0; }
+    if (_ac_algid_is(p7, s_end, cur, &_OID_ECDSA_SHA256, 8) == 1) { alg = 1; }
     if (alg < 0) { return 0 - 1; }
     store64(d + AC_P7_SIGALG, alg);
     cur = sa_n;
 
     # encryptedDigest OCTET STRING.
     var sg_c = 0; var sg_n = 0;
-    var sg_l = der_walk(p7, p7_len, cur, 0x04, &sg_c, &sg_n);
+    var sg_l = der_walk(p7, s_end, cur, 0x04, &sg_c, &sg_n);
     if (sg_l < 1) { return 0 - 1; }
     if (sg_l > 512) { return 0 - 1; }
     store64(d + AC_P7_SIG_OFF, sg_c);
@@ -918,7 +1117,7 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     if (cur < s_end) {
         if ((load8(p7 + cur) & 0xFF) == 0xA1) {
             var uc = 0; var un = 0;
-            if (der_walk(p7, p7_len, cur, 0xA1, &uc, &un) < 0) { return 0 - 1; }
+            if (der_walk(p7, s_end, cur, 0xA1, &uc, &un) < 0) { return 0 - 1; }
             cur = un;
         }
     }
@@ -926,22 +1125,50 @@ fn _ac_p7_parse(p7, p7_len, d): i64 {
     return 0;
 }
 
-# Arena backing the verify path's cert structs and RSA key blocks. Created
-# once, `arena_reset` at the top of every verification so repeated verifies
-# reuse one buffer instead of drifting the global bump heap. 64 KB comfortably
-# holds AC_MAX_EMBEDDED_CERTS cert structs (X509_CERT_SIZE, 304 B, each) plus their 544-byte
-# RSA key blocks, with room to spare.
+# PER-CALL ARENA (3.14.1, AUTH-3). The cert structs and the 544-byte RSA key
+# blocks x509_parse_into extracts come from an arena, so a verify allocates
+# nothing on the bump heap (the 3.7.3 `_into` motivation: no permanent ~1 KB
+# drift per call for a consumer that verifies repeatedly). Through 3.14.0 that
+# arena was ONE module global, reset at the top of every verify and created by
+# a check-then-set lazy init — so concurrent verifies shared the signer's cert
+# struct (see THREADING above). Now each verify builds its own arena over a
+# buffer in its own stack frame, and nothing outlives the call.
 #
-# THREADING: this arena, like `x509_parse` / `x509_verify_chain` themselves,
-# is single-threaded by construction — the same posture as sigil's TEE verify
-# path (see x509.cyr's `_into` header). `authenticode_pe_verify` therefore
-# inherits that contract and must not be called concurrently. The stack
-# SHA-256 contexts and descriptor elsewhere on this path are per call
-# because that is free, not because it makes the entry re-entrant.
-var _ac_arena = 0;
-fn _ac_arena_init(): i64 {
-    if (_ac_arena == 0) { _ac_arena = arena_new(65536); }
-    return _ac_arena;
+# Sizing: one signer struct (X509_CERT_SIZE, 304 B), up to AC_MAX_EMBEDDED_CERTS
+# candidate parses of up to 640 B of side blocks each (the 544-byte RSA key
+# block, the 96-byte ECDSA signature block), and the chain-mode root (304 +
+# 640): 6,368 B. AC_ARENA_BYTES leaves room; running out makes x509_parse_into
+# return 0, which fails closed (AC_VERR_SIGNER / AC_VERR_TRUST).
+const AC_ARENA_BYTES = 8192;
+
+# Make `hdr` (64 bytes) an arena over `buf`/`cap` bytes of caller storage.
+# lib/alloc.cyr creates arenas only on the bump heap, so the header is written
+# here in its documented layout — {base, ptr, end, policy, first_chunk,
+# cur_chunk, chunk_size} plus poison mode's owner list at +56 — with no chunk
+# chain (arena_reset then rewinds to `base`) and the ARENA_FULL_NULL policy
+# (a request that does not fit returns 0). The layout is lib's, not sigil's,
+# so it is PROBED before use: one 8-byte request must be served and accounted
+# as 8 bytes used, and a reset must return it. A toolchain whose arena reads
+# its header differently fails the probe and the verify fails closed; the
+# 3.14.1 hardening test pins the same behaviour. Returns `hdr`, or 0.
+fn _ac_arena_on(hdr, buf, cap): i64 {
+    var base = (buf + 15) & (0 - 16);
+    var usable = cap - (base - buf);
+    if (usable < 64) { return 0; }
+    store64(hdr, base);                    # base
+    store64(hdr + 8, base);                # ptr
+    store64(hdr + 16, base + usable);      # end
+    store64(hdr + 24, ARENA_FULL_NULL);    # policy: fail, never grow or spill
+    store64(hdr + 32, 0);                  # first_chunk: none (reset rewinds to base)
+    store64(hdr + 40, 0);                  # cur_chunk
+    store64(hdr + 48, usable);             # chunk_size
+    store64(hdr + 56, 0);                  # poison mode's owner list
+    if (arena_alloc(hdr, 8) == 0) { return 0; }
+    if (arena_used(hdr) != 8) { return 0; }
+    if (arena_remaining(hdr) != usable - 8) { return 0; }
+    arena_reset(hdr);
+    if (arena_used(hdr) != 0) { return 0; }
+    return hdr;
 }
 
 # Byte-compare two spans. Length first, then a constant-time compare of the
@@ -955,11 +1182,13 @@ fn _ac_span_eq(a, a_off, a_len, b, b_off, b_len): i64 {
 
 # Walk the embedded `certificates [0]` span and return the tag offset of the
 # Certificate whose issuer + serialNumber match the SignerInfo's
-# issuerAndSerialNumber, parsing it into `c`. Writes the cert's TLV span
+# issuerAndSerialNumber, parsing it into `c` with side blocks from `arena`.
+# Each certificate is walked inside the [0]. Writes the cert's TLV span
 # through the caller's cells. Returns 1 on match, 0 otherwise.
-fn _ac_find_signer_cert(p7, p7_len, d, c, out_off, out_len): i64 {
+fn _ac_find_signer_cert(p7, p7_len, d, c, arena, out_off, out_len): i64 {
     var cur = load64(d + AC_P7_CERTS_OFF);
     var cend = cur + load64(d + AC_P7_CERTS_LEN);
+    if (cend > p7_len) { return 0; }
     var iss_off = load64(d + AC_P7_ISS_OFF);
     var iss_len = load64(d + AC_P7_ISS_LEN);
     var ser_off = load64(d + AC_P7_SER_OFF);
@@ -969,9 +1198,9 @@ fn _ac_find_signer_cert(p7, p7_len, d, c, out_off, out_len): i64 {
         if (n >= AC_MAX_EMBEDDED_CERTS) { return 0; }
         n = n + 1;
         var cc = 0; var cn = 0;
-        if (der_walk(p7, p7_len, cur, 0x30, &cc, &cn) < 0) { return 0; }
+        if (der_walk(p7, cend, cur, 0x30, &cc, &cn) < 0) { return 0; }
         if (cn <= cur) { return 0; }                 # cursor must advance
-        if (x509_parse_into(p7 + cur, cn - cur, c, _ac_arena) == 1) {
+        if (x509_parse_into(p7 + cur, cn - cur, c, arena) == 1) {
             # The cert struct stores issuer as a FULL TLV at +48/+56 and serial
             # as INTEGER CONTENT at +32/+40; the descriptor mirrors that split,
             # so both compares are like-for-like.
@@ -993,19 +1222,102 @@ fn _ac_find_signer_cert(p7, p7_len, d, c, out_off, out_len): i64 {
     return 0;
 }
 
+# Chain mode's signer-purpose check on the signer certificate's DER (3.14.1,
+# AUTH-4). x509_verify_chain leaves the leaf's keyUsage and extendedKeyUsage
+# to the consumer's walker, and this is that walker. Returns 1 when the cert
+# may sign code:
+#   * keyUsage absent, or present with digitalSignature (RFC 5280 §4.2.1.3);
+#     read from x509's parse (`ku`, the x509_cert_key_usage encoding);
+#   * extendedKeyUsage absent, or present and listing id-kp-codeSigning or
+#     anyExtendedKeyUsage (RFC 5280 §4.2.1.12; Windows' Authenticode rule).
+#     x509.cyr records only serverAuth / anyEKU, so the extension is read here.
+# A second extendedKeyUsage extension, or one that does not parse, is 0.
+fn _ac_leaf_fit_for_code(der, der_len, ku): i64 {
+    if ((ku & 0x100) != 0) {
+        if ((ku & 0x80) == 0) { return 0; }
+    }
+    var c1 = 0; var n1 = 0;
+    if (der_walk(der, der_len, 0, 0x30, &c1, &n1) < 0) { return 0; }      # Certificate
+    var t1 = 0; var t2 = 0;
+    if (der_walk(der, n1, c1, 0x30, &t1, &t2) < 0) { return 0; }          # tbsCertificate
+    # Skip tbs fields to the extensions [3] (0xA3), whatever their tags.
+    var cur = t1;
+    var ext_c = 0 - 1; var ext_n = 0;
+    var guard = 0;
+    while (cur < t2) {
+        if (guard > 12) { return 0; }
+        guard = guard + 1;
+        var tag = load8(der + cur) & 0xFF;
+        var fc = 0; var fn2 = 0;
+        if (der_walk(der, t2, cur, tag, &fc, &fn2) < 0) { return 0; }
+        if (tag == 0xA3) { ext_c = fc; ext_n = fn2; }
+        cur = fn2;
+    }
+    if (ext_c < 0) { return 1; }                     # no extensions at all
+    var xc = 0; var xn = 0;
+    if (der_walk(der, ext_n, ext_c, 0x30, &xc, &xn) < 0) { return 0; }    # Extensions
+    var seen = 0;
+    var ok = 1;
+    cur = xc;
+    guard = 0;
+    while (cur < xn) {
+        if (guard > 64) { return 0; }
+        guard = guard + 1;
+        var ec = 0; var en = 0;
+        if (der_walk(der, xn, cur, 0x30, &ec, &en) < 0) { return 0; }      # Extension
+        var oc = 0; var on = 0;
+        var ol = der_walk(der, en, ec, 0x06, &oc, &on);
+        if (ol < 0) { return 0; }
+        if (_oid_eq(der, oc, ol, &_OID_EXT_KEY_USAGE, 3) == 1) {
+            if (seen != 0) { return 0; }             # RFC 5280 §4.2: at most one
+            seen = 1;
+            var vp = on;
+            if (vp < en) {
+                if ((load8(der + vp) & 0xFF) == 0x01) {                      # critical BOOLEAN
+                    var bc = 0; var bn = 0;
+                    if (der_walk(der, en, vp, 0x01, &bc, &bn) < 0) { return 0; }
+                    vp = bn;
+                }
+            }
+            var vc = 0; var vn = 0;
+            if (der_walk(der, en, vp, 0x04, &vc, &vn) < 0) { return 0; }   # extnValue
+            if (vn != en) { return 0; }
+            var sc = 0; var sn = 0;
+            if (der_walk(der, vn, vc, 0x30, &sc, &sn) < 0) { return 0; }   # KeyPurposeId SEQ
+            if (sn != vn) { return 0; }
+            ok = 0;
+            var pc = sc;
+            var g2 = 0;
+            while (pc < sn) {
+                if (g2 > 64) { return 0; }
+                g2 = g2 + 1;
+                var kc = 0; var kn = 0;
+                var kl = der_walk(der, sn, pc, 0x06, &kc, &kn);
+                if (kl < 0) { return 0; }
+                if (_oid_eq(der, kc, kl, &_OID_KP_CODE_SIGNING, 8) == 1) { ok = 1; }
+                if (_oid_eq(der, kc, kl, &_OID_ANY_EKU, 4) == 1) { ok = 1; }
+                pc = kn;
+            }
+        }
+        cur = en;
+    }
+    return ok;
+}
+
 # Verify the SignerInfo signature. Two shapes, dispatched on whether
 # signedAttrs is present:
 #
 #  (a) No signedAttrs — what sigil's own signer emits. The signature covers
-#      the SpcIndirectDataContent TLV directly.
+#      SHA-256 of SpcIndirectDataContent's CONTENTS directly.
 #  (b) signedAttrs present — what Microsoft / osslsigncode emit. Per RFC 5652
 #      §5.4 the signature covers DER(SET OF Attribute): the same bytes as the
 #      `[0] IMPLICIT` span but with the tag 0xA0 re-encoded as 0x31, LENGTH
 #      BYTES UNCHANGED. That single byte is substituted while streaming into
 #      SHA-256, so nothing is copied and no attrs-sized buffer is needed.
-#      The attributes' own messageDigest must equal SHA-256 of the
-#      SpcIndirectDataContent TLV — without that check, signedAttrs would be
-#      a signed statement about content nobody bound to this image.
+#      The attributes' own messageDigest must equal SHA-256 of the same
+#      CONTENTS — without that check, signedAttrs would be a signed
+#      statement about content nobody bound to this image.
+# "CONTENTS" is the descriptor's SPC span: no SEQUENCE tag or length (AUTH-1).
 #
 # Returns 1 / 0, and writes an AC_VERR_* into `out_reason` on failure.
 fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
@@ -1021,9 +1333,10 @@ fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
     if (attr_off == 0) {
         sha256(p7 + spc_off, spc_len, &dig);
     } else {
+        var attr_end = attr_off + attr_len;
         # contentType attribute must name spcIndirectData.
         var at_c = 0; var at_n = 0;
-        if (der_walk(p7, p7_len, attr_off, 0xA0, &at_c, &at_n) < 0) {
+        if (der_walk(p7, attr_end, attr_off, 0xA0, &at_c, &at_n) < 0) {
             store64(out_reason, AC_VERR_ATTRS); return 0;
         }
         var ct_off = 0; var ct_len = 0;
@@ -1032,19 +1345,19 @@ fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
             store64(out_reason, AC_VERR_ATTRS); return 0;
         }
         var cto_c = 0; var cto_n = 0;
-        var cto_l = der_walk(p7, p7_len, ct_off, 0x06, &cto_c, &cto_n);
+        var cto_l = der_walk(p7, ct_off + ct_len, ct_off, 0x06, &cto_c, &cto_n);
         if (cto_l < 0) { store64(out_reason, AC_VERR_ATTRS); return 0; }
         if (_oid_eq(p7, cto_c, cto_l, &_OID_SPC_INDIRECT, 10) != 1) {
             store64(out_reason, AC_VERR_ATTRS); return 0;
         }
-        # messageDigest attribute must equal SHA-256(SpcIndirectDataContent).
+        # messageDigest attribute must equal SHA-256(SpcIndirectDataContent contents).
         var mdv_off = 0; var mdv_len = 0;
         if (_ac_attr_find(p7, p7_len, at_c, at_n, &_OID_ATTR_MSGDIGEST, 9,
             &mdv_off, &mdv_len) != 1) {
             store64(out_reason, AC_VERR_ATTRS); return 0;
         }
         var mo_c = 0; var mo_n = 0;
-        if (der_walk(p7, p7_len, mdv_off, 0x04, &mo_c, &mo_n) != 32) {
+        if (der_walk(p7, mdv_off + mdv_len, mdv_off, 0x04, &mo_c, &mo_n) != 32) {
             store64(out_reason, AC_VERR_ATTRS); return 0;
         }
         var spcd[64];
@@ -1096,11 +1409,12 @@ fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
     return 1;
 }
 
-# Shared verify core. `trust_der`/`trust_len` is the trust anchor; `mode` is
-# 0 for anchor-equality (the signer cert must BE the anchor) or 1 for chain
-# verification (the signer cert must chain to the anchor as root). Returns
-# 1 / 0 and always writes an AC_VERR_* (AC_VOK on success).
-fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reason): i64 {
+# Verify core over a per-call `arena` (see `_ac_pe_verify_core`). `trust_der`/
+# `trust_len` is the trust anchor; `mode` is 0 for anchor-equality (the signer
+# cert must BE the anchor) or 1 for chain verification (the signer cert must
+# chain to the anchor as root). Returns 1 / 0 and always writes an AC_VERR_*
+# (AC_VOK on success).
+fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out_reason): i64 {
     store64(out_reason, AC_VERR_PE);
     if (pe_len < 0x40) { return 0; }
     if (trust_len < 1) { store64(out_reason, AC_VERR_TRUST); return 0; }
@@ -1129,7 +1443,8 @@ fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reas
     if (_ac_p7_parse(p7, p7_len, d) != 0) { store64(out_reason, AC_VERR_PKCS7); return 0; }
 
     # Recompute the image hash over the signed image with the signature
-    # region excluded, and bind it to the content the signature covers.
+    # region excluded (refusing a section that maps any of it), and bind it
+    # to the content the signature covers.
     var ih[64];
     if (_ac_pe_hash_range(pe, pe_len, tab_off, &ih) != 0) {
         store64(out_reason, AC_VERR_PE); return 0;
@@ -1139,18 +1454,10 @@ fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reas
     }
 
     # Select the signer certificate by issuerAndSerialNumber.
-    #
-    # Cert structs and the 544-byte RSA key blocks `x509_parse` extracts come
-    # from a module-owned arena that is RESET at the top of every verify, not
-    # from the global bump heap: without that, each verification would drift
-    # the bump allocator by ~1 KB permanently (the 3.7.3 `_into` motivation),
-    # which matters for a long-running consumer that verifies repeatedly.
-    _ac_arena_init();
-    arena_reset(_ac_arena);
-    var c = x509_cert_alloc_into(_ac_arena);
+    var c = x509_cert_alloc_into(arena);
     if (c == 0) { store64(out_reason, AC_VERR_SIGNER); return 0; }
     var cert_off = 0; var cert_len = 0;
-    if (_ac_find_signer_cert(p7, p7_len, d, c, &cert_off, &cert_len) != 1) {
+    if (_ac_find_signer_cert(p7, p7_len, d, c, arena, &cert_off, &cert_len) != 1) {
         store64(out_reason, AC_VERR_SIGNER); return 0;
     }
 
@@ -1162,12 +1469,16 @@ fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reas
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
     } else {
-        var root = x509_cert_alloc_into(_ac_arena);
+        var root = x509_cert_alloc_into(arena);
         if (root == 0) { store64(out_reason, AC_VERR_TRUST); return 0; }
-        if (x509_parse_into(trust_der, trust_len, root, _ac_arena) != 1) {
+        if (x509_parse_into(trust_der, trust_len, root, arena) != 1) {
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
         if (x509_verify_chain(c, 0, 0, root, now_unix) != 1) {
+            store64(out_reason, AC_VERR_TRUST); return 0;
+        }
+        # The chain is sound; the leaf must also be FOR code signing (AUTH-4).
+        if (_ac_leaf_fit_for_code(p7 + cert_off, cert_len, x509_cert_key_usage(c)) != 1) {
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
     }
@@ -1185,6 +1496,24 @@ fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reas
     if (_ac_verify_sig(p7, p7_len, d, c, out_reason) != 1) { return 0; }
     store64(out_reason, AC_VOK);
     return 1;
+}
+
+# Shared verify core: builds this call's arena on its own stack, runs
+# `_ac_pe_verify_in` over it, and releases it — the single exit path, so the
+# release runs whatever the verdict. Every buffer the verify touches is in
+# this frame or the inner one; nothing is shared between calls or threads.
+fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reason): i64 {
+    var ahdr[64];
+    var abuf[8208];                               # AC_ARENA_BYTES + 16 for alignment
+    var a = _ac_arena_on(&ahdr, &abuf, AC_ARENA_BYTES + 16);
+    var r = 0;
+    if (a == 0) {
+        store64(out_reason, AC_VERR_SIGNER);
+    } else {
+        r = _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, a, out_reason);
+        arena_free(a);
+    }
+    return r;
 }
 
 # Verify an Authenticode-signed PE32/PE32+ image against a trusted X.509
@@ -1233,99 +1562,44 @@ fn authenticode_pe_verify_chain_ex(pe, pe_len, root_der, root_len, now_unix, out
 # anything a third-party firmware must accept.
 # ================================================================
 
-# Build an Authenticode PKCS#7 SignedData whose SignerInfo is ECDSA P-256.
-# `d_be` = 32-byte private scalar; `cert`/`clen` = the matching P-256 cert.
-# Writes the DER into `out`; returns its length, or -1.
-fn authenticode_pkcs7_sign_p256(pe_hash32, d_be, cert, clen, out): i64 {
+# The ECDSA P-256 Authenticode PKCS#7 over `pe_hash32`, as a dv (0 on any
+# failure). Signs the CONTENTS of SpcIndirectDataContent, as the RSA builder
+# does (3.14.1, AUTH-1).
+fn _ac_p7_p256(pe_hash32, d_be, cert, clen): i64 {
+    if (_ac_cert_len_ok(clen) != 1) { return 0; }
     _ac_oids_init();
     var spc = _spc_indirect_data(pe_hash32);
+    if (spc == 0) { return 0; }
+    var h = _der_hdr_len(dv_ptr(spc));
     var sig[160];
-    var siglen = ecdsa_p256_sign_der(d_be, dv_ptr(spc), dv_len(spc), &sig, 160);
-    if (siglen < 0) { return 0 - 1; }
-
-    var ias = _cert_issuer_and_serial(cert, clen);
-    if (ias == 0) { return 0 - 1; }
-    var si = vec_new();
-    vec_push(si, der_int_small(1));                             # version
-    vec_push(si, ias);                                          # issuerAndSerialNumber
-    vec_push(si, der_algid_null(&_OID_SHA256, 9));              # digestAlgorithm
+    var siglen = ecdsa_p256_sign_der(d_be, dv_ptr(spc) + h, dv_len(spc) - h, &sig, 160);
+    if (siglen < 1) { return 0; }
     # ecdsa-with-SHA256 takes ABSENT parameters, not NULL (RFC 5758 §3.2), so
     # this AlgId is built directly rather than through der_algid_null.
-    var eav = vec_new();
-    vec_push(eav, der_oid_raw(&_OID_ECDSA_SHA256, 8));
-    vec_push(si, der_seq(eav));                                 # digestEncryptionAlgorithm
-    vec_push(si, der_octet(&sig, siglen));                      # encryptedDigest
-    var signerinfo = der_seq(si);
-    var siset = vec_new(); vec_push(siset, signerinfo);
-    var signerinfos = der_set(siset);
+    var encalg = _der_wrap(0x30, 1, der_oid_raw(&_OID_ECDSA_SHA256, 8), 0, 0, 0, 0);
+    var si = _ac_signer_info(cert, clen, encalg, &sig, siglen);
+    var eci = _der_wrap(0x30, 2, der_oid_raw(&_OID_SPC_INDIRECT, 10), _der_wrap(0xa0, 1, spc, 0, 0, 0, 0), 0, 0, 0);
+    return _ac_content_info(eci, cert, clen, si);
+}
 
-    var eciv = vec_new();
-    vec_push(eciv, der_oid_raw(&_OID_SPC_INDIRECT, 10));
-    var ec0 = vec_new(); vec_push(ec0, spc);
-    var ec0c = _dv_concat(ec0);
-    vec_push(eciv, der_tlv(0xa0, dv_ptr(ec0c), dv_len(ec0c)));
-    var eci = der_seq(eciv);
-
-    var certdv = der_raw(cert, clen);
-    var cv = vec_new(); vec_push(cv, certdv);
-    var cvc = _dv_concat(cv);
-    var certs = der_tlv(0xa0, dv_ptr(cvc), dv_len(cvc));
-
-    var dav = vec_new(); vec_push(dav, der_algid_null(&_OID_SHA256, 9));
-    var digalgs = der_set(dav);
-
-    var sd = vec_new();
-    vec_push(sd, der_int_small(1));
-    vec_push(sd, digalgs);
-    vec_push(sd, eci);
-    vec_push(sd, certs);
-    vec_push(sd, signerinfos);
-    var signeddata = der_seq(sd);
-
-    var civ = vec_new();
-    vec_push(civ, der_oid_raw(&_OID_SIGNED_DATA, 9));
-    var c0 = vec_new(); vec_push(c0, signeddata);
-    var c0c = _dv_concat(c0);
-    vec_push(civ, der_tlv(0xa0, dv_ptr(c0c), dv_len(c0c)));
-    var ci = der_seq(civ);
-
-    memcpy(out, dv_ptr(ci), dv_len(ci));
-    return dv_len(ci);
+# Build an Authenticode PKCS#7 SignedData whose SignerInfo is ECDSA P-256.
+# `d_be` = 32-byte private scalar; `cert`/`clen` = the matching P-256 cert.
+# Writes the DER into `out` (AC_MAX_P7 bytes always suffice); returns its
+# length, or -1.
+fn authenticode_pkcs7_sign_p256(pe_hash32, d_be, cert, clen, out): i64 {
+    return _ac_dv_out(_ac_p7_p256(pe_hash32, d_be, cert, clen), out);
 }
 
 # Authenticode-sign a PE with an ECDSA P-256 key. Byte-for-byte the same
 # image layout as `authenticode_pe_sign` — including the 3.12.2 pad-in-hash
-# fix — with a P-256 SignerInfo. Returns 0 / -1.
+# fix and its `out` bound — with a P-256 SignerInfo. Returns 0 / -1.
 fn authenticode_pe_sign_p256(pe, pe_len, d_be, cert, clen, out, out_len): i64 {
-    var cert_start = (pe_len + 7) & (0 - 8);
-    memcpy(out, pe, pe_len);
-    memset(out + pe_len, 0, cert_start - pe_len);
+    return _ac_pe_sign_core(pe, pe_len, 1, d_be, cert, clen, out, 0 - 1, out_len);
+}
 
-    var h[32];
-    if (_ac_pe_hash_range(out, cert_start, cert_start, &h) != 0) { return 0 - 1; }
-    var p7 = alloc(32768);
-    var p7len = authenticode_pkcs7_sign_p256(&h, d_be, cert, clen, p7);
-    if (p7len < 0) { return 0 - 1; }
-
-    var dwLength = 8 + p7len;
-    var entry = (dwLength + 7) & (0 - 8);
-    var total = cert_start + entry;
-
-    _wr32(out, cert_start, dwLength);
-    _wr16(out, cert_start + 4, 0x0200);
-    _wr16(out, cert_start + 6, 0x0002);
-    memcpy(out + cert_start + 8, p7, p7len);
-    memset(out + cert_start + 8 + p7len, 0, entry - dwLength);
-
-    var lfanew = _pe_rd32(out, 0x3C);
-    var opt = lfanew + 24;
-    var magic = _pe_rd16(out, opt);
-    var ddir = opt + 112;
-    if (magic == 0x10B) { ddir = opt + 96; }
-    var secdir = ddir + 4 * 8;
-    _wr32(out, secdir, cert_start);
-    _wr32(out, secdir + 4, entry);
-
-    store64(out_len, total);
-    return 0;
+# As `authenticode_pe_sign_p256`, writing nothing at or past out + out_cap:
+# returns -1 (and 0 in `out_len`) when the signed image would not fit. 3.14.1.
+fn authenticode_pe_sign_p256_ex(pe, pe_len, d_be, cert, clen, out, out_cap, out_len): i64 {
+    if (out_cap < 0) { store64(out_len, 0); return 0 - 1; }
+    return _ac_pe_sign_core(pe, pe_len, 1, d_be, cert, clen, out, out_cap, out_len);
 }

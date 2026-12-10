@@ -17,8 +17,13 @@
 # comparison-based carry fixups per product:
 #
 #   lib/bayan.cyr `_mul64`          <- src/bignum.cyr   (RSA: bn_mul, _bn_mont_mul; gone at 3.14.0)
-#   src/ecdsa_p384.cyr `_p384_mul64` <- u384_mul_full   (ECDSA P-384 sign+verify)
+#   src/ecdsa_p384.cyr `_p384_mul64` <- u384_mul_full   (ECDSA P-384 sign+verify then;
+#                                                        verify only since 3.13.8)
 #   src/bigint_ext.cyr (inlined x5)  <- u256_mul_full   (Ed25519, ECDSA P-256)
+#
+# (Since 3.13.8 the constant-time EC engine, src/ec_ct.cyr, is a fifth user: its CIOS
+# `_ect_mul` takes each product's high half from `_nmul64_hi`. It runs ECDH and ECDSA
+# signing, and since 3.14.1 the verify paths' field operations too.)
 #
 # x86-64 has done the whole thing in ONE instruction since 2003: `MUL r/m64`
 # puts the 128-bit product in RDX:RAX. It is baseline long mode — not an
@@ -35,10 +40,14 @@
 # ---------------------
 # `MUL r64` is data-independent on every x86-64 microarchitecture sigil
 # targets. The portable code it replaces carries two VALUE-DEPENDENT branches
-# (the `mid_carry` / `lo_carry` fixups), so on the secret-operand paths — RSA's
-# secret-exponent ladder, ECDSA P-384's signing nonce — the native path is not
-# merely faster, it removes two data-dependent branches per product. This is a
-# side-channel improvement, not a trade-off.
+# (the `mid_carry` / `lo_carry` fixups), so on the secret-operand paths the native
+# path is not merely faster, it removes two data-dependent branches per product.
+# This is a side-channel improvement, not a trade-off. The secret-operand users
+# today are RSA's private-key arithmetic (bignum.cyr, `_nmul64`) and the
+# constant-time EC engine (src/ec_ct.cyr, `_nmul64_hi`; on aarch64 the branch-free
+# `_nmul64_hi_sw` below). When this was written (3.12.2) ECDSA P-384's signing nonce
+# also went through u384_mul_full; since 3.13.8 the P-384 signer runs on
+# src/ec_ct.cyr and only public (verify) data passes through u384_mul_full.
 #
 # TWO ENTRY POINTS, AND WHY
 # -------------------------
@@ -49,14 +58,16 @@
 # `_nmul64_hi` returns ONLY the high half, in rax. Its callers pair it with a
 # plain `a * b` for the low half — cyrius's `*` on i64 is a wrapping multiply,
 # and the low 64 bits of a product are identical for signed and unsigned
-# operands in two's complement, so `a * b` IS the low half, exactly. This form
-# exists because `u256_mul_full` / `_u256_mul_full_schoolbook` (bigint_ext.cyr)
-# and `u384_mul_full`'s callers run on the **Ed25519 parallel batch-verify
-# path** and are documented thread-safe by having NO static scratch at all.
-# A `var lo[8]` to receive a pointer-form result would be a function-scope
-# STATIC GLOBAL (CLAUDE.md quirk #1) and would reintroduce exactly the race
-# 3.9.7 spent a cycle removing. Returning a scalar keeps those functions
-# scratch-free: scalar `var x = ...` locals ARE per-call.
+# operands in two's complement, so `a * b` IS the low half, exactly. Its callers
+# — `u256_mul_full` / `_u256_mul_full_schoolbook` (bigint_ext.cyr, under Ed25519,
+# whose batch verify runs in parallel) and the EC engine's `_ect_mul` — run on any
+# number of threads at once. When this form was introduced (3.12.2) a `var lo[8]`
+# receiving a pointer-form result was believed to be a function-scope static
+# global shared by every thread (CLAUDE.md quirk #1 as it then read). That has not
+# been true since cyrius 6.3.15: an array local inside the per-fn frame budget is
+# per-call stack storage (quirk #1 revised; ADR 0010 retired the crypto lanes on
+# it). The scalar return stays because it is the cheaper shape — the product
+# comes back in a register, with no store and reload through memory.
 #
 # TOOLCHAIN DEPENDENCY (read before editing `_nmul64_hi`)
 # ------------------------------------------------------

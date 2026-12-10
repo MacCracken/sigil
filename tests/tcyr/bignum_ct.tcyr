@@ -1,0 +1,306 @@
+# bignum_ct.tcyr -- the constant-time Montgomery layer bignum.cyr gained at 3.14.1 (the W2
+# item; audit RSA-1 / RSA-2 / RSA-11), checked against the independent variable-time code it
+# replaced on the sign path: `bn_mod` (bit-serial division) and `bn_modexp` (schoolbook).
+#
+# Groups:
+#   1. Limb ops made branch-free: bn_add_assign / bn_sub_assign carry and borrow at the
+#      edges, bn_mul on all-ones operands (every carry set; the old propagation loop's case).
+#   2. _bn_mont_r2 == bn_mod(2^(128*limbs), m) for 1 .. 128 limbs, full-width and short
+#      moduli, from each kind of start bit the callers use (bit length - 1; 8 * (byte length
+#      - 1), the RSA prime case; 0, bn_mont_modexp's).
+#   3. _bn_mont_reduce == bn_mod for wide inputs (the blinded message mod p and q, Garner's
+#      s2 mod p with q > p, odd and short widths).
+#   4. _bn_ct_modadd / _bn_ct_modsub == the variable-time reference; _bn_mont_mul products
+#      == bn_mul + bn_mod, including the m - 1 edges.
+#   5. _bn_mont_ladder, bn_mont_modexp and bn_mont_modexp_pub == bn_modexp.
+# Operands come from a fixed-seed xorshift generator, so every run checks the same values.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+
+var _xs = 0x9E3779B97F4A7C15;
+
+# Next value of a fixed-seed xorshift64 generator.
+fn _rnd(): i64 {
+    var x = _xs;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _xs = x;
+    return x;
+}
+
+# Fills `limbs` limbs at p with generator output.
+fn _rnd_fill(p, limbs): i64 {
+    var i = 0;
+    while (i < limbs) { store64(p + i * 8, _rnd()); i = i + 1; }
+    return 0;
+}
+
+# A random odd modulus of `limbs` limbs whose top limb keeps only its low `topbits` bits,
+# with the highest of them set (topbits 64 = full width).
+fn _rnd_mod(m, limbs, topbits): i64 {
+    _rnd_fill(m, limbs);
+    var top = load64(m + (limbs - 1) * 8);
+    if (topbits < 64) { top = top & ((1 << topbits) - 1); }
+    top = top | (1 << (topbits - 1));
+    store64(m + (limbs - 1) * 8, top);
+    store64(m, load64(m) | 1);
+    return 0;
+}
+
+# R^2 mod m by the variable-time reference, into ref.
+fn _ref_r2(ref, m, limbs): i64 {
+    var src[2064];
+    bn_zero(&src, 2 * limbs + 1);
+    store64(&src + (2 * limbs) * 8, 1);
+    bn_mod(ref, &src, 2 * limbs + 1, m, limbs);
+    return 0;
+}
+
+var _fails = 0;
+
+# Checks _bn_mont_r2 against the reference for one modulus and start bit; counts failures.
+fn _check_r2(m, limbs, sbit): i64 {
+    var got[1024];
+    var ref[1024];
+    _ref_r2(&ref, m, limbs);
+    _bn_mont_r2(&got, m, _bn_mont_n0inv(load64(m)), limbs, sbit);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    return 0;
+}
+
+# Checks _bn_mont_reduce of a random xl-limb value against bn_mod, for a random modulus.
+fn _check_reduce(xl, limbs, topbits): i64 {
+    var m[1024];
+    var x[2048];
+    var r2[1024];
+    var got[1024];
+    var ref[1024];
+    _rnd_mod(&m, limbs, topbits);
+    _rnd_fill(&x, xl);
+    var n0 = _bn_mont_n0inv(load64(&m));
+    _bn_mont_r2(&r2, &m, n0, limbs, bn_bitlen(&m, limbs) - 1);
+    _bn_mont_reduce(&got, &x, xl, &m, n0, &r2, limbs);
+    bn_mod(&ref, &x, xl, &m, limbs);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    return 0;
+}
+
+# Checks modadd / modsub / Montgomery product for a, b (reduced into [0, m)).
+fn _check_ops(m, limbs, a, b): i64 {
+    var r2[1024];
+    var got[1024];
+    var ref[1024];
+    var t[2048];
+    var n0 = _bn_mont_n0inv(load64(m));
+    _bn_mont_r2(&r2, m, n0, limbs, bn_bitlen(m, limbs) - 1);
+    # a + b mod m
+    _bn_ct_modadd(&got, a, b, m, limbs);
+    bn_zero(&t, limbs + 1);
+    bn_copy(&t, a, limbs);
+    var c = bn_add_assign(&t, b, limbs);
+    store64(&t + limbs * 8, c);
+    bn_mod(&ref, &t, limbs + 1, m, limbs);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    # a - b mod m
+    _bn_ct_modsub(&got, a, b, m, limbs);
+    bn_copy(&ref, a, limbs);
+    if (bn_cmp(a, b, limbs) < 0) {
+        bn_zero(&t, limbs + 1);
+        bn_copy(&t, a, limbs);
+        store64(&t + limbs * 8, bn_add_assign(&t, m, limbs));
+        bn_sub_assign(&t, b, limbs + 1);
+        bn_copy(&ref, &t, limbs);
+    } else {
+        bn_sub_assign(&ref, b, limbs);
+    }
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    # a * b mod m = MontMul(MontMul(a, R^2), b)
+    _bn_mont_mul(&got, a, &r2, m, n0, limbs);
+    _bn_mont_mul(&got, &got, b, m, n0, limbs);
+    bn_mul(&t, a, b, limbs);
+    bn_mod(&ref, &t, 2 * limbs, m, limbs);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    return 0;
+}
+
+# Random a, b in [0, m) for a random modulus, plus the m - 1 edge, through _check_ops.
+fn _check_ops_rnd(limbs, topbits): i64 {
+    var m[1024];
+    var a[1024];
+    var b[1024];
+    var w[2048];
+    _rnd_mod(&m, limbs, topbits);
+    _rnd_fill(&w, limbs);
+    bn_mod(&a, &w, limbs, &m, limbs);
+    _rnd_fill(&w, limbs);
+    bn_mod(&b, &w, limbs, &m, limbs);
+    _check_ops(&m, limbs, &a, &b);
+    _check_ops(&m, limbs, &b, &a);
+    bn_copy(&a, &m, limbs);
+    store64(&a, load64(&a) - 1);                 # m - 1 (m is odd)
+    _check_ops(&m, limbs, &a, &a);
+    _check_ops(&m, limbs, &a, &b);
+    bn_zero(&b, limbs);
+    _check_ops(&m, limbs, &b, &a);               # 0 - (m - 1)
+    return 0;
+}
+
+# The three Montgomery modexps against the schoolbook oracle, for a random odd modulus,
+# base and `eb`-byte exponent.
+fn _check_modexp(limbs, eb): i64 {
+    var m[1024];
+    var base[1024];
+    var w[1024];
+    var e[512];
+    var r2[1024];
+    var got[1024];
+    var ref[1024];
+    _rnd_mod(&m, limbs, 64);
+    _rnd_fill(&w, limbs);
+    bn_mod(&base, &w, limbs, &m, limbs);
+    var i = 0;
+    while (i < eb) { store8(&e + i, _rnd() & 0xFF); i = i + 1; }
+    bn_modexp(&ref, &base, &e, eb, &m, limbs);
+    var n0 = _bn_mont_n0inv(load64(&m));
+    _bn_mont_r2(&r2, &m, n0, limbs, bn_bitlen(&m, limbs) - 1);
+    _bn_mont_ladder(&got, &base, &e, eb, &m, n0, &r2, limbs);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    bn_mont_modexp(&got, &base, &e, eb, &m, limbs);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    bn_mont_modexp_pub(&got, &base, &e, eb, &m, limbs);
+    if (bn_cmp(&got, &ref, limbs) != 0) { _fails = _fails + 1; }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var a[1024];
+    var b[1024];
+    var p[2048];
+
+    test_group("branch-free limb ops");
+    bn_zero(&a, 4);
+    bn_zero(&b, 4);
+    store64(&a, 0 - 1); store64(&a + 8, 0 - 1); store64(&a + 16, 0 - 1); store64(&a + 24, 0 - 1);
+    store64(&b, 1);
+    assert_eq(bn_add_assign(&a, &b, 4), 1, "all-ones + 1: carry out 1");
+    assert_eq(bn_is_zero(&a, 4), 1, "all-ones + 1: wraps to 0");
+    assert_eq(bn_sub_assign(&a, &b, 4), 1, "0 - 1: borrow out 1");
+    assert_eq(load64(&a + 24), 0 - 1, "0 - 1: wraps to all-ones");
+    assert_eq(bn_sub_assign(&a, &a, 4), 0, "x - x: no borrow");
+    # (2^(64k) - 1)^2 = 2^(128k) - 2^(64k+1) + 1: limb 0 = 1, limbs 1..k-1 = 0,
+    # limb k = 2^64 - 2, limbs k+1..2k-1 = 2^64 - 1. Every column carries.
+    var k = 1;
+    var mulbad = 0;
+    while (k <= 128) {
+        var i = 0;
+        while (i < k) { store64(&a + i * 8, 0 - 1); i = i + 1; }
+        bn_mul(&p, &a, &a, k);
+        if (load64(&p) != 1) { mulbad = mulbad + 1; }
+        i = 1;
+        while (i < k) { if (load64(&p + i * 8) != 0) { mulbad = mulbad + 1; } i = i + 1; }
+        if (load64(&p + k * 8) != (0 - 2)) { mulbad = mulbad + 1; }
+        i = k + 1;
+        while (i < 2 * k) { if (load64(&p + i * 8) != (0 - 1)) { mulbad = mulbad + 1; } i = i + 1; }
+        k = k * 2;
+    }
+    assert_eq(mulbad, 0, "bn_mul all-ones squares, 1 .. 128 limbs");
+
+    test_group("_bn_mont_r2 == bn_mod reference");
+    var m[1024];
+    var sizes = alloc(96);
+    store64(sizes, 1); store64(sizes + 8, 2); store64(sizes + 16, 3); store64(sizes + 24, 4);
+    store64(sizes + 32, 5); store64(sizes + 40, 16); store64(sizes + 48, 17);
+    store64(sizes + 56, 32); store64(sizes + 64, 33); store64(sizes + 72, 48);
+    store64(sizes + 80, 64); store64(sizes + 88, 128);
+    _fails = 0;
+    var si = 0;
+    while (si < 12) {
+        var limbs = load64(sizes + si * 8);
+        var tb = 64;
+        while (tb >= 2) {
+            _rnd_mod(&m, limbs, tb);
+            var bl = bn_bitlen(&m, limbs);
+            _check_r2(&m, limbs, bl - 1);
+            _check_r2(&m, limbs, 8 * ((bl + 7) / 8 - 1));
+            if (limbs <= 33) { _check_r2(&m, limbs, 0); }
+            tb = tb - 20;
+        }
+        si = si + 1;
+    }
+    assert_eq(_fails, 0, "R^2 matches for 1 .. 128 limbs, full and short top limbs, three start bits");
+
+    test_group("_bn_mont_reduce == bn_mod reference");
+    _fails = 0;
+    var rep = 0;
+    while (rep < 4) {
+        _check_reduce(32, 16, 64);    # RSA-2048 blinded message mod a 1024-bit prime
+        _check_reduce(33, 17, 64);    # RSA-2112 (odd limb count)
+        _check_reduce(32, 17, 32);    # unbalanced: q 1088 bits
+        _check_reduce(32, 15, 64);    # unbalanced: p 960 bits
+        _check_reduce(16, 16, 40);    # s2 mod p when q > p (one chunk)
+        _check_reduce(5, 16, 64);     # narrower than the modulus
+        _check_reduce(64, 32, 64);    # RSA-4096
+        _check_reduce(128, 64, 7);    # wide, short top limb
+        _check_reduce(1, 1, 64);
+        rep = rep + 1;
+    }
+    assert_eq(_fails, 0, "wide reductions match (36 cases)");
+
+    test_group("_bn_ct_modadd / _bn_ct_modsub / _bn_mont_mul == reference");
+    _fails = 0;
+    si = 0;
+    while (si < 12) {
+        var limbs2 = load64(sizes + si * 8);
+        _check_ops_rnd(limbs2, 64);
+        _check_ops_rnd(limbs2, 13);
+        si = si + 1;
+    }
+    assert_eq(_fails, 0, "modadd / modsub / Montgomery products match, edges included");
+
+    test_group("Montgomery modexps == schoolbook bn_modexp");
+    _fails = 0;
+    _check_modexp(1, 8);
+    _check_modexp(4, 32);
+    _check_modexp(5, 3);
+    _check_modexp(16, 64);
+    _check_modexp(17, 20);
+    _check_modexp(32, 4);
+    assert_eq(_fails, 0, "_bn_mont_ladder, bn_mont_modexp, bn_mont_modexp_pub match (18 checks)");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

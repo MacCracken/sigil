@@ -20,6 +20,9 @@ include "lib/fmt.cyr"
 include "lib/sakshi.cyr"
 include "lib/keccak.cyr"
 
+# _sigil_once_* (the zetas-table init, src/mldsa_ntt.cyr).
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
 include "src/mldsa_params.cyr"
 include "src/mldsa_reduce.cyr"
 include "src/mldsa_ntt.cyr"
@@ -65,6 +68,57 @@ fn test_seed_48() {
     var i = 0;
     while (i < 48) {
         store8(s + i, 0xC3 ^ i);
+        i = i + 1;
+    }
+    return s;
+}
+
+# The first outlen bytes of SHAKE-128 (rate 168) or SHAKE-256 (rate 136) of seed ‖ nonce
+# (2 bytes LE), computed one-shot by the stdlib: the reference for the streaming samplers.
+fn ref_shake(seed, seedlen, nonce, rate, out, outlen) {
+    var inb = alloc(seedlen + 2);
+    memcpy(inb, seed, seedlen);
+    store8(inb + seedlen, nonce & 0xFF);
+    store8(inb + seedlen + 1, (nonce >> 8) & 0xFF);
+    if (rate == 168) {
+        shake128(inb, seedlen + 2, out, outlen);
+    } else {
+        shake256(inb, seedlen + 2, out, outlen);
+    }
+    return 0;
+}
+
+# Squeezes 6 blocks of seed ‖ nonce through the samplers' streaming path in the shapes they
+# use it: a first squeeze straight after the absorb (`first` blocks, fresh = 1), then refills
+# (fresh = 0) of 1, 1 and the rest of the 6 blocks at once.
+fn chain_squeeze(seed, seedlen, nonce, rate, first, out) {
+    var st[200];
+    var ab[80];
+    _mldsa_shake_stream_init(&st, &ab, seed, seedlen, nonce, rate);
+    _mldsa_shake_squeeze_blocks(&st, out, first, rate, 1);
+    _mldsa_shake_squeeze_blocks(&st, out + first * rate, 1, rate, 0);
+    _mldsa_shake_squeeze_blocks(&st, out + (first + 1) * rate, 1, rate, 0);
+    _mldsa_shake_squeeze_blocks(&st, out + (first + 2) * rate, 4 - first, rate, 0);
+    return 0;
+}
+
+fn bytes_eq(a, b, n) {
+    var i = 0;
+    while (i < n) {
+        if ((load8(a + i) & 0xFF) != (load8(b + i) & 0xFF)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 64-byte seed byte i = (13·i + 1) & 0xFF. With nonces 33787 and 55930 its first two
+# SHAKE-256 blocks hold only 252 / 253 accepted η-nibbles, so ExpandS needs a refill block
+# (found by search: about 1 nonce in 130 000 does).
+fn refill_seed_64() {
+    var s = alloc(64);
+    var i = 0;
+    while (i < 64) {
+        store8(s + i, (i * 13 + 1) & 0xFF);
         i = i + 1;
     }
     return s;
@@ -213,6 +267,62 @@ fn main() {
         i = i + 1;
     }
     assert_eq(mat_bad, 0, "matrix expand deterministic across whole K×L");
+
+    # ============================================================
+    # Streaming squeeze == one-shot SHAKE, on every sampler path (MLDSA-7)
+    # ============================================================
+    # The first squeeze after an absorb takes the absorb's permutation;
+    # each later block permutes first. A refill that skipped or doubled
+    # its permutation would repeat or skip a block, which the KATs barely
+    # reach: an ExpandA or SampleInBall refill essentially never happens,
+    # and an ExpandS one about once in 130 000 polys.
+    test_group("SHAKE streaming squeeze and refills match one-shot SHAKE");
+    var ss64 = test_seed_64();
+    var ss32 = test_seed_32();
+    var chain = alloc(6 * 168);
+    var oneshot = alloc(6 * 168);
+    var first = 1;
+    while (first <= 2) {
+        chain_squeeze(ss64, 64, 0x0102, 136, first, chain);
+        ref_shake(ss64, 64, 0x0102, 136, oneshot, 6 * 136);
+        assert_eq(bytes_eq(chain, oneshot, 6 * 136), 1, "SHAKE-256: squeeze + 1 + 1 + rest == one-shot");
+        chain_squeeze(ss32, 32, 0x0304, 168, first, chain);
+        ref_shake(ss32, 32, 0x0304, 168, oneshot, 6 * 168);
+        assert_eq(bytes_eq(chain, oneshot, 6 * 168), 1, "SHAKE-128: squeeze + 1 + 1 + rest == one-shot");
+        first = first + 1;
+    }
+
+    # Drivers against a reference built from the one-shot stream.
+    var rpoly = alloc(256 * 8);
+    var dpoly = alloc(256 * 8);
+    var rbuf = alloc(6 * 168);
+    # ExpandA (5 SHAKE-128 blocks, no refill).
+    ref_shake(rho, 32, 0x0203, 168, rbuf, 5 * 168);
+    assert_eq(mldsa_rej_uniform(rpoly, 256, rbuf, 5 * 168), 256, "prep: 5 blocks fill an ExpandA poly");
+    mldsa_poly_uniform(dpoly, rho, 0x0203);
+    assert_eq(poly_eq(dpoly, rpoly), 1, "poly_uniform == rej_uniform over one-shot SHAKE-128");
+    # ExpandMask (5 SHAKE-256 blocks, the first 640 bytes unpacked).
+    ref_shake(crh, 64, 77, 136, rbuf, 5 * 136);
+    _mldsa_polyz_unpack(rpoly, rbuf);
+    mldsa_poly_uniform_gamma1(dpoly, crh, 77);
+    assert_eq(poly_eq(dpoly, rpoly), 1, "poly_uniform_gamma1 == unpack of one-shot SHAKE-256");
+    # ExpandS without and with the refill block.
+    var rs = refill_seed_64();
+    ref_shake(crh, 64, 9, 136, rbuf, 6 * 136);
+    assert_eq(mldsa_rej_eta(rpoly, 256, rbuf, 6 * 136), 256, "prep: ExpandS reference poly filled");
+    mldsa_poly_uniform_eta(dpoly, crh, 9);
+    assert_eq(poly_eq(dpoly, rpoly), 1, "poly_uniform_eta (no refill) == reference");
+    var rn = 0;
+    while (rn < 2) {
+        var rnonce = 33787;
+        if (rn == 1) { rnonce = 55930; }
+        ref_shake(rs, 64, rnonce, 136, rbuf, 6 * 136);
+        assert(mldsa_rej_eta(rpoly, 256, rbuf, 2 * 136) < 256, "prep: two blocks are not enough");
+        assert_eq(mldsa_rej_eta(rpoly, 256, rbuf, 6 * 136), 256, "prep: six blocks are");
+        mldsa_poly_uniform_eta(dpoly, rs, rnonce);
+        assert_eq(poly_eq(dpoly, rpoly), 1, "poly_uniform_eta through a refill block == reference");
+        rn = rn + 1;
+    }
 
     return assert_summary();
 }

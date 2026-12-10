@@ -55,6 +55,38 @@ fn fill_seed(buf, seed_byte) {
     return 0;
 }
 
+# Number of bytes in p[n] that are not zero.
+fn count_nonzero(p, n) {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if ((load8(p + i) & 0xFF) != 0) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+# Number of differing bytes between a[n] and b[n].
+fn count_diff(a, b, n) {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if ((load8(a + i) & 0xFF) != (load8(b + i) & 0xFF)) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+# Offset of the hint field h (FIPS 204 HintBitPack: ω index bytes, then K cumulative counts).
+fn hint_off() {
+    return MLDSA65_CTILDEBYTES + MLDSA65_L * MLDSA65_POLYZ_PACKEDBYTES;
+}
+
+# Cumulative hint count after poly i of sig.
+fn hint_cnt(sig, i) {
+    return load8(sig + hint_off() + MLDSA65_OMEGA + i) & 0xFF;
+}
+
 fn main() {
     alloc_init();
 
@@ -167,6 +199,103 @@ fn main() {
     mldsa65_sign(sig_empty, msg_a, 0, sk_a);
     var rc_empty = mldsa65_verify(sig_empty, msg_a, 0, pk_a);
     assert_eq(rc_empty, 0, "empty message round-trip");
+
+    # ============================================================
+    # Hint encoding is canonical: one valid h, one byte string (MLDSA-4)
+    # ============================================================
+    # FIPS 204 HintBitUnpack (Alg. 21) refuses a count below the previous
+    # poly's, indices that do not strictly increase within a poly, and a
+    # nonzero byte in the unused index tail. Swapping two indices or setting
+    # a tail byte leaves the decoded h unchanged, so without those checks
+    # such a copy of a valid signature still verifies: a second byte string
+    # for the same signature (SUF-CMA broken; signature-hash dedup and
+    # revocation by signature hash defeated).
+    test_group("mldsa65 hint encoding is canonical (strong unforgeability)");
+    var ho = hint_off();
+    var hp = 0 - 1;
+    var hstart = 0;
+    var hprev = 0;
+    var hcp = 0 - 1;
+    i = 0;
+    while (i < MLDSA65_K) {
+        var hc = hint_cnt(sig_big, i);
+        if (hp < 0) {
+            if (hc - hprev >= 2) {
+                hp = i;
+                hstart = hprev;
+            }
+        }
+        if (i > 0) { if (hprev >= 1) { hcp = i; } }
+        hprev = hc;
+        i = i + 1;
+    }
+    var htotal = hprev;
+    assert(hp >= 0, "prep: the signature has a poly with at least 2 hints");
+    assert(hcp > 0, "prep: and a poly whose predecessor count is at least 1");
+    assert(htotal < MLDSA65_OMEGA, "prep: and an unused index tail (fewer than omega hints)");
+    var hm = alloc(MLDSA65_SIG_BYTES);
+    memcpy(hm, sig_big, MLDSA65_SIG_BYTES);
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 0, "unmodified copy verifies");
+    # (a) Swap two adjacent indices of one poly: same set, out of order.
+    var hx = load8(hm + ho + hstart) & 0xFF;
+    store8(hm + ho + hstart, load8(hm + ho + hstart + 1));
+    store8(hm + ho + hstart + 1, hx);
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 1, "swapped hint indices rejected");
+    # (b) Duplicate an index.
+    memcpy(hm, sig_big, MLDSA65_SIG_BYTES);
+    store8(hm + ho + hstart + 1, load8(hm + ho + hstart));
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 1, "duplicated hint index rejected");
+    # (c) A nonzero byte in the unused tail: the last slot, then the first unused one.
+    memcpy(hm, sig_big, MLDSA65_SIG_BYTES);
+    store8(hm + ho + MLDSA65_OMEGA - 1, 1);
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 1, "nonzero last tail byte rejected");
+    memcpy(hm, sig_big, MLDSA65_SIG_BYTES);
+    store8(hm + ho + htotal, 255);
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 1, "nonzero first tail byte rejected");
+    # (d) A cumulative count below its predecessor's.
+    memcpy(hm, sig_big, MLDSA65_SIG_BYTES);
+    store8(hm + ho + MLDSA65_OMEGA + hcp, hint_cnt(sig_big, hcp - 1) - 1);
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 1, "decreasing hint count rejected");
+    # (e) A count above omega (also covered by mldsa_encode.tcyr's decoder test).
+    memcpy(hm, sig_big, MLDSA65_SIG_BYTES);
+    store8(hm + ho + MLDSA65_OMEGA + MLDSA65_K - 1, MLDSA65_OMEGA + 1);
+    assert_eq(mldsa65_verify(hm, big_msg, 500, pk_a), 1, "hint count above omega rejected");
+
+    # ============================================================
+    # Failure paths zero their outputs (MLDSA-6)
+    # ============================================================
+    # A caller that reuses key or signature buffers (or gets them from
+    # fl_alloc with stale contents) must never be left holding an earlier
+    # key after a failed call. The entropy and workspace failures cannot be
+    # forced from outside, so these drive the private bodies directly: the
+    # public entry points are one-line wrappers around them.
+    test_group("mldsa65 failure paths zero their outputs");
+    var fpk = alloc(MLDSA65_PK_BYTES);
+    var fsk = alloc(MLDSA65_SK_BYTES);
+    var fsig = alloc(MLDSA65_SIG_BYTES);
+    memset(fpk, 0xAA, MLDSA65_PK_BYTES);
+    memset(fsk, 0xAA, MLDSA65_SK_BYTES);
+    assert_eq(_mldsa_keypair_seeded(fpk, fsk, seed_a, 0 - 1), 0,
+      "mldsa65_keypair, entropy failure: returns 0");
+    assert_eq(count_nonzero(fpk, MLDSA65_PK_BYTES) + count_nonzero(fsk, MLDSA65_SK_BYTES), 0,
+      "mldsa65_keypair, entropy failure: pk and sk zeroed");
+    memset(fpk, 0xAA, MLDSA65_PK_BYTES);
+    memset(fsk, 0xAA, MLDSA65_SK_BYTES);
+    assert_eq(_mldsa_keygen_ws(0, seed_a, fpk, fsk), 1,
+      "mldsa65_keypair_from_seed, no workspace: returns 1");
+    assert_eq(count_nonzero(fpk, MLDSA65_PK_BYTES) + count_nonzero(fsk, MLDSA65_SK_BYTES), 0,
+      "mldsa65_keypair_from_seed, no workspace: pk and sk zeroed");
+    memset(fsig, 0xAA, MLDSA65_SIG_BYTES);
+    assert_eq(_mldsa_sign_ws(0, fsig, msg_a, 16, sk_a), 1, "mldsa65_sign, no workspace: returns 1");
+    assert_eq(count_nonzero(fsig, MLDSA65_SIG_BYTES), 0, "mldsa65_sign, no workspace: sig zeroed");
+    # The success path through the same body is keypair_from_seed's.
+    assert_eq(_mldsa_keypair_seeded(fpk, fsk, seed_a, 0), 1, "entropy ok: returns 1");
+    assert_eq(count_diff(fpk, pk_a, MLDSA65_PK_BYTES) + count_diff(fsk, sk_a, MLDSA65_SK_BYTES), 0,
+      "entropy ok: the keypair of that seed");
+    # And the public CSPRNG entry point yields a working pair.
+    assert_eq(mldsa65_keypair(fpk, fsk), 1, "mldsa65_keypair returns 1 (ok)");
+    mldsa65_sign(fsig, msg_a, 16, fsk);
+    assert_eq(mldsa65_verify(fsig, msg_a, 16, fpk), 0, "its keypair signs and verifies");
 
     # ============================================================
     # Hybrid verification primitive

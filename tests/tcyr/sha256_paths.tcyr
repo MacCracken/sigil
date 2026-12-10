@@ -1,0 +1,146 @@
+# sha256_paths.tcyr — SHA-256's block paths, software and SHA-NI, against an external reference (3.14.1).
+#
+# 3.14.1 rewrote the software compression (HASHKDF-8: word loads, inline sigmas, eight rounds per
+# loop trip, the schedule wiped — the 3.14.0 SHA-512 shape) and stopped copying every input block
+# into the context on both paths (HASHKDF-5: whole blocks compress in place from the caller's
+# buffer; the SHA-NI byte-shuffle mask is written into the per-call area as two words instead of a
+# 16-byte byte-wise copy per block). The rows here pin what those changes could break: every
+# two-way split and every chunk size of a 300-byte message, inputs at each of the eight byte
+# offsets (in-place loads from unaligned addresses), and a 1200-byte message fed through every
+# path. The expected digests were computed with Python's hashlib, not with this library.
+#
+# HASHKDF-9: the public sha256_transform_ni ran SHA-NI opcodes whatever the CPU had (a SIGILL on a
+# CPU without the extensions) and lazily built its K table with a check-then-set that published
+# the pointer before the fill. It now refuses (-1, context untouched) unless sha_ni_available()
+# says 1, and the table is built under the init-once claim.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+
+var _sp_data = 0;   # 1200 + 8 pattern bytes, data[i] = (i * 37 + 11) & 0xFF (heap)
+var _sp_ref = 0;    # reference digest (heap)
+var _sp_got = 0;    # digest under test (heap)
+
+# Every two-way split of the first 300 bytes and every chunk size 1..131 against the one-shot.
+# Returns the number of mismatches.
+fn _sp_stream_rows(): i64 {
+    var bad = 0;
+    var ctx[144];
+    sha256(_sp_data, 300, _sp_ref);
+    var s = 0;
+    while (s <= 300) {
+        sha256_init_into(&ctx);
+        sha256_update(&ctx, _sp_data, s);
+        sha256_update(&ctx, _sp_data + s, 300 - s);
+        sha256_finalize(&ctx, _sp_got);
+        if (memeq(_sp_got, _sp_ref, 32) == 0) { bad = bad + 1; }
+        s = s + 1;
+    }
+    var ch = 1;
+    while (ch <= 131) {
+        sha256_init_into(&ctx);
+        var p = 0;
+        while (p < 300) {
+            var n = ch;
+            if (p + n > 300) { n = 300 - p; }
+            sha256_update(&ctx, _sp_data + p, n);
+            p = p + n;
+        }
+        sha256_finalize(&ctx, _sp_got);
+        if (memeq(_sp_got, _sp_ref, 32) == 0) { bad = bad + 1; }
+        ch = ch + 1;
+    }
+    return bad;
+}
+
+# The digests that do not depend on splitting, on whichever path is forced.
+fn _sp_vectors(tag): i64 {
+    sha256(_sp_data, 300, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32),
+      "9b854f0a59eabeac0b0ecaee1f5cd7ab3bfbc93e9b33e2a89ac338b237f300f2", tag);
+    sha256(_sp_data, 1200, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32),
+      "4af4e51aac1ef374e24f27488392be01a8ba0e3d398732933ca5e34d021bfc33", tag);
+    sha256(_sp_data + 0, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "57799de80e3dd6e2ac4d40c41a150d1662f7f87d0d994776a2fdc37c39b0ea4e", tag);
+    sha256(_sp_data + 1, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "90e563cb0336cf65bb70f296cd6f3674d0cd5b4d005a0ee909dd19628308580f", tag);
+    sha256(_sp_data + 2, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "c835d538ec1d2e0b86260f582638d2839be609c893edfe28bed6473fe99aa651", tag);
+    sha256(_sp_data + 3, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "13c9a9d6f0afce18ca5bc8bb6ee32597667d8854ae42a6bda0d30228386317f2", tag);
+    sha256(_sp_data + 4, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "a0e51dc3b4edaae360b55f5fcff1ff37f9694b2f531d6f8374592066232707d8", tag);
+    sha256(_sp_data + 5, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "6433a6017991e1cb15bd5a833bedefd4997ff186cf6a1896c8dd4d2dd31f3ab5", tag);
+    sha256(_sp_data + 6, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "d80378769219d1872967af8a322b3029d7d64a64e573f2b50fa1f90a034047ee", tag);
+    sha256(_sp_data + 7, 1000, _sp_got);
+    assert_streq(hex_encode(_sp_got, 32), "605163086944df48fd8095d4c81f6e1f2e97c73cbbeab07612bbb80521d12dd0", tag);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _sp_data = alloc(1208);
+    _sp_ref = alloc(32);
+    _sp_got = alloc(32);
+    var i = 0;
+    while (i < 1208) { store8(_sp_data + i, (i * 37 + 11) & 0xFF); i = i + 1; }
+    var natural = sha_ni_available();
+
+    test_group("software path: hashlib vectors, every offset");
+    _sha_ni_cache = 0;
+    _sp_vectors("software");
+    test_group("software path: every split and chunk size of 300 bytes");
+    assert_eq(_sp_stream_rows(), 0, "streaming == one-shot (software)");
+
+    if (natural == 1) {
+        test_group("SHA-NI path: hashlib vectors, every offset");
+        _sha_ni_cache = 1;
+        _sp_vectors("SHA-NI");
+        test_group("SHA-NI path: every split and chunk size of 300 bytes");
+        assert_eq(_sp_stream_rows(), 0, "streaming == one-shot (SHA-NI)");
+    }
+
+    test_group("sha256_transform_ni refuses unless SHA-NI is live");
+    var ctx[144];
+    var snap[144];
+    sha256_init_into(&ctx);
+    memcpy(&ctx + 64, _sp_data, 64);
+    memcpy(&snap, &ctx, 144);
+    _sha_ni_cache = 0;
+    assert_eq(sha256_transform_ni(&ctx), 0 - 1, "returns -1 with SHA-NI off");
+    assert_eq(memeq(&ctx, &snap, 144), 1, "leaves the context untouched with SHA-NI off");
+    _sha_ni_cache = natural;
+    if (natural == 1) {
+        assert_eq(sha256_transform_ni(&ctx), 0, "returns 0 with SHA-NI live");
+        _sha_ni_cache = 0;
+        sha256_transform(&snap);
+        _sha_ni_cache = natural;
+        assert_eq(memeq(&ctx, &snap, 64), 1, "the hardware block equals the software block");
+    }
+
+    _sha_ni_cache = natural;
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

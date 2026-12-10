@@ -43,16 +43,23 @@ fn _cp_store_le64(p, v): i64 {
 }
 
 # Derive the one-time Poly1305 key: first 32 bytes of the ChaCha20
-# keystream block at counter 0.
+# keystream block at counter 0. Does not burn the stack (the AEAD entry
+# points burn once, at their exit).
 fn _cp_keygen(key, nonce, otk_out): i64 {
     # A per-call stack local, wiped below (3.13.14; it was carved per cbank()
     # lane, which a function-scope array never needed — CLAUDE.md quirk #1).
     var block[64];   var blockb = &block;
-    chacha20_block(key, nonce, 0, blockb);
+    _chacha20_block_core(key, nonce, 0, blockb);
     memcpy(otk_out, blockb, 32);
-    memset(blockb, 0, 64);
+    _sigil_wipe64(blockb, 64);
     return 0;
 }
+
+# RFC 8439 §2.8: at most 2^38 - 64 bytes of plaintext per (key, nonce). Past it the 32-bit block
+# counter, which starts at 1, wraps to 0 and the keystream repeats the block the one-time
+# Poly1305 key (r || s) came from, so known plaintext there would hand out the key (3.14.1,
+# AEAD-5).
+const _CP_MAX_MSG = 274877906880;
 
 # Compute the Poly1305 tag over the RFC 8439 §2.8 mac_data layout,
 # streaming the segments — AAD || pad16(AAD) || ct || pad16(ct)
@@ -80,14 +87,14 @@ fn _cp_tag(otk, aad, aad_len, ct, ct_len, tag_out): i64 {
     _cp_store_le64(lb, aad_len);
     _cp_store_le64(lb + 8, ct_len);
 
-    var st[168];                          # POLY1305_STATE_SIZE, this call's own
+    var st[_P1305_STATE_BYTES];           # this call's own
     poly1305_init_into(&st, otk);
     poly1305_update_into(&st, aad, aad_len);
     poly1305_update_into(&st, zb, aad_pad);
     poly1305_update_into(&st, ct, ct_len);
     poly1305_update_into(&st, zb, ct_pad);
     poly1305_update_into(&st, lb, 16);
-    poly1305_finalize_into(&st, tag_out);  # wipes st
+    _p1305_finalize_core(&st, tag_out);   # wipes st; the entry point burns the stack
     return 0;
 }
 
@@ -99,19 +106,26 @@ fn _cp_tag(otk, aad, aad_len, ct, ct_len, tag_out): i64 {
 #   pt       — plaintext, pt_len bytes
 #   ct_out   — ciphertext, pt_len bytes (caller-allocated)
 #   tag_out  — 16-byte tag (caller-allocated)
-# Returns SIGIL_ERR_NONE, or SIGIL_ERR_INVALID_INPUT on a negative length.
+# Returns SIGIL_ERR_NONE, or SIGIL_ERR_INVALID_INPUT (nothing written) on a
+# negative length or a plaintext over RFC 8439 §2.8's 2^38 - 64 bytes.
+#
+# Burns the 4 KB of stack below its frame before returning (3.14.1, AEAD-1 /
+# AEAD-4): the keystream and tag calls leave the one-time key's r and s, and
+# final ChaCha20 working-state words, in frames no scalar clear reaches.
 # ================================================================
 fn chacha20poly1305_encrypt(key, nonce, aad, aad_len, pt, pt_len, ct_out, tag_out): i64 {
     if (aad_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
     if (pt_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
+    if (pt_len > _CP_MAX_MSG) { return SIGIL_ERR_INVALID_INPUT; }
 
     # The one-time key: a per-call stack local, wiped below (3.13.14).
     var otk[32];   var otkb = &otk;
     _cp_keygen(key, nonce, otkb);
 
-    chacha20_xor(key, nonce, 1, pt, pt_len, ct_out);
+    _chacha20_xor_core(key, nonce, 1, pt, pt_len, ct_out);
     _cp_tag(otkb, aad, aad_len, ct_out, pt_len, tag_out);
-    memset(otkb, 0, 32);
+    _sigil_wipe64(otkb, 32);
+    _sigil_stack_burn();
     return SIGIL_ERR_NONE;
 }
 
@@ -124,11 +138,15 @@ fn chacha20poly1305_encrypt(key, nonce, aad, aad_len, pt, pt_len, ct_out, tag_ou
 #   SIGIL_ERR_NONE on success (pt_out populated).
 #   SIGIL_ERR_INTEGRITY_MISMATCH on tag mismatch (pt_out zeroed, plaintext
 #       NOT released — AEAD contract).
-#   SIGIL_ERR_INVALID_INPUT on a negative length.
+#   SIGIL_ERR_INVALID_INPUT (nothing written) on a negative length or a
+#       ciphertext over RFC 8439 §2.8's 2^38 - 64 bytes.
+# Burns the 4 KB of stack below its frame before returning, on both paths
+# (3.14.1, AEAD-1 / AEAD-4).
 # ================================================================
 fn chacha20poly1305_decrypt(key, nonce, aad, aad_len, ct, ct_len, tag, pt_out): i64 {
     if (aad_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
     if (ct_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
+    if (ct_len > _CP_MAX_MSG) { return SIGIL_ERR_INVALID_INPUT; }
 
     # The one-time key and the expected tag: per-call stack locals, wiped
     # below (3.13.14).
@@ -139,15 +157,15 @@ fn chacha20poly1305_decrypt(key, nonce, aad, aad_len, ct, ct_len, tag, pt_out): 
     # Verify the tag over the received ciphertext BEFORE deriving
     # plaintext. Constant-time compare via the stdlib ct_eq_bytes.
     _cp_tag(otkb, aad, aad_len, ct, ct_len, expectedb);
+    var rc = SIGIL_ERR_NONE;
     if (ct_eq_bytes(expectedb, tag, 16) == 0) {
         memset(pt_out, 0, ct_len);
-        memset(otkb, 0, 32);
-        memset(expectedb, 0, 16);
-        return SIGIL_ERR_INTEGRITY_MISMATCH;
+        rc = SIGIL_ERR_INTEGRITY_MISMATCH;
+    } else {
+        _chacha20_xor_core(key, nonce, 1, ct, ct_len, pt_out);
     }
-
-    chacha20_xor(key, nonce, 1, ct, ct_len, pt_out);
-    memset(otkb, 0, 32);
-    memset(expectedb, 0, 16);
-    return SIGIL_ERR_NONE;
+    _sigil_wipe64(otkb, 32);
+    _sigil_wipe64(expectedb, 16);
+    _sigil_stack_burn();
+    return rc;
 }

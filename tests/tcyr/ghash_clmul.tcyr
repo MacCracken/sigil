@@ -1,0 +1,328 @@
+# ghash_clmul.tcyr — the PCLMULQDQ GHASH multiply against the software one (3.14.1, AEAD-11)
+#
+#   1. Differential: _ghash_clmul_absorb (y = (y XOR blk) * H) against the software _ghash_mul
+#      on every basis pair e_i * e_j, edge values and 2000 pseudo-random pairs, plus aliasing.
+#   2. GCM known answers (McGrew-Viega test cases 13 / 14 / 16 / 18, AES-256) and a 300-message
+#      encrypt / decrypt differential, each run with the CLMUL path forced on and forced off:
+#      byte-identical ciphertexts and tags.
+#   3. Registers: the asm block clears xmm0-xmm7 before it ends, so no vector register carries
+#      H or the GHASH accumulator into a later spill.
+#   4. Dead stack: no H word (either byte order) and no final GHASH accumulator word below an
+#      aes_gcm_encrypt on the CLMUL path, registers spilled into the scanned region.
+#
+# Groups 1-4 run only where _ghash_clmul_available() is 1 (an x86_64 CPU with PCLMULQDQ);
+# elsewhere the test checks that the software path is selected and the KATs still pass.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/aes_gcm.cyr"
+include "tests/regdump.cyr"
+
+var _rng = 0x243F6A8885A308D3;
+fn rng_next(): i64 {
+    var x = _rng;
+    x = x ^ (x << 13);
+    x = x ^ ((x >> 7) & 0x01FFFFFFFFFFFFFF);
+    x = x ^ (x << 17);
+    _rng = x;
+    return x;
+}
+fn rng_fill(buf, n): i64 {
+    var i = 0;
+    while (i < n) { store8(buf + i, rng_next() & 0xFF); i = i + 1; }
+    return 0;
+}
+
+fn _hex(buf, s, n): i64 {
+    _aes_decode_hex(buf, s, n);
+    return buf;
+}
+
+# 1 if CLMUL(x, h) == software(x, h), and the aliased forms agree too.
+fn _diff_one(x, h): i64 {
+    var zero[16];
+    var y[16];
+    var ref[16];
+    memset(&zero, 0, 16);
+    _ghash_mul(&ref, x, h);
+    memcpy(&y, x, 16);
+    _ghash_clmul_absorb(&y, &zero, h);
+    if (memeq(&y, &ref, 16) == 0) { return 0; }
+    # absorb form: y = (y0 XOR blk) * h with y0 XOR blk == x
+    var y0[16];
+    var blk[16];
+    rng_fill(&y0, 16);
+    var i = 0;
+    while (i < 16) {
+        store8(&blk + i, (load8(&y0 + i) ^ load8(x + i)) & 0xFF);
+        i = i + 1;
+    }
+    _ghash_clmul_absorb(&y0, &blk, h);
+    if (memeq(&y0, &ref, 16) == 0) { return 0; }
+    return 1;
+}
+
+fn set_basis(buf, i): i64 {
+    memset(buf, 0, 16);
+    store8(buf + i / 8, 0x80 >> (i % 8));
+    return 0;
+}
+
+# One McGrew-Viega AES-256 case with the CLMUL path forced to `mode`. 1 if ct and tag match.
+fn _kat(mode, key_hex, iv_hex, iv_len, pt_hex, pt_len, aad_hex, aad_len, ct_hex, tag_hex): i64 {
+    _ghash_clmul_ok = mode;
+    var key[32]; var iv[64]; var pt[64]; var aad[32]; var ct[64]; var tag[16];
+    var ect[64]; var etag[16]; var back[64];
+    _aes_decode_hex(&key, key_hex, 32);
+    _aes_decode_hex(&iv, iv_hex, iv_len);
+    _aes_decode_hex(&pt, pt_hex, pt_len);
+    _aes_decode_hex(&aad, aad_hex, aad_len);
+    _aes_decode_hex(&ect, ct_hex, pt_len);
+    _aes_decode_hex(&etag, tag_hex, 16);
+    aes_gcm_encrypt_iv(&key, &iv, iv_len, &aad, aad_len, &pt, pt_len, &ct, &tag);
+    var ok = 1;
+    if (memeq(&ct, &ect, pt_len) == 0) { ok = 0; }
+    if (memeq(&tag, &etag, 16) == 0) { ok = 0; }
+    if (aes_gcm_decrypt_iv(&key, &iv, iv_len, &aad, aad_len, &ct, pt_len, &tag, &back) != SIGIL_ERR_NONE) { ok = 0; }
+    if (memeq(&back, &pt, pt_len) == 0) { ok = 0; }
+    return ok;
+}
+
+fn _kats(mode): i64 {
+    var bad = 0;
+    var k0 = "0000000000000000000000000000000000000000000000000000000000000000";
+    var k1 = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308";
+    var p1 = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39";
+    var a1 = "feedfacedeadbeeffeedfacedeadbeefabaddad2";
+    # TC13: empty
+    bad = bad + 1 - _kat(mode, k0, "000000000000000000000000", 12, "", 0, "", 0, "",
+      "530f8afbc74536b9a963b4f1c4cb738b");
+    # TC14: one zero block
+    bad = bad + 1 - _kat(mode, k0, "000000000000000000000000", 12,
+      "00000000000000000000000000000000", 16, "", 0,
+      "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919");
+    # TC16: 60-byte plaintext, 20-byte AAD
+    bad = bad + 1 - _kat(mode, k1, "cafebabefacedbaddecaf888", 12, p1, 60, a1, 20,
+      "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+      "76fc6ece0f4e1768cddf8853bb2d551b");
+    # TC18: 60-byte IV (J0 through GHASH)
+    bad = bad + 1 - _kat(mode, k1,
+      "9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b",
+      60, p1, 60, a1, 20,
+      "5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3f",
+      "a44a8266ee1c8eb0c8b5d4cf5ae9f19a");
+    return bad;
+}
+
+var g_key = 0; var g_iv = 0; var g_pt = 0; var g_ct = 0; var g_tag = 0; var g_sw = 0; var g_nsw = 0;
+
+# Encrypts once on the CLMUL path, then counts secret words in the 32 KB of dead stack below
+# this frame (inline scan, as aead_dead_stack.tcyr), before and after spilling the registers
+# into it. Returns the larger count.
+fn _scan_after_encrypt(): i64 {
+    var c1 = 0; var c2 = 0; var i = 0; var j = 0; var v = 0; var base = 0;
+    var mark[8];
+    aes_gcm_encrypt(g_key, g_iv, 0, 0, g_pt, 64, g_ct, g_tag);
+    base = &mark - 32768;
+    while (i < 32768) {
+        v = load64(base + i);
+        j = 0;
+        while (j < g_nsw) { if (load64(g_sw + j * 8) == v) { c1 = c1 + 1; } j = j + 1; }
+        i = i + 8;
+    }
+    regdump_spill();
+    i = 0;
+    while (i < 32768) {
+        v = load64(base + i);
+        j = 0;
+        while (j < g_nsw) { if (load64(g_sw + j * 8) == v) { c2 = c2 + 1; } j = j + 1; }
+        i = i + 8;
+    }
+    if (c2 > c1) { return c2; }
+    return c1;
+}
+
+fn _wipe(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _wipe(lv - 1); }
+    return 0;
+}
+
+fn _be64(p): i64 {
+    var v = 0;
+    var i = 0;
+    while (i < 8) { v = (v << 8) | (load8(p + i) & 0xFF); i = i + 1; }
+    return v;
+}
+
+fn main(): i64 {
+    alloc_init();
+    aes_gcm_global_init();
+    var live = _ghash_clmul_available();
+    sys_write(1, "PCLMULQDQ GHASH: ", 17);
+    fmt_int(live);
+    sys_write(1, "\n", 1);
+    if (live == 0) {
+        test_group("no PCLMULQDQ: the software GHASH serves every call");
+        assert_eq(_ghash_clmul_ok, 0, "CLMUL path off");
+        assert_eq(_kats(0), 0, "McGrew-Viega TC13 / 14 / 16 / 18 on the software path");
+        return assert_summary();
+    }
+
+    var x[16]; var h[16];
+
+    test_group("CLMUL vs software multiply: all 128 x 128 basis products");
+    var mism = 0;
+    var bi = 0;
+    while (bi < 128) {
+        set_basis(&x, bi);
+        var bj = 0;
+        while (bj < 128) {
+            set_basis(&h, bj);
+            if (_diff_one(&x, &h) == 0) { mism = mism + 1; }
+            bj = bj + 1;
+        }
+        bi = bi + 1;
+    }
+    assert_eq(mism, 0, "16384 single-bit products match");
+
+    test_group("CLMUL vs software multiply: edge values and 2000 random pairs");
+    mism = 0;
+    var edges = alloc(96);
+    memset(edges, 0, 96);
+    store8(edges + 16, 0x80);
+    store8(edges + 32 + 15, 0x01);
+    memset(edges + 48, 0xFF, 16);
+    store8(edges + 64, 0x80); store8(edges + 64 + 15, 1);
+    memset(edges + 80, 0x55, 16);
+    var ei = 0;
+    while (ei < 6) {
+        var ej = 0;
+        while (ej < 6) {
+            if (_diff_one(edges + ei * 16, edges + ej * 16) == 0) { mism = mism + 1; }
+            ej = ej + 1;
+        }
+        ei = ei + 1;
+    }
+    var ri = 0;
+    while (ri < 2000) {
+        rng_fill(&x, 16);
+        rng_fill(&h, 16);
+        if (_diff_one(&x, &h) == 0) { mism = mism + 1; }
+        ri = ri + 1;
+    }
+    assert_eq(mism, 0, "36 edge pairs and 2000 random pairs match");
+    # y may alias h (both read in full before y is written).
+    var zero[16]; var ref[16];
+    memset(&zero, 0, 16);
+    rng_fill(&h, 16);
+    _ghash_mul(&ref, &h, &h);
+    memcpy(&x, &h, 16);
+    _ghash_clmul_absorb(&x, &zero, &x);
+    assert_eq(memeq(&x, &ref, 16), 1, "y aliasing h: h * h");
+    # GCM spec Test Case 2 intermediate, as ghash_ct.tcyr checks the software multiply.
+    _aes_decode_hex(&h, "66e94bd4ef8a2c3b884cfa59ca342b2e", 16);
+    _aes_decode_hex(&x, "0388dace60b6a392f328c2b971b2fe78", 16);
+    _aes_decode_hex(&ref, "5e2ec746917062882c85b0685353deb7", 16);
+    _ghash_clmul_absorb(&x, &zero, &h);
+    assert_eq(memeq(&x, &ref, 16), 1, "TC2: C * H");
+
+    test_group("GCM known answers, CLMUL path forced on / off");
+    assert_eq(_kats(1), 0, "McGrew-Viega TC13 / 14 / 16 / 18 with CLMUL");
+    assert_eq(_kats(0), 0, "McGrew-Viega TC13 / 14 / 16 / 18 with the software multiply");
+
+    test_group("GCM encrypt / decrypt differential, CLMUL vs software (300 messages)");
+    var key = alloc(32); var iv = alloc(64); var aad = alloc(80); var pt = alloc(300);
+    var ct1 = alloc(300); var ct0 = alloc(300); var t1 = alloc(16); var t0 = alloc(16);
+    var back = alloc(300);
+    mism = 0;
+    var m = 0;
+    while (m < 300) {
+        rng_fill(key, 32); rng_fill(iv, 64); rng_fill(aad, 80); rng_fill(pt, 300);
+        var plen = (rng_next() & 0x7FFFFFFF) % 300;
+        var alen = (rng_next() & 0x7FFFFFFF) % 80;
+        var ivlen = 12;
+        if ((m % 5) == 0) { ivlen = 1 + (rng_next() & 0x7FFFFFFF) % 64; }
+        _ghash_clmul_ok = 1;
+        aes_gcm_encrypt_iv(key, iv, ivlen, aad, alen, pt, plen, ct1, t1);
+        _ghash_clmul_ok = 0;
+        aes_gcm_encrypt_iv(key, iv, ivlen, aad, alen, pt, plen, ct0, t0);
+        if (memeq(ct1, ct0, plen) == 0) { mism = mism + 1; }
+        if (memeq(t1, t0, 16) == 0) { mism = mism + 1; }
+        _ghash_clmul_ok = 1;
+        if (aes_128_gcm_decrypt_iv(key, iv, ivlen, aad, alen, ct1, plen, t1, back) == SIGIL_ERR_NONE) {
+            mism = mism + 1;   # an AES-256 tag must not verify under AES-128
+        }
+        if (aes_gcm_decrypt_iv(key, iv, ivlen, aad, alen, ct0, plen, t0, back) != SIGIL_ERR_NONE) {
+            mism = mism + 1;
+        }
+        if (memeq(back, pt, plen) == 0) { mism = mism + 1; }
+        m = m + 1;
+    }
+    _ghash_clmul_ok = 1;
+    assert_eq(mism, 0, "identical ciphertexts and tags; each verifies under the other path");
+
+    test_group("the CLMUL asm leaves no vector register holding H or GHASH state");
+    var dump: i64[64];
+    rng_fill(&x, 16);
+    rng_fill(&h, 16);
+    memset(&dump, 0x77, 512);
+    _ghash_clmul_absorb(&x, &zero, &h);
+    regdump_into(&dump);
+    var nz = 0;
+    var di = 0;
+    while (di < 128) {                          # xmm0-xmm7: the first 128 bytes of the dump
+        if ((load8(&dump + di) & 0xFF) != 0) { nz = nz + 1; }
+        di = di + 1;
+    }
+    assert_eq(nz, 0, "xmm0-xmm7 are zero right after the multiply");
+
+    test_group("no H or GHASH-accumulator word in dead stack after a CLMUL-path encrypt");
+    g_key = alloc(32); g_iv = alloc(16); g_pt = alloc(64); g_ct = alloc(64); g_tag = alloc(16);
+    g_sw = alloc(16 * 8);
+    rng_fill(g_key, 32); rng_fill(g_iv, 12); rng_fill(g_pt, 64);
+    var rk = fl_alloc(240);
+    aes256_key_expand(g_key, rk);
+    var hh[16]; var j0[16]; var s[16]; var yy[16];
+    memset(&zero, 0, 16);
+    aes256_encrypt_block(rk, &zero, &hh);       # H
+    memcpy(&j0, g_iv, 12);
+    store8(&j0 + 12, 0); store8(&j0 + 13, 0); store8(&j0 + 14, 0); store8(&j0 + 15, 1);
+    aes256_encrypt_block(rk, &j0, &s);          # E_K(J0)
+    memset(rk, 0, 240);
+    aes_gcm_encrypt(g_key, g_iv, 0, 0, g_pt, 64, g_ct, g_tag);
+    var i = 0;
+    while (i < 16) {                            # the final accumulator: tag XOR E_K(J0)
+        store8(&yy + i, (load8(g_tag + i) ^ load8(&s + i)) & 0xFF);
+        i = i + 1;
+    }
+    g_nsw = 0;
+    store64(g_sw + 0, load64(&hh)); store64(g_sw + 8, load64(&hh + 8));
+    store64(g_sw + 16, _be64(&hh)); store64(g_sw + 24, _be64(&hh + 8));
+    store64(g_sw + 32, load64(&yy)); store64(g_sw + 40, load64(&yy + 8));
+    store64(g_sw + 48, _be64(&yy)); store64(g_sw + 56, _be64(&yy + 8));
+    g_nsw = 8;
+    _wipe(3);
+    var hits = _scan_after_encrypt();
+    fmt_int(hits); sys_write(1, " H / accumulator words in dead stack (CLMUL path)\n", 50);
+    assert_eq(hits, 0, "no H or GHASH-accumulator word left behind");
+    memset(&hh, 0, 16); memset(&s, 0, 16); memset(&yy, 0, 16);
+    return assert_summary();
+}
+var exit_code = main(); sys_exit(exit_code);

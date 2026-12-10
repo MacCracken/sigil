@@ -1,0 +1,219 @@
+# pem_b64_ct.tcyr — the constant-time base64 decoder behind pem_decode_privkey (3.14.1).
+#
+# Through 3.14.0 pem_decode_privkey decoded every private-key body through
+# the certificate decoder's 256-entry table, indexed by each key character:
+# a secret-indexed load whose cache line separates digits, '+' and '/' from
+# letters (the Util::Lookup class, Sieck et al., USENIX Security 2021). The
+# key path now runs _pem_b64_decode_ct, which maps a character with masks
+# built from sign bits. This file pins it to the table decoder it replaces:
+#   - the per-character map equals the table on all 256 byte values;
+#   - the decode answers exactly as the table decode (return code and bytes)
+#     over generated bodies, valid and malformed;
+#   - its dead frame keeps neither the last quad nor its accumulator.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/pem.cyr"
+
+# xorshift64: a fixed, reproducible stream (`>>` is a logical shift).
+var _rs = 0x2545F4914F6CDD1D;
+fn _rnd(n): i64 {
+    _rs = _rs ^ (_rs << 13);
+    _rs = _rs ^ (_rs >> 7);
+    _rs = _rs ^ (_rs << 17);
+    return (_rs >> 1) % n;
+}
+
+var _alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+# Base64-encodes src[0 .. n) into dst with padding, inserting a whitespace
+# byte after a random run of characters. Returns the encoded length.
+fn _enc(src, n, dst): i64 {
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        var b0 = load8(src + i) & 0xFF;
+        var b1 = 0;
+        var b2 = 0;
+        if (i + 1 < n) { b1 = load8(src + i + 1) & 0xFF; }
+        if (i + 2 < n) { b2 = load8(src + i + 2) & 0xFF; }
+        store8(dst + o, load8(_alpha + (b0 >> 2)));
+        store8(dst + o + 1, load8(_alpha + (((b0 & 3) << 4) | (b1 >> 4))));
+        store8(dst + o + 2, 61);
+        store8(dst + o + 3, 61);
+        if (i + 1 < n) { store8(dst + o + 2, load8(_alpha + (((b1 & 15) << 2) | (b2 >> 6)))); }
+        if (i + 2 < n) { store8(dst + o + 3, load8(_alpha + (b2 & 63))); }
+        o = o + 4;
+        i = i + 3;
+        if (_rnd(5) == 0) {
+            var ws = "\n\r \t";
+            store8(dst + o, load8(ws + _rnd(4)));
+            o = o + 1;
+        }
+    }
+    return o;
+}
+
+# Overwrites one byte of an encoded body with a byte from a class the walk
+# treats specially: whitespace, '=', a byte outside the alphabet, or another
+# alphabet character. Returns 0.
+fn _mutate(buf, len): i64 {
+    if (len == 0) { return 0; }
+    var p = _rnd(len);
+    var k = _rnd(4);
+    if (k == 0) { store8(buf + p, load8("\n\r \t" + _rnd(4))); }
+    if (k == 1) { store8(buf + p, 61); }
+    if (k == 2) { store8(buf + p, _rnd(256)); }
+    if (k == 3) { store8(buf + p, load8(_alpha + _rnd(64))); }
+    return 0;
+}
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion),
+# so the region a decode then uses holds nothing from earlier calls.
+fn _fill(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _fill(lv - 1); }
+    return 0;
+}
+
+# Counts the places pat[0 .. plen) occurs in the dead stack [ref - hi, ref - lo).
+fn _scan(ref, lo, hi, pat, plen): i64 {
+    var n = 0;
+    var p = ref - hi;
+    var stop = ref - lo - plen;
+    while (p <= stop) {
+        var j = 0;
+        var ok = 1;
+        while (j < plen) {
+            if ((load8(p + j) & 0xFF) != (load8(pat + j) & 0xFF)) { ok = 0; j = plen; }
+            j = j + 1;
+        }
+        n = n + ok;
+        p = p + 1;
+    }
+    return n;
+}
+
+# Decodes pem[s .. e) with the constant-time decoder (ct = 1) or the table
+# decoder (ct = 0), then counts where pat occurs in 32 KB of dead stack.
+fn _residue(ct, pem, s, e, pat, plen): i64 {
+    var ref[8];
+    var out = alloc(256);
+    _fill(2);
+    if (ct == 1) { _pem_b64_decode_ct(pem, s, e, out, 256); }
+    else { _pem_b64_decode(pem, s, e, out, 256); }
+    return _scan(&ref, 64, 32768, pat, plen);
+}
+
+fn main() {
+    alloc_init();
+    _pem_init();
+
+    # ------------------------------------------------------------------
+    test_group("the constant-time map equals the table on all 256 bytes");
+    # _pem_b64_ct_sextet(c) = v | (cls << 8): cls 0 = alphabet (v its value),
+    # 1 = '=', 2 = whitespace, 3 = anything else, v = 0 when cls != 0. The
+    # table holds v, or 64 / 65 / 66 for the three classes.
+    var bad = 0;
+    var c = 0;
+    while (c < 256) {
+        var x = _pem_b64_ct_sextet(c);
+        var cls = x >> 8;
+        var got = x & 0xFF;
+        if (cls != 0) {
+            got = 63 + cls;
+            if ((x & 0xFF) != 0) { got = 999; }
+        }
+        if (cls > 3) { got = 999; }
+        if (got != (load8(_pem_b64_table + c) & 0xFF)) { bad = bad + 1; }
+        c = c + 1;
+    }
+    assert_eq(bad, 0, "all 256 byte values: class and value match the table");
+    assert_eq(_pem_b64_ct_sextet(65), 0, "'A' -> 0");
+    assert_eq(_pem_b64_ct_sextet(122), 51, "'z' -> 51");
+    assert_eq(_pem_b64_ct_sextet(48), 52, "'0' -> 52");
+    assert_eq(_pem_b64_ct_sextet(43), 62, "'+' -> 62");
+    assert_eq(_pem_b64_ct_sextet(47), 63, "'/' -> 63");
+    assert_eq(_pem_b64_ct_sextet(61), 256, "'=' -> padding");
+    assert_eq(_pem_b64_ct_sextet(10), 512, "LF -> whitespace");
+    assert_eq(_pem_b64_ct_sextet(45), 768, "'-' (URL-safe) -> invalid");
+    assert_eq(_pem_b64_ct_sextet(193), 768, "0xC1 ('A' + 0x80) -> invalid");
+
+    # ------------------------------------------------------------------
+    test_group("the constant-time decode answers exactly as the table decode");
+    var src = alloc(64);
+    var body = alloc(256);
+    var o1 = alloc(256);
+    var o2 = alloc(256);
+    var diff = 0;
+    var ok_n = 0;
+    var bad_n = 0;
+    var room_n = 0;
+    var it = 0;
+    while (it < 20000) {
+        var n = _rnd(49);
+        var j = 0;
+        while (j < n) { store8(src + j, _rnd(256)); j = j + 1; }
+        var len = _enc(src, n, body);
+        if (_rnd(2) == 0) { _mutate(body, len); }
+        if (_rnd(4) == 0) { _mutate(body, len); }
+        var max = 256;
+        if (_rnd(8) == 0) { max = _rnd(40); }
+        memset(o1, 0, 256);
+        memset(o2, 0, 256);
+        var r1 = _pem_b64_decode(body, 0, len, o1, max);
+        var r2 = _pem_b64_decode_ct(body, 0, len, o2, max);
+        if (r1 != r2) { diff = diff + 1; }
+        if (r1 > 0) {
+            if (memeq(o1, o2, r1) != 1) { diff = diff + 1; }
+            ok_n = ok_n + 1;
+        } else {
+            bad_n = bad_n + 1;
+            if (max < 40) { room_n = room_n + 1; }
+        }
+        it = it + 1;
+    }
+    assert_eq(diff, 0, "20000 generated bodies: the same return code and the same bytes");
+    assert(ok_n > 5000, "the generated bodies include thousands that decode");
+    assert(bad_n > 2000, "and thousands the decoders refuse");
+    assert(room_n > 100, "including bodies that do not fit out_max");
+
+    # A body whose last quad is "d18S" (sextets 29 53 60 18), the tail of an
+    # Ed25519 PKCS#8 key: the decode ends with the DER bytes 77 5f 12.
+    var ed = "MC4CAQAwBQYDK2VwBCIEIDmYQ81rjqW6Awn+Wzj+TdJx7mXyDzmkjvx9dQPAd18S";
+    var r_ed = _pem_b64_decode_ct(ed, 0, strlen(ed), o2, 256);
+    assert_eq(r_ed, 48, "the Ed25519 PKCS#8 body decodes to 48 bytes");
+    assert_eq(load8(o2 + 47) & 0xFF, 0x12, "ending in the seed's last byte");
+
+    # ------------------------------------------------------------------
+    test_group("the dead frame keeps neither the last quad nor the accumulator");
+    var quad = alloc(8);
+    store8(quad, 29);
+    store8(quad + 1, 53);
+    store8(quad + 2, 60);
+    store8(quad + 3, 18);
+    var acc = alloc(8);
+    store8(acc, 0x12);
+    store8(acc + 1, 0x5f);
+    store8(acc + 2, 0x77);
+    # Control: the certificate decoder (public data) keeps its last quad in
+    # a byte array it never clears, so the same scan does find a residue.
+    assert(_residue(0, ed, 0, strlen(ed), quad, 4) > 0, "control: the table decoder's last quad is found");
+    var el = strlen(ed);
+    assert_eq(_residue(1, ed, 0, el, quad, 4), 0, "constant-time decode: no last quad in the dead stack");
+    assert_eq(_residue(1, ed, 0, el, acc, 3), 0, "constant-time decode: no last three bytes in the dead stack");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

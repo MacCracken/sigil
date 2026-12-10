@@ -68,6 +68,18 @@ fn mk_identity(sk_out): i64 {
 
 fn pk_hex_of(sk): i64 { return hex_encode(sk + 32, 32); }
 
+# 1 if C-string `needle` occurs in C-string `hay`, else 0.
+fn th_contains(hay, needle): i64 {
+    var hl = strlen(hay);
+    var nl = strlen(needle);
+    var i = 0;
+    while (i + nl <= hl) {
+        if (memeq(hay + i, needle, nl) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn mk_kv(kid, pkhex, role, issuer): i64 {
     var kv = key_version_new(kid, pkhex);
     kv_set_role(kv, role);
@@ -348,6 +360,118 @@ fn main(): i64 {
     }
     xunlink(kf);
     xrmdir(kdir);
+
+    # ------------------------------------------------------------
+    # 3.14.1 — VT-3: keyring_rotate_key rewrote the old version's SIGNED valid_until
+    # ------------------------------------------------------------
+    test_group("VT-3 rotate with no overlap retires the old version now");
+    var now3 = clock_epoch_secs();
+    var vkr = keyring_new(0);
+    var vold = mk_kv(g_kid_x, g_hex_x, KEY_ROLE_PUBLISHER, 0);
+    keyring_add_key(vkr, vold);
+    var vnew = keyring_rotate_key(vkr, g_kid_x, g_hex_p, 0);
+    assert_eq(kv_is_valid_at(vold, now3), 0, "overlap 0: the old key is not valid now (was: never expires)");
+    assert_eq(kv_is_valid_at(vold, now3 + 86400), 0, "nor tomorrow");
+    assert_eq(kv_is_valid_at(vnew, now3), 1, "the new key is valid now");
+    assert_eq(keyring_get_key_valid_at(vkr, g_kid_x, now3), vnew, "the keyring answers with the new version");
+    assert_eq(kv_valid_until(vold), 0, "the signed valid_until is left as issued");
+    assert(kv_retired_after(vold) != 0, "the retirement is recorded in retired_after");
+    assert(kv_retired_after(vold) < now3 + 1, "and ends no later than now");
+    assert_eq(kv_retired_after(vnew), 0, "the new version is not retired");
+
+    test_group("VT-3 rotate never resurrects or extends the old version");
+    var ekr = keyring_new(0);
+    var eold = mk_kv(g_kid_x, g_hex_x, KEY_ROLE_PUBLISHER, 0);
+    kv_set_valid_until(eold, now3 - 50);
+    keyring_add_key(ekr, eold);
+    assert_eq(kv_is_valid_at(eold, now3), 0, "expired before the rotation");
+    keyring_rotate_key(ekr, g_kid_x, g_hex_p, now3 + 3600);
+    assert_eq(kv_is_valid_at(eold, now3), 0, "still expired after rotate(..., now + 3600)");
+    assert_eq(kv_valid_until(eold), now3 - 50, "valid_until unchanged");
+    var skr2 = keyring_new(0);
+    var sold = mk_kv(g_kid_x, g_hex_x, KEY_ROLE_PUBLISHER, 0);
+    kv_set_valid_until(sold, now3 + 100);
+    keyring_add_key(skr2, sold);
+    keyring_rotate_key(skr2, g_kid_x, g_hex_p, now3 + 3600);
+    assert_eq(kv_is_valid_at(sold, now3 + 50), 1, "valid inside its own window");
+    assert_eq(kv_is_valid_at(sold, now3 + 200), 0, "an earlier expiry is not lifted to the overlap end");
+    var okr = keyring_new(0);
+    var oold = mk_kv(g_kid_x, g_hex_x, KEY_ROLE_PUBLISHER, 0);
+    keyring_add_key(okr, oold);
+    keyring_rotate_key(okr, g_kid_x, g_hex_p, now3 + 3600);
+    assert_eq(kv_is_valid_at(oold, now3 + 3600), 1, "an overlap keeps the old key valid through its last second");
+    assert_eq(kv_is_valid_at(oold, now3 + 3601), 0, "and not after it");
+    assert_eq(kv_retired_after(oold), now3 + 3600, "retired_after is the overlap end");
+    keyring_rotate_key(okr, g_kid_x, g_hex_x, 0);
+    assert_eq(kv_retired_after(oold), now3 + 3600, "rotating again leaves an older retirement as it was");
+    var rkv2 = key_version_new(g_kid_x, g_hex_x);
+    kv_set_retired_after(rkv2, now3 + 10);
+    keyring_add_key(okr, rkv2);
+    keyring_rotate_key(okr, g_kid_x, g_hex_p, now3 + 500);
+    assert_eq(kv_retired_after(rkv2), now3 + 10, "an earlier retirement is never pushed later");
+    var mkv = mk_kv(g_kid_x, g_hex_x, KEY_ROLE_PUBLISHER, g_kid_i);
+    var mlen0 = kv_issuance_message_len(mkv);
+    var mbuf0 = alloc(mlen0);
+    kv_issuance_message_into(mkv, mbuf0);
+    kv_set_retired_after(mkv, now3 + 77);
+    assert_eq(kv_issuance_message_len(mkv), mlen0, "retired_after is not in the issuance message");
+    var mbuf1 = alloc(mlen0);
+    kv_issuance_message_into(mkv, mbuf1);
+    assert_eq(memeq(mbuf0, mbuf1, mlen0), 1, "the signed bytes are unchanged by a retirement");
+
+    test_group("VT-3 children of a rotated issuer validate inside the overlap");
+    kr = build_chain();
+    assert_eq(keyring_validate_chain(kr, g_kid_p), 1, "R -> I -> P validates");
+    var i_rot = keyring_rotate_key(kr, g_kid_i, g_hex_x, clock_epoch_secs() + 3600);
+    assert_eq(keyring_sign_issuance(g_sk_r, i_rot), 1, "the new intermediate is re-issued by the root");
+    assert_eq(keyring_validate_chain(kr, g_kid_i), 1, "the new intermediate validates");
+    assert_eq(keyring_validate_chain(kr, g_kid_p), 1,
+      "P, issued by the old intermediate, validates inside the overlap (its issuance signature is intact)");
+    kr = build_chain();
+    var i_rot2 = keyring_rotate_key(kr, g_kid_i, g_hex_x, clock_epoch_secs() - 10);
+    keyring_sign_issuance(g_sk_r, i_rot2);
+    assert_eq(keyring_validate_chain(kr, g_kid_p), 0, "and is rejected once the overlap has ended");
+
+    # ------------------------------------------------------------
+    # 3.14.1 — SWEEP-16: keyring_save wrote key_id / public_key_hex / role only
+    # ------------------------------------------------------------
+    test_group("SWEEP-16 keyring_save keeps every security field, and no secret");
+    var kdir2 = scratch_path("sigil_th_keysave2");
+    xmkdir(kdir2, 448);
+    var skr3 = keyring_new(kdir2);
+    kr = build_chain();
+    kv_set_secret_key(g_kv_p, g_sk_p);
+    keyring_add_key(skr3, g_kv_p);
+    keyring_rotate_key(skr3, g_kid_p, g_hex_x, 0);
+    assert_eq(keyring_save(skr3), 2, "two versions saved");
+    var kf2 = alloc(256);
+    memset(kf2, 0, 256);
+    memcpy(kf2, kdir2, strlen(kdir2));
+    store8(kf2 + strlen(kdir2), 47);
+    memcpy(kf2 + strlen(kf2), g_kid_p, strlen(g_kid_p));
+    memcpy(kf2 + strlen(kf2), ".json", 5);
+    var kn2 = 0;
+    var kb2 = file_read_whole(kf2, &kn2);
+    assert(kb2 != 0, "key file written");
+    if (kb2 != 0) {
+        var vu = alloc(64);
+        memset(vu, 0, 64);
+        memcpy(vu, "\"valid_until\":", 14);
+        var vtail = fmt_int_buf(kv_valid_until(g_kv_p), vu + 14);
+        assert(th_contains(kb2, vu) == 1, "valid_until saved");
+        assert(th_contains(kb2, "\"valid_from\":") == 1, "valid_from saved");
+        assert(th_contains(kb2, "\"retired_after\":") == 1, "retired_after saved");
+        assert(th_contains(kb2, "\"issued_by\":\"") == 1, "issued_by saved");
+        assert(th_contains(kb2, g_kid_i) == 1, "naming the intermediate");
+        assert(th_contains(kb2, "\"issuer_sig\":\"") == 1, "issuer_sig saved");
+        assert(th_contains(kb2, hex_encode(kv_issuer_sig(g_kv_p), 64)) == 1, "as the signature's hex");
+        assert(th_contains(kb2, "\"allowed_types\":[") == 1, "allowed_types saved");
+        assert(th_contains(kb2, "\"pub_name\":\"Acme Packages\"") == 1, "publisher name saved");
+        assert(th_contains(kb2, hex_encode(g_sk_p, 32)) == 0, "the secret seed is never written");
+        assert(th_contains(kb2, "secret") == 0, "nor any secret_key field");
+    }
+    xunlink(kf2);
+    xrmdir(kdir2);
 
     assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
     return assert_summary();

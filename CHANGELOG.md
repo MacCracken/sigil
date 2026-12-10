@@ -7,6 +7,178 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.1] - 2026-12-10
+
+A whole-tree audit (P(-1)) and its repairs. 157 findings (7 HIGH, 32 MEDIUM, 81 LOW, 37 INFO), each
+re-checked by a second reader; every repair reviewed by a third. All but a handful are fixed here; the
+rest are listed under "Not in this release" and on the [roadmap](docs/development/roadmap.md). Per-finding
+record: [`docs/audit/2026-12-10-3.14.1-deep-audit.md`](docs/audit/2026-12-10-3.14.1-deep-audit.md). Finding
+IDs are in brackets below. Pin unchanged (6.7.18); no new stdlib requirement for any bundle.
+
+⛔ **This patch changes behaviour.** Read "Breaking" before upgrading.
+
+### Breaking
+
+- **Authenticode signatures are not interchangeable with ≤ 3.14.0** [AUTH-1]. sigil hashed the whole
+  SpcIndirectDataContent TLV; PKCS#7 v1.5 §9.3, EDK2, osslsigncode and Windows hash its contents, so
+  EDK2 firmware refused every sigil-signed image. *Migration:* re-sign every image signed by ≤ 3.14.0;
+  do not mix 3.14.0 and 3.14.1 signers and verifiers.
+- **TEE quotes** [TEE-1, TEE-2, SWEEP-2]. `sgx_` / `tdx_quote_verify_full(_into)` refuse a quoting
+  enclave that is not Intel's. `tdx_quote_parse` reads Intel's real v4 layout (type-6 certification
+  data) and refuses the one sigil used to expect. `snp_report_verify_full` refuses a VCEK without AMD's
+  extensions, a VLEK chain, and a masked CHIP_ID. *Migration:* delete any code that rewrites a TDX
+  quote for sigil; regenerate synthetic fixtures with Intel's identities.
+- **Policies fail closed** [EDX-4, VT-1, VT-7, VT-9, VT-10]. An unknown `min_trust` or enforcement value,
+  a `required_sig_alg` of Hybrid / ML-DSA-65 or a `hash_alg` of SHA-512 (artifact signatures are Ed25519
+  over SHA-256 only) now fails every artifact (an unknown enforcement acts as Strict); key-pin and
+  allowed-type violations fail Strict whatever `min_trust` is; an uncheckable signature demotes to
+  Unverified even with `allow_unsigned = 1`. New `policy_is_enforceable(p)` tells you in advance.
+- **Revocation** [VT-2, VT-8]. Revoking a key also revokes the keys it issued. `rl_add` takes a content
+  hash of 64, 96 or 128 hex digits only (any case) and refuses anything else.
+- **X.509** [X509-KU-1, X509-DUPEXT-1, X509-IDENT-1, X509-RSAKEY-1, X509-NC-1, EC256-2]. Refused: a chain
+  whose CA has a keyUsage without keyCertSign, a CA-flagged leaf, a repeated extension, a non-canonical
+  DER encoding outside the signed part, an RSA key with e = 1, an even e or under 1,024 bits, and
+  nameConstraints past the work limit (`X509_NC_CHECK_MAX`, 2^16; stricter than OpenSSL's 2^20). A CA
+  with hundreds of permitted domains or directoryNames can meet that limit; see "Not in this release".
+- **Private keys** [SWEEP-3, EC384-3]. DER private keys with trailing bytes (a file's newline, say) are
+  refused; pass the exact length. ECDSA signing refuses d = 0 and d ≥ n.
+- **OS integrity** [OSI-1, OSI-5, OSI-8, OSI-10, OSI-12, POLSYS-1, POLSYS-5, TPM-1]. `luks_format` returns the backing
+  file's path, not a loop device. `ima_read_measurements` needs the kernel's SHA-256-bank binary list.
+  `ima_action_str` / `ima_target_str` return 0 for an unknown code. `secureboot_verify_module` reads the
+  module file (an Err for a bare module name or a compressed module) and is documented as a report, not
+  a verification. Output that does not fit a capture buffer is an Err. `tpm_seal` writes into a new
+  `sigil-seal-<id>/` directory per seal.
+- **Return values.** `x25519` returns -1 for a small-order peer (the zero output is still written).
+  `pt_scalarmul_secret` / `pt384_scalarmul_secret` return -1 for a point off the curve. AES-GCM encrypt
+  returns `SIGIL_ERR_INVALID_INPUT`, not -1, on invalid input. `hmac_*` return -1 for a negative length.
+  Constructors and `hex_encode` return 0 when memory is refused (they used to crash).
+  `iv_tampered_files` returns 0 before the first run. `ipolicy_add` returns 0 when it added nothing.
+
+### Security
+
+**Constant time** ([note 006](docs/architecture/006-curve25519-and-rsa-secrets-are-branch-free.md))
+
+- **HIGH — X25519 and Ed25519 signing / key generation branched on secrets** [EC384-1, EDX-1, BIGX-3,
+  EDX-2]. The field's conditional subtracts, the Karatsuba corrections and the scalar reduction are now
+  branch-free. Verify keeps two variable-time multiplies, on public input only.
+- **HIGH — RSA signing leaked the key through branches** [RSA-1, RSA-2, RSA-4]. R² mod p came from a
+  bit-serial division whose branch trace *is* the prime. Signing now runs on a constant-time Montgomery
+  layer; under qemu, two keys execute an identical 54.9 M-instruction sequence.
+- **MEDIUM — private-key PEM bodies were decoded through a table indexed by secret characters**
+  [PRIVKEY-1]. They use a table-free decoder now.
+
+Checked in the compiled code of this release, x86_64 and aarch64: no conditional branch in any of the
+field functions, and only public loop bounds in the rest.
+
+**Authentication and policy**
+
+- **HIGH — SGX / TDX `verify_full` accepted a report from any enclave Intel's PCE had certified** [TEE-1],
+  so a host could vouch for its own attestation key. New `sgx_` / `tdx_quote_qe_*` accessors.
+- **HIGH — nameConstraints checking had no work limit** [X509-NC-1]: a 57 KB certificate message cost
+  ~6 s of CPU per check on a TLS server, before authentication. Checks are weighted and capped, run after
+  the signature, and cost at most ~9 ms each on the development host. ⚠ See "Not in this release".
+- The fail-open policy, revocation and key-rotation cases listed under Breaking; a key rotation with
+  overlap 0 no longer revives an expired key [VT-3]; a key pin can no longer be escaped by another
+  spelling of the path [SWEEP-5].
+- AES-GCM decrypt no longer writes unauthenticated plaintext to the output before the tag verifies
+  [AEAD-2]; both AEADs enforce their length limits [AEAD-5].
+- Secure Boot is not reported as enforcing when shim's validation is off [OSI-3]; IMA and module
+  signature reports no longer trust forgeable text [OSI-4, OSI-5]; a PCR that could not be read is an
+  error, not an all-zero match [TPM-3].
+- Authenticode: concurrent verifies shared one arena [AUTH-3], RSA-3072/4096 signatures overflowed a
+  stack buffer [AUTH-2], chain mode checks keyUsage and extendedKeyUsage [AUTH-4].
+
+**Memory safety and robustness**
+
+- Overflows from negative or oversized lengths in the TLS 1.2 PRF, Argon2, the SHA-2 updates and
+  `tpm_pcr_selection` [HASHKDF-2, HASHKDF-3, HASHKDF-4, TPM-2]; limits that sized stack buffers are
+  `const`, so no consumer can raise them [SWEEP-4, AEAD-9].
+- A refused allocation is an error everywhere, never a store through address 0 [SWEEP-11, VT-12, EC256-6,
+  EDX-7, PEM-INIT-1, HASHKDF-10, TPM-6, MLDSA-10]. The AES, SHA-2, ML-DSA and X.509 constant tables are static, so
+  they have nothing to refuse. An integrity violation whose record cannot be allocated is still reported.
+- A FIFO or device at a hashed or loaded path no longer hangs the verifier [VT-6, POLSYS-4, SWEEP-9].
+- The LUKS key goes to cryptsetup on stdin and never touches a file [OSI-1]; spawned tools inherit no
+  descriptors and cannot read a name as an option [OSI-7, OSI-11].
+- Dead-stack residue: X25519, Ed25519, RSA, ML-DSA, ChaCha20-Poly1305, AES and HKDF leave no key
+  material behind [EDX-3, X25519-6, RSA-8, MLDSA-3, AEAD-1, AEAD-3, AEAD-4, HASHKDF-1, HASHKDF-6].
+
+### Added
+
+- `sv_verify_fd(sv, fd, path, type)` and `hash_fd_into`: verify the file you will then execute, not
+  whatever the path names by then [VT-6].
+- **RSASSA-PSS certificate signatures**, so a genuine AMD KDS chain and Milan report verify [SWEEP-1].
+- A `SigilVerifier` can be shared between threads [VT-5]: `sv_audit_count`, `sv_audit_save`,
+  `sv_audit_clear`. `verify_result_free`, `sv_verify_batch_free`, `sv_verify_agent_into`,
+  `sv_verify_package_into` [VT-13].
+- `x509_cert_tbs(_len)`; `snp_report_matches_vcek`; `authenticode_pe_sign_ex`,
+  `authenticode_pe_sign_p256_ex`, `efi_auth_from_esl_ex`; `kv_retired_after`; `rl_load_ex`, `crl_load_ex`
+  and their `_from_jsonl_ex` forms; `ima_parse_binary_measurements_sha256`; `dmverity_*_timeout`;
+  `agnosys_run_checked_stdin`, `agnosys_shred_unlink`.
+- 46 test files and 3 fuzz harnesses, with production vectors (a real TDX quote, an AMD Milan report and its
+  chain; Apache-2.0 test data, attributed in the files).
+- CI: the lazy-init scan covers every shape [SWEEP-13], mutable size limits fail it [SWEEP-4], and
+  `scripts/check-profile-order.sh` holds the bundle profiles to `[lib]` order [SWEEP-14].
+
+### Changed
+
+- **`const` and `bool`** (the W2 plan). 262 module constants are `const`, which no program can reassign,
+  and 81 private and public predicates return `bool`, which reads as 0 / 1 everywhere. Names that
+  another repo redefines, and the functions cyrius's own library calls, are unchanged. Needs cyrius ≥ 6.7.x.
+- `dmverity_open` passes veritysetup its operands in the right order; it had never worked [OSI-2].
+  Whole-device work gets a 30-minute bound instead of 10 s [OSI-6]. TPM sealing follows clevis's flow
+  [TPM-1] — ⚠ checked against stand-in tools only, not on a TPM.
+- `rl_save` / `crl_save` replace the file atomically [POLSYS-2]; loaders and integrity runs no longer
+  grow the heap [POLSYS-7, POLSYS-13, OSI-14].
+
+### Performance
+
+Best of three interleaved rounds against 3.14.0, same pin and host (`benches/history.csv`):
+
+| Operation | 3.14.0 | 3.14.1 | |
+|---|---|---|---|
+| AES-256-GCM encrypt, 1 KB (PCLMULQDQ) | 66.3 µs | 7.33 µs | 9.0× |
+| ChaCha20-Poly1305 encrypt, 1 KB | 58.1 µs | 36.3 µs | 1.6× |
+| SHA-256, 64 KB, SHA-NI / software | 184 µs / 5.03 ms | 43.6 µs / 1.09 ms | 4.2× / 4.6× |
+| Ed25519 verify / sign | 4.63 / 1.54 ms | 0.98 / 0.68 ms | 4.7× / 2.3× |
+| X25519 (base) | 2.07 ms | 0.71 ms | 2.9× |
+| ECDSA verify, P-256 / P-384 | 8.03 / 24.4 ms | 2.43 / 13.3 ms | 3.3× / 1.8× |
+| RSA-2048 verify / sign | 1.20 / 41.8 ms | 0.62 / 27.6 ms | 1.9× / 1.5× |
+| ML-DSA-65 keygen / sign / verify | 2.20 / 3.35 / 2.08 ms | 1.87 / 3.01 / 1.83 ms | 1.2× / 1.1× / 1.1× |
+
+One row is slower: `bn_mont_mul_32limb`, 20.7 → 23.0 µs. It multiplies the same operands every time, which the old
+branching code's predictor learned; the constant-time form does the work always. The RSA rows above
+are the ones that matter. The DCE smoke binary grew
+191,600 → 238,336 B.
+
+### Fixed
+
+- RSA keys with q > p failed one signature in five [RSA-5], and RSA-2112 / RSA-3000 keys every one [RSA-7].
+- `ima_verify_file_integrity` returned "not intact" for every correctly hashed file [OSI-8].
+- Documentation and comments that described retired behaviour [AEAD-13, EC256-7, EC384-6, EDX-8,
+  HASHKDF-11, MLDSA-11, VT-15, X509-DOCS-1, DOCS-1, DOC-12, SWEEP-15, TEE-4].
+
+### Not in this release
+
+Each is on the roadmap with its options; none is hidden in the code.
+
+- **nameConstraints cost in cyrius's path builder** [X509-NC-1 residual]. It repeats the check for every
+  candidate CA and for certificates already on the path. One check is capped at ~9 ms; the total for a
+  handshake is not bounded here and has not been measured. It needs one budget for the whole search, in cyrius.
+- **The limit refuses some real certificates.** No currently valid, publicly trusted chain was found over
+  it: the heaviest live public TLS CA in CCADB leaves room for 520 names. Expired chains from Dell, the
+  Bavarian state and Deutsche Post DHL would have been refused, and a private CA of that shape would be today.
+- **A clock that reads 0 skips certificate validity** [X509-TIME-1]: a contract shared with cyrius.
+- ML-DSA's single-coefficient helpers still use module globals [MLDSA-9]; faster Keccak is upstream
+  [MLDSA-8].
+- Accepted residuals, unchanged: [MLDSA-2, MLDSA-5, EC384-4, SWEEP-7, AEAD-6].
+
+### Consumers
+
+Twelve consumers' test suites and 61 of cyrius's TLS and crypto tests give the same results on this
+bundle as on 3.14.0's. **kavach needs a test update when it picks this up:** its real Intel quotes verify,
+now without its layout workaround, but 27 assertions use a synthetic quoting enclave or pin sigil's old
+parser bug. abaco's and bote's tests read private init flags that are gone.
+
 ## [3.14.0] - 2026-12-07
 
 A minor: the crypto lanes are retired (`cbank()` and its pool are gone — every working buffer is

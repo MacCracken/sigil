@@ -7,7 +7,11 @@
 #   - correct scalar/seed extraction (assert vs the known bytes);
 #   - Ed25519 end-to-end: parsed seed → ed25519_keypair derives the
 #     known public key, and a sign/verify roundtrip succeeds;
-#   - curve / OID / truncation rejection (negative cases).
+#   - curve / OID / truncation rejection (negative cases);
+#   - strict DER (3.14.1): every element inside its parent, nothing
+#     after the outer SEQUENCE, a one-byte version of an allowed value;
+#   - no key left in key_out after a refused parse (3.14.1), and no
+#     private-key decode through the certificate base64 table.
 #
 # DER lengths (bytes): ed=48, p256 SEC1=121, p256 PKCS#8=138,
 # p384 SEC1=167, p384 PKCS#8=185.
@@ -82,6 +86,20 @@ fn _pk_residue(pem, key_out, key_max, scratch): i64 {
         i = i + 1;
     }
     return n;
+}
+
+# Decodes a hex literal into a fresh buffer.
+fn _pk_h(s): i64 { return hex_decode(s, strlen(s)); }
+
+# Counts the non-zero bytes in buf[0 .. n).
+fn _pk_nonzero(buf, n): i64 {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if ((load8(buf + i) & 0xFF) != 0) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
 }
 
 fn main() {
@@ -164,6 +182,74 @@ fn main() {
     assert_eq(ed25519_privkey_from_der(ed_der, 10, &seed_bad), 0 - 1, "ed25519 parser rejects truncated DER");
 
     # ============================================================
+    # Strict DER (3.14.1, SWEEP-3): every element inside its parent,
+    # the outer SEQUENCE ending exactly at der_len, and a one-byte
+    # version of the value the container allows. Through 3.14.0 each
+    # walk was bounded by der_len alone and the version was its first
+    # content byte, so all of the refusals below were accepted.
+    # ============================================================
+    test_group("strict DER — every element inside its parent, nothing after the key");
+
+    var sd[48];
+    assert_eq(ed25519_privkey_from_der(_pk_h("3003020100300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12"), 48, &sd), 0 - 1, "Ed25519: an outer SEQUENCE that covers only the version is refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("302e020100300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12deadbeef"), 52, &sd), 0 - 1, "Ed25519: bytes after the outer SEQUENCE are refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("3030020100300706032b6570050004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12"), 50, &sd), 0 - 1, "Ed25519: AlgorithmIdentifier parameters (RFC 8410: MUST be absent) are refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("302e020102300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12"), 48, &sd), 0 - 1, "Ed25519: version 2 is refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("302f02020000300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12"), 49, &sd), 0 - 1, "Ed25519: a two-byte version INTEGER is refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("302f020100300506032b657004230420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f1200"), 49, &sd), 0 - 1, "Ed25519: a seed that does not fill its privateKey OCTET STRING is refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("3051020100300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12812100b62e4a8bb7677708c1ef533bfb822d019cf682b6df7b996c49137bd79c0e8f40"), 83, &sd), 0 - 1, "Ed25519: a publicKey in a version-0 key (RFC 5958: v2 only) is refused");
+    assert_eq(ed25519_privkey_from_der(_pk_h("3051020101300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12812100b62e4a8bb7677708c1ef533bfb822d019cf682b6df7b996c49137bd79c0e8f40"), 83, &sd), 0, "Ed25519: a v2 OneAsymmetricKey with its publicKey still parses");
+    assert_streq(hex_encode(&sd, 32), "399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12", "Ed25519 v2: the right seed");
+    assert_eq(ed25519_privkey_from_der(_pk_h("3030020100300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12a000"), 50, &sd), 0, "Ed25519: an attributes [0] field still parses");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("307802020100042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00a06082a8648ce3d030107a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 122, &sd), 0 - 1, "SEC1: a version INTEGER 0x0100 is refused (was read as 1)");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("3077020102042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00a06082a8648ce3d030107a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 121, &sd), 0 - 1, "SEC1: version 2 is refused (was taken as PKCS#8)");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("3077020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00a06082a8648ce3d030107a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db900"), 122, &sd), 0 - 1, "SEC1: bytes after the outer SEQUENCE are refused");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("3025020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bc"), 39, &sd), 0, "SEC1: no parameters and no publicKey still parses (the caller names the curve)");
+    assert_streq(hex_encode(&sd, 32), p256_d, "SEC1 minimal: the right scalar");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308188020100301306072a8648ce3d020106082a8648ce3d030107046e306b020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db900"), 139, &sd), 0 - 1, "PKCS#8: an ECPrivateKey that ends before its OCTET STRING is refused");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308190020100301306072a8648ce3d020106082a8648ce3d03010704763074020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00706052b81040022a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 147, &sd), 0 - 1, "PKCS#8: inner parameters naming another curve are refused");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b020100042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 138, &sd), 0 - 1, "PKCS#8: an inner ECPrivateKey of version 0 is refused");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308189020100301506072a8648ce3d020106082a8648ce3d0301070500046d306b020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 140, &sd), 0 - 1, "PKCS#8: an AlgorithmIdentifier with a third element is refused");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308193020100301306072a8648ce3d020106082a8648ce3d03010704793077020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00a06082a8648ce3d030107a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 150, &sd), 0, "PKCS#8: inner parameters naming the same curve still parse");
+    assert_streq(hex_encode(&sd, 32), p256_d, "PKCS#8 with inner parameters: the right scalar");
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308189020100301306072a8648ce3d020106082a8648ce3d030107046d306b020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9a000"), 140, &sd), 0, "PKCS#8: an attributes [0] field still parses");
+
+    # Mutated keys: one byte changed, or the length cut, in each valid DER
+    # vector, through every typed parser. Each answer is 0 or -1 (a read
+    # outside the buffer would fault the slice-checked DER walk instead).
+    var fz = alloc(256);
+    var fz_bad = 0;
+    var fz_ok = 0;
+    var fz_seed = 0x9E3779B97F4A7C15;
+    var fz_i = 0;
+    while (fz_i < 4000) {
+        fz_seed = fz_seed ^ (fz_seed << 13);
+        fz_seed = fz_seed ^ (fz_seed >> 7);
+        fz_seed = fz_seed ^ (fz_seed << 17);
+        var fz_src = ed_der;
+        var fz_len = 48;
+        var fz_k = (fz_seed >> 8) % 5;
+        if (fz_k == 1) { fz_src = p256_sec1; fz_len = 121; }
+        if (fz_k == 2) { fz_src = p256_pk8; fz_len = 138; }
+        if (fz_k == 3) { fz_src = p384_sec1; fz_len = 167; }
+        if (fz_k == 4) { fz_src = p384_pk8; fz_len = 185; }
+        memcpy(fz, fz_src, fz_len);
+        var fz_pos = (fz_seed >> 16) % fz_len;
+        if (((fz_seed >> 40) & 3) == 0) { fz_len = fz_pos; }
+        else { store8(fz + fz_pos, (fz_seed >> 24) & 0xFF); }
+        var fz_r1 = ed25519_privkey_from_der(fz, fz_len, &sd);
+        var fz_r2 = ecdsa_p256_privkey_from_der(fz, fz_len, &sd);
+        var fz_r3 = ecdsa_p384_privkey_from_der(fz, fz_len, &sd);
+        if (fz_r1 * (fz_r1 + 1) != 0) { fz_bad = fz_bad + 1; }
+        if (fz_r2 * (fz_r2 + 1) != 0) { fz_bad = fz_bad + 1; }
+        if (fz_r3 * (fz_r3 + 1) != 0) { fz_bad = fz_bad + 1; }
+        if (fz_r1 + fz_r2 + fz_r3 > 0 - 3) { fz_ok = fz_ok + 1; }
+        fz_i = fz_i + 1;
+    }
+    assert_eq(fz_bad, 0, "4000 mutated keys: every parser answers 0 or -1");
+    assert(fz_ok > 0, "and some single-byte changes (in the key bytes) still parse");
+
+    # ============================================================
     # PEM layer — pem_decode_privkey, auto-detecting label + algo.
     # PEM blocks are inlined (the repo's .gitignore excludes *.pem,
     # so fixtures can't be committed); each base64 body is the same
@@ -173,6 +259,11 @@ fn main() {
 
     var kout[48];
     var algo = 0;
+
+    # 3.14.1 (PRIVKEY-1): the private-key decode runs on the constant-time
+    # base64 decoder, so it never builds or reads the certificate decoder's
+    # 256-entry table, which it used to index with each key character.
+    assert_eq(_pem_b64_table, 0, "no certificate decode has built the base64 table yet");
 
     # Ed25519 PKCS#8
     var ed_pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDmYQ81rjqW6Awn+Wzj+TdJx7mXyDzmkjvx9dQPAd18S\n-----END PRIVATE KEY-----\n";
@@ -225,6 +316,47 @@ fn main() {
     assert_streq(hex_encode(&rsak + 0, 256),
         "bd61200b4b717e9153324c43ba3079b49275d4e3b3c1b88833a25d20c9e664d39c9185df74a506e5ab7c8f77cfad648a5a3c4652a483b79a28c02bb8108e8c2bc331baf18cdf9e8957cf79d031d42368439ccd2711cedf640f68d5a9aa77cc2c580973857ef867652c22f89400f0f5ed6f25bfca78c5728ef64eed549f321dddfe5bded13a0a0ed6d683361cacbfd1b1fe6647fb439d61ca1357b524d316b5c6a76c1666ea6aa6c0728d9469782af0aba3b3023106545b44dee0abbc9bafe37e0626af5277f78d21304a8fd60dc09b2e9ce0e68439db90ba430496e0f4987927e645e8004af2aa5fa93731eb3317f041023e92857f3d0801e9c7eeebd19e5649",
         "PEM RSA RSAK modulus matches");
+
+    # ============================================================
+    # A failed parse leaves no key in key_out (3.14.1, PRIVKEY-2).
+    # Through 3.14.0 the SEC1 parser copied d before checking the curve,
+    # and a PKCS#1 key whose qInv was bad left d, p and q in the RSAK.
+    # ============================================================
+    test_group("a failed parse leaves no key in key_out");
+
+    var dz[48];
+    memset(&dz, 0, 48);
+    assert_eq(ecdsa_p384_privkey_from_der(p256_sec1, 121, &dz), 0 - 1, "a P-256 SEC1 key to the P-384 parser: refused");
+    assert_eq(_pk_nonzero(&dz, 48), 0, "and no byte of its scalar written");
+    memset(&dz, 0, 48);
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("302e020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00706052b81040022"), 48, &dz), 0 - 1, "SEC1 parameters naming P-384, to the P-256 parser: refused");
+    assert_eq(_pk_nonzero(&dz, 48), 0, "and no byte of its scalar written");
+    memset(&dz, 0, 48);
+    assert_eq(ecdsa_p256_privkey_from_der(_pk_h("308190020100301306072a8648ce3d020106082a8648ce3d03010704763074020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00706052b81040022a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9"), 147, &dz), 0 - 1, "PKCS#8 with mismatched inner parameters: refused");
+    assert_eq(_pk_nonzero(&dz, 48), 0, "and no byte of its scalar written");
+
+    # PKCS#1 RSA whose qInv INTEGER tag is flipped 0x02 -> 0x04: base64
+    # character 1414 of the body, 'K' -> 'S'. Every component before qInv
+    # parses, so through 3.14.0 n, e, d, p, q, dP and dQ stayed in key_out.
+    var rbl = strlen(rsa_real_pem);
+    var rsa_bad = alloc(rbl + 1);
+    memcpy(rsa_bad, rsa_real_pem, rbl + 1);
+    assert_eq(load8(rsa_bad + 32 + 1414), 75, "the patched character is the qInv tag's 'K'");
+    store8(rsa_bad + 32 + 1414, 83);
+    var rk[2384];
+    memset(&rk, 0xA5, 2384);
+    var rk_algo = 0;
+    assert_eq(pem_decode_privkey(rsa_bad, rbl, &rk, 2384, &rk_algo), 0 - 1, "PKCS#1 RSA with a bad qInv: rc=-1");
+    assert_eq(_pk_nonzero(&rk, 2384), 0, "PKCS#1 RSA with a bad qInv: key_out zeroed, no d / p / q left");
+    # The same through the PEM layer for an EC key: key_out is zeroed on -1.
+    var p8bad = "-----BEGIN PRIVATE KEY-----\nMIGQAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHYwdAIBAQQgV/DqTij9w2Zga74JHXu6XZb5U84KFtkSdnYCGYm087ygBwYFK4EEACKhRANCAASgZeqb9dv+wEIcLUlO+hKmlsG8P8uyItXPEYyuqqqvm5X1VqhwaDcSiZ3dpaZRUOFPb4VEAD4gTLLmoPyKMi25\n-----END PRIVATE KEY-----\n";
+    var ek[48];
+    memset(&ek, 0xA5, 48);
+    var ek_algo = 0;
+    assert_eq(pem_decode_privkey(p8bad, strlen(p8bad), &ek, 48, &ek_algo), 0 - 1, "PEM PKCS#8 with mismatched inner parameters: rc=-1");
+    assert_eq(_pk_nonzero(&ek, 48), 0, "PEM PKCS#8 with mismatched inner parameters: key_out zeroed");
+
+    assert_eq(_pem_b64_table, 0, "every private-key decode above ran without the table-driven decoder");
 
     # ============================================================
     # pem_decode_privkey leaves no decoded key behind (3.13.11)

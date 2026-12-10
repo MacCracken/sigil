@@ -1,0 +1,119 @@
+# verify_fd.tcyr — sv_verify_fd (3.14.1, audit VT-6): the verdict belongs to the open file,
+# not to whatever the path names at the time.
+#
+# sv_verify_artifact hashes a path, so a file renamed over it between the check and the
+# caller's use is used unverified. sv_verify_fd hashes the fd the caller keeps and then uses.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "src/integrity.cyr"
+include "src/policy.cyr"
+include "src/audit.cyr"
+include "src/verify.cyr"
+include "tests/scratch.cyr"
+
+fn write_str_file(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    if (fd < 0) { return 0; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return path;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("verify_fd") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    ed25519_init();
+
+    var sk = alloc(64); var pk = alloc(32); var kid = generate_keypair(sk, pk);
+    var kr = keyring_new(0);
+    keyring_add_key(kr, key_version_new(kid, hex_encode(pk, 32)));
+    var policy = trust_policy_new();
+    var sv = sigil_verifier_new(kr, policy);
+
+    var path = write_str_file(scratch_path("app.bin"), "the signed artifact");
+    sv_sign_artifact(sv, path, sk, kid, ARTIFACT_CONFIG);
+
+    test_group("sv_verify_fd verifies the open file");
+    var fd = file_open(path, O_RDONLY, 0);
+    assert(fd >= 0, "open the signed artifact");
+    var before = sv_audit_count(sv);
+    var vr = sv_verify_fd(sv, fd, path, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vr), 1, "the signed content passes");
+    var h = hash_file(path);
+    assert_eq(streq(artifact_content_hash(vresult_artifact(vr)), h), 1, "same digest as hash_file");
+    assert_eq(streq(artifact_path(vresult_artifact(vr)), path), 1, "the result records the path");
+    assert_eq(sv_audit_count(sv), before + 1, "one audit event recorded");
+    verify_result_free(vr);
+
+    test_group("the fd was left usable, and a second call rewinds it");
+    var buf[64];
+    assert_eq(file_read(fd, &buf, 64), 0, "left at end of file");
+    var vr2 = sv_verify_fd(sv, fd, path, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vr2), 1, "verified again from offset 0");
+    verify_result_free(vr2);
+
+    test_group("a swap over the path does not move the fd's verdict");
+    var evil = write_str_file(scratch_path("evil.bin"), "unsigned replacement");
+    assert_eq(file_rename(evil, path), 0, "rename the replacement over the path");
+    var vr3 = sv_verify_fd(sv, fd, path, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vr3), 1, "the fd still verifies the signed content");
+    verify_result_free(vr3);
+    var vr4 = sv_verify_artifact(sv, path, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vr4), 0, "control: the path now names the unsigned file");
+    verify_result_free(vr4);
+    assert_eq(xlseek(fd, 0, 0), 0, "rewind for use");
+    var n = file_read(fd, &buf, 64);
+    assert_eq(n, strlen("the signed artifact"), "the fd reads what was verified");
+    assert_eq(memeq(&buf, "the signed artifact", n), 1, "byte for byte");
+    file_close(fd);
+
+    test_group("an fd that is not a regular file fails");
+    var dfd = file_open(scratch_dir(), O_RDONLY, 0);
+    if (dfd >= 0) {
+        var vr5 = sv_verify_fd(sv, dfd, scratch_dir(), ARTIFACT_CONFIG);
+        assert_eq(vresult_passed(vr5), 0, "a directory fd fails");
+        assert_eq(strlen(artifact_content_hash(vresult_artifact(vr5))), 0, "with no content hash");
+        verify_result_free(vr5);
+        file_close(dfd);
+    }
+    var vr6 = sv_verify_fd(sv, 0 - 1, path, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(vr6), 0, "a closed / invalid fd fails");
+    verify_result_free(vr6);
+
+    scratch_cleanup();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

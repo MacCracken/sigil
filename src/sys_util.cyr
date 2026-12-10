@@ -22,39 +22,70 @@ fn agnosys_json_emit_cstr_or_null(sb, c): i64 {
 
 # Is `ch` an ASCII hex digit (0-9, a-f, A-F)? Single definition shared by
 # the hash/digest validators in ima, dmverity, tpm, update.
-fn agnosys_is_hex_char(ch): i64 {
-    if (ch >= 48 && ch <= 57) { return 1; }   # 0-9
-    if (ch >= 65 && ch <= 70) { return 1; }   # A-F
-    if (ch >= 97 && ch <= 102) { return 1; }  # a-f
-    return 0;
+fn agnosys_is_hex_char(ch): bool {
+    if (ch >= 48 && ch <= 57) { return true; }   # 0-9
+    if (ch >= 65 && ch <= 70) { return true; }   # A-F
+    if (ch >= 97 && ch <= 102) { return true; }  # a-f
+    return false;
 }
 
 # Is `ch` valid in a device-mapper / volume name (alphanumeric, `-`, `_`)?
 # Single source for the dm-name allowlist shared by dmverity and luks.
-fn agnosys_is_name_char(ch): i64 {
-    if (ch >= 48 && ch <= 57) { return 1; }   # 0-9
-    if (ch >= 65 && ch <= 90) { return 1; }   # A-Z
-    if (ch >= 97 && ch <= 122) { return 1; }  # a-z
-    if (ch == 45) { return 1; }               # -
-    if (ch == 95) { return 1; }               # _
+fn agnosys_is_name_char(ch): bool {
+    if (ch >= 48 && ch <= 57) { return true; }   # 0-9
+    if (ch >= 65 && ch <= 90) { return true; }   # A-Z
+    if (ch >= 97 && ch <= 122) { return true; }  # a-z
+    if (ch == 45) { return true; }               # -
+    if (ch == 95) { return true; }               # _
+    return false;
+}
+
+# 0 when `name` is a usable device-mapper / volume name, else why not: 1 null or empty, 2 longer
+# than `maxlen` bytes, 3 a byte outside [A-Za-z0-9_-], 4 a leading '-'. 3.14.1 (OSI-11): a name
+# reaches cryptsetup / veritysetup as an operand, and one such as "--test-passphrase" or
+# "--help" was read as an OPTION there (`cryptsetup open ... --test-passphrase` only tests the
+# key and exits 0, so luks_open answered Ok for a mapping that did not exist). Every caller also
+# ends the options with `--`; this check stops the name being anything but a name.
+fn agnosys_dm_name_check(name, maxlen): i64 {
+    if (name == 0) { return 1; }
+    var n = strlen(name);
+    if (n == 0) { return 1; }
+    if (n > maxlen) { return 2; }
+    var i = 0;
+    while (i < n) {
+        if (agnosys_is_name_char(load8(name + i)) == 0) { return 3; }
+        i = i + 1;
+    }
+    if (load8(name) == 45) { return 4; }      # '-'
     return 0;
+}
+
+# 1 when C string `path` is non-null, non-empty and absolute (starts with '/'), else 0. 3.14.1
+# (OSI-11): a backing file, device or mount point handed to an external tool is resolved against
+# the caller's working directory when relative; sigil asks for the absolute path instead.
+fn agnosys_is_abs_path(path): bool {
+    if (path == 0) { return false; }
+    if (load8(path) != 47) { return false; }      # '/'
+    return true;
 }
 
 # Does C string `str` start with C string `prefix`? Single-pass: walks
 # `prefix` and compares, stopping at the first mismatch, the prefix
 # terminator, or the str terminator — no up-front strlen of either side
 # (the previous per-module copies scanned both strings fully first).
-fn agnosys_cstr_starts_with(str, prefix): i64 {
+# No caller inside sigil since the agnosys fold; it stays because it is public bundle API
+# (3.14.1 audit POLSYS-14 — documented rather than removed).
+fn agnosys_cstr_starts_with(str, prefix): bool {
     var i = 0;
     var pc = load8(prefix);
     while (pc != 0) {
         var sc = load8(str + i);
-        if (sc == 0) { return 0; }
-        if (sc != pc) { return 0; }
+        if (sc == 0) { return false; }
+        if (sc != pc) { return false; }
         i = i + 1;
         pc = load8(prefix + i);
     }
-    return 1;
+    return true;
 }
 
 # 1 where a rooted POSIX path ("/dev/tpmrm0", "/usr/bin/mokutil", "/sys/firmware/efi") does
@@ -66,12 +97,12 @@ fn agnosys_cstr_starts_with(str, prefix): i64 {
 # trust cores asks this first and fails closed; the subprocess helpers below already refuse
 # on Windows, so no tool is ever spawned there either. The cyrius stdlib's CYRIUS-2026-0012 /
 # CYRIUS-2026-0014 / CYRIUS-2026-0020 are the same class. CHANGELOG [3.13.9].
-fn agnosys_rooted_paths_untrusted(): i64 {
+fn agnosys_rooted_paths_untrusted(): bool {
     #ifdef CYRIUS_TARGET_WIN
-    return 1;
+    return true;
     #endif
     #ifndef CYRIUS_TARGET_WIN
-    return 0;
+    return false;
     #endif
 }
 
@@ -131,22 +162,205 @@ fn _agnosys_kill_tree(pid): i64 {
     sys_kill(pid, SIGKILL);            # and the child itself, should the group signal fail
     return 0;
 }
+
+# 3.14.1 — A SPAWNED TOOL GETS FDS 0, 1 AND 2, AND NOTHING ELSE OF THE CALLER'S (audit OSI-7 /
+# POLSYS-10). Through 3.14.0 every tool inherited every open fd of the caller — sockets, key and
+# trust-store files, a TPM device — and the caller's stdin, because neither helper's pipe was
+# FD_CLOEXEC and neither child closed anything. Worse, in a threaded caller a fork in thread B
+# between thread A's pipe() and A's close of its write end gave B's tool A's write end, so A saw
+# no EOF until B's tool exited: an 8-thread probe (siblings running `sleep 0.7`) measured echo
+# captures taking 706 ms. Now the parent marks its pipe ends FD_CLOEXEC straight after pipe()
+# (lib has no pipe2(O_CLOEXEC) wrapper, so a window of two syscalls remains), and every child —
+# ours or a sibling thread's — runs `_agnosys_child_fds` before execve: stdin, stdout and stderr
+# set, every fd from 3 up closed. The child allocates nothing (a forked child of a threaded
+# process must not take the allocator lock another thread may hold): stack buffers only.
+
+# RLIMIT_NOFILE's resource number on this target: 7 on Linux, 8 on Darwin (lib's sys_getrlimit
+# note). A private function, not an enum: enum names are program-wide.
+fn _agnosys_rlimit_nofile(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 8;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return 7;
+    #endif
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# Linux: close every fd >= 3 that /proc/self/fd lists. Returns 0, or -1 when the directory
+# could not be read through (no /proc mounted), and the caller falls back to the descriptor-
+# number sweep. One getdents64 batch at a time into a stack buffer; procfs walks the fd table
+# by number, so closing an fd already listed does not disturb the walk.
+fn _agnosys_close_listed_fds(): i64 {
+    if (agnosys_rooted_paths_untrusted() == 1) { return 0 - 1; }
+    var dfd = file_open("/proc/self/fd", O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) { return 0 - 1; }
+    var db[4096];
+    var got = sys_getdents64(dfd, &db, 4096);
+    while (got > 0) {
+        var off = 0;
+        while (off + 19 < got) {
+            var reclen = load16(&db + off + 16);
+            if (reclen <= 0) { off = got; }
+            else {
+                var nm = &db + off + 19;
+                var v = 0;
+                var j = 0;
+                while (j < 10 && load8(nm + j) >= 48 && load8(nm + j) <= 57) {
+                    v = v * 10 + load8(nm + j) - 48;
+                    j = j + 1;
+                }
+                if (j > 0 && load8(nm + j) == 0 && v >= 3 && v != dfd) { sys_close(v); }
+                off = off + reclen;
+            }
+        }
+        got = sys_getdents64(dfd, &db, 4096);
+    }
+    sys_close(dfd);
+    if (got < 0) { return 0 - 1; }
+    return 0;
+}
+#endif
+
+# Close every fd from 3 up. Linux walks /proc/self/fd (a soft RLIMIT_NOFILE of 524288 is
+# common, and closing that many numbers costs tens of ms per spawn); elsewhere, or with no
+# /proc, every number below the soft limit is closed, capped at 65536 when the limit is larger
+# or unlimited.
+fn _agnosys_close_from3(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_agnosys_close_listed_fds() == 0) { return 0; }
+    #endif
+    var lim = 65536;
+    var rl[16];
+    if (sys_getrlimit(_agnosys_rlimit_nofile(), &rl) == 0) {
+        var cur = load64(&rl);
+        if (cur > 3 && cur < lim) { lim = cur; }
+    }
+    var fd = 3;
+    while (fd < lim) {
+        sys_close(fd);
+        fd = fd + 1;
+    }
+    return 0;
+}
+
+# In the forked child, before execve: std fd `t` (0 or 1) becomes the pipe end `p`, the other
+# std fds become /dev/null (stdin read-only, stdout / stderr write-only), and every fd from 3 up
+# is closed. `p` < 0 (and `t` -1): all three are /dev/null. Same-fd guards as 3.13.13's: a
+# caller started with a std fd closed hands that number to its next pipe, so `p` can already BE
+# `t` — then there is no dup2 (dup2(fd, fd) is -EINVAL on aarch64 through cyrius 6.7.14), and
+# the FD_CLOEXEC the parent set is cleared instead, or execve would close it. Slots are filled in
+# order 0, 1, 2, so /dev/null never lands on a slot already filled. Should /dev/null not open,
+# stdin is closed rather than inherited, and stdout / stderr stay as they were.
+fn _agnosys_child_fds(p, t): i64 {
+    if (p >= 0) {
+        if (p != t) { sys_dup2(p, t); }
+        else { sys_fcntl(t, F_SETFD, 0); }
+    }
+    var s = 0;
+    while (s < 3) {
+        if (s != t) {
+            var mode = O_WRONLY;
+            if (s == 0) { mode = O_RDONLY; }
+            var d = file_open("/dev/null", mode, 0);
+            if (d < 0) {
+                if (s == 0) { sys_close(0); }
+            } elif (d != s) {
+                sys_dup2(d, s);
+                sys_close(d);
+            }
+        }
+        s = s + 1;
+    }
+    _agnosys_close_from3();
+    return 0;
+}
+
+# Mark both ends of a fresh pipe FD_CLOEXEC. Returns 0, or the first -errno.
+fn _agnosys_pipe_cloexec(rfd, wfd): i64 {
+    var r = sys_fcntl(rfd, F_SETFD, FD_CLOEXEC);
+    if (r < 0) { return r; }
+    return sys_fcntl(wfd, F_SETFD, FD_CLOEXEC);
+}
+
+# Bounded reap of `pid` until `deadline` (clock_now_ms). Returns the exit status (0..255) of a
+# child that exited, 256 for one that ended abnormally, or -1 when it did not end in time — then
+# it and its process group are SIGKILLed and reaped. ⚠ waitpid's RETURN is checked before the
+# status is read: a wait that did not land leaves the buffer holding whatever was there before,
+# which is how the stdlib's exec_vec reports a child it never reaped as exit 0.
+fn _agnosys_reap(pid, deadline): i64 {
+    var st[8];
+    store64(&st, 0);
+    var reaped = 0;
+    while (clock_now_ms() <= deadline) {
+        var r = sys_waitpid(pid, &st, WNOHANG);
+        if (r > 0) { reaped = 1; break; }
+        if (r < 0) { break; }
+        sleep_ms(2);
+    }
+    if (reaped == 0) {
+        _agnosys_kill_tree(pid);
+        sys_waitpid(pid, &st, 0);
+        return 0 - 1;
+    }
+    var status = load32(&st);
+    if (WIFEXITED(status) == 0) { return 256; }
+    return WEXITSTATUS(status);
+}
 #endif
 #endif
+
+# Internal (the three subprocess runners below): one fl_alloc block holding the `argc` argv
+# pointers of `args`, the NULL that ends argv, and one zero slot that is an empty environment
+# (its address is argv + (argc + 1) * 8). Returns it, or 0 if it cannot be allocated or `argc`
+# is over 65535 (no exec takes that many, and fl_alloc, unlike the bump heap, can satisfy an
+# absurd size, after which the copy loop would run past the vec). Each
+# runner fl_frees it in the parent as soon as fork returns — the child execs from its own
+# copy-on-write copy — and on every exit before the fork. 3.14.1 (audit OSI-14): argv and envp
+# were bump-allocated and never freed, so a polling caller grew by tens of bytes per spawn.
+fn _agnosys_argv_new(args, argc): i64 {
+    if (argc < 0 || argc > 65535) { return 0; }
+    var argv = fl_alloc((argc + 2) * 8);
+    if (argv == 0) { return 0; }
+    var i = 0;
+    while (i < argc) {
+        store64(argv + i * 8, vec_get(args, i));
+        i = i + 1;
+    }
+    store64(argv + argc * 8, 0);
+    store64(argv + (argc + 1) * 8, 0);
+    return argv;
+}
 
 # Returns Ok(bytes_captured) ONLY when the child exited 0 inside the deadline.
 # Err on: spawn failure, timeout (the child's process group SIGKILLed, the child reaped), abnormal exit, or
 # any non-zero status. `timeout_ms <= 0` means "use the default" rather than
 # "wait forever" — an unbounded exec is the defect this exists to remove.
-enum AgnosysCaptureLimits { AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS = 10000; }
+#
+# AGNOSYS_LONG_OP_TIMEOUT_MS (3.14.1, audit OSI-6): the bound for work whose run time grows with
+# the size of the data — `veritysetup format` / `verify` hash a whole device, cryptsetup's
+# luksFormat / open run Argon2id for seconds on a slow board, mkfs writes a whole filesystem. The
+# 10 s default is for probes; under it a valid 5 GiB image whose verify took 12.9 s was killed
+# and reported NOT verified, and on an SD-card board (40-90 MB/s) any rootfs past roughly
+# 0.5-0.9 GB was. 30 minutes keeps a wedged tool bounded while covering ~90 GB at 50 MB/s; a
+# caller that owns a budget passes its own through the *_timeout variants.
+# AGNOSYS_STDIN_MAX: the most `agnosys_run_checked_stdin` hands a child — one page, which every
+# Linux pipe holds, so the write completes before the fork and can never block or SIGPIPE.
+enum AgnosysCaptureLimits {
+    AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS = 10000;
+    AGNOSYS_LONG_OP_TIMEOUT_MS = 1800000;
+    AGNOSYS_STDIN_MAX = 4096;
+}
 
 # Run a subprocess under a wall-clock bound, capturing its stdout into `buf`.
-# Returns Ok(bytes_captured) only when the child exited 0 within `timeout_ms`;
-# Err(errmsg) on spawn failure, timeout (the child and its process group are SIGKILLed and the child reaped),
-# abnormal termination, or any non-zero exit. `timeout_ms <= 0` uses
-# AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS rather than waiting forever. Unlike
-# `agnosys_run_capture` this never reports a tool that failed or never ran as a
-# successful capture of zero bytes. See the note above for why that matters.
+# Returns Ok(bytes_captured) only when the child exited 0 within `timeout_ms` AND its whole
+# output fit in `buflen` bytes; Err(errmsg) on spawn failure, timeout (the child and its process
+# group are SIGKILLed and the child reaped), abnormal termination, any non-zero exit, or output
+# past `buflen` (errno EOVERFLOW; the child is killed and reaped). Output of exactly `buflen`
+# bytes is Ok(buflen). `timeout_ms <= 0` uses AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS rather than
+# waiting forever. Unlike `agnosys_run_capture` this never reports a tool that failed or never
+# ran as a successful capture of zero bytes. See the note above for why that matters.
+# The child's stdin is /dev/null and it inherits no fd of the caller's beyond 0, 1 and 2.
 fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
     var argc = vec_len(args);
     if (argc < 1) { return sigil_err_invalid_argument("empty argv"); }
@@ -191,44 +405,37 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
     var tmo = timeout_ms;
     if (tmo <= 0) { tmo = AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS; }
 
-    # 3.13.5 — both allocs are checked BEFORE the pipe and the fork, so a refusal leaks no fd
-    # and starts no child. Unchecked, a refused argv was stored through address 0 and the
-    # process died of SIGSEGV instead of getting an Err.
-    var argv = alloc((argc + 1) * 8);
+    # 3.13.5 — the alloc is checked BEFORE the pipe and the fork, so a refusal leaks no fd and
+    # starts no child. Unchecked, a refused argv was stored through address 0 and the process
+    # died of SIGSEGV instead of getting an Err.
+    var argv = _agnosys_argv_new(args, argc);
     if (argv == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
-    var avi = 0;
-    while (avi < argc) {
-        store64(argv + avi * 8, vec_get(args, avi));
-        avi = avi + 1;
-    }
-    store64(argv + argc * 8, 0);
-    var envp = alloc(8);
-    if (envp == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
-    store64(envp, 0);
+    var envp = argv + (argc + 1) * 8;    # its zero slot: an empty environment
 
     var pipefd[16];
-    if (sys_pipe(&pipefd) < 0) { return sigil_err_unknown(errmsg); }
+    if (sys_pipe(&pipefd) < 0) { fl_free(argv); return sigil_err_unknown(errmsg); }
     var rfd = load32(&pipefd);
     var wfd = load32(&pipefd + 4);
+    # 3.14.1: FD_CLOEXEC on both ends at once, so a sibling thread's fork + exec cannot carry
+    # them into an unrelated tool (see `_agnosys_child_fds`).
+    var cx = _agnosys_pipe_cloexec(rfd, wfd);
+    if (cx < 0) {
+        fl_free(argv);
+        sys_close(rfd);
+        sys_close(wfd);
+        return sigil_err_syscall_failed(0 - cx, errmsg);
+    }
 
     var pid = sys_fork();
+    if (pid != 0) { fl_free(argv); }                  # the parent's copy; the child has its own
     if (pid < 0) { sys_close(rfd); sys_close(wfd); return sigil_err_unknown(errmsg); }
     if (pid == 0) {
         sys_setsid();                                  # its own group: see _agnosys_kill_tree
         sys_close(rfd);
-        # 3.13.13 — no dup2 and no close when the source fd already IS the target. A caller
-        # started with a std fd closed hands that number to its next pipe or open: fds 0 + 1
-        # closed make the pipe (0, 1), so `wfd` is 1; fd 2 closed opens /dev/null AT 2. dup2(fd,
-        # fd) is a no-op, so the close then closed the redirect just made — the child ran with
-        # stdout (or stderr) closed and an `echo` capture came back Err. The close guard is
-        # cyrius's lib/process.cyr `_proc_redirect`'s (6.7.15); the dup2 is skipped too: dup2(fd,
-        # fd) changes nothing, and through cyrius 6.7.14 aarch64 Linux's sys_dup2(fd, fd) is
-        # dup3, which answers -EINVAL.
-        if (wfd != 1) { sys_dup2(wfd, 1); sys_close(wfd); }
-        var devnull = file_open("/dev/null", O_WRONLY, 0);
-        if (devnull >= 0) {
-            if (devnull != 2) { sys_dup2(devnull, 2); file_close(devnull); }
-        }
+        # stdout is the pipe, stdin and stderr /dev/null, nothing else open. 3.13.13's same-fd
+        # guards (a caller with fds 0 + 1 closed makes the pipe (0, 1), so `wfd` IS 1) live in
+        # `_agnosys_child_fds` now.
+        _agnosys_child_fds(wfd, 1);
         sys_execve(vec_get(args, 0), argv, envp);
         sys_exit(127);
     }
@@ -255,16 +462,36 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
         return sigil_err_syscall_failed(0 - nb, errmsg);
     }
 
+    # 3.14.1 — A FULL BUFFER IS NOT THE END OF THE OUTPUT (audit POLSYS-5). The drain used to
+    # stop at `total >= buflen` and close the pipe; a child whose whole output fit in the kernel's
+    # pipe buffer (64 KiB on Linux) had already exited 0, so the capture answered Ok(buflen) with
+    # the tail silently dropped — and a bigger one died of SIGPIPE and answered Err, so the SAME
+    # truncation was fail-closed or fail-open by output size. Measured: a 10,000-byte child into
+    # a 255-byte buffer gave Ok(255); a signed amdgpu.ko's 57,538-byte modinfo into
+    # secureboot_verify_module's 4095 bytes lost its sig lines and read as unsigned. Now a full
+    # buffer keeps reading, one byte at a time into `probe`, until EOF (an exact fit: Ok) or the
+    # deadline; a byte that arrives means the output did not fit, and the capture is Err
+    # (EOVERFLOW), the child killed and reaped.
     var deadline = clock_now_ms() + tmo;
     var total = 0;
     var draining = 1;
     var timed_out = 0;
+    var overflow = 0;
+    var probe[8];
     while (draining == 1) {
         if (clock_now_ms() > deadline) { timed_out = 1; draining = 0; }
-        elif (total >= buflen) { draining = 0; }
         else {
-            var n = sys_read(rfd, buf + total, buflen - total);
-            if (n > 0) { total = total + n; }
+            var dst = buf + total;
+            var want = buflen - total;
+            if (total >= buflen) {
+                dst = &probe;
+                want = 1;
+            }
+            var n = sys_read(rfd, dst, want);
+            if (n > 0) {
+                if (total >= buflen) { overflow = 1; draining = 0; }
+                else { total = total + n; }
+            }
             elif (n == 0) { draining = 0; }              # EOF: child closed stdout
             elif (n == 0 - EAGAIN) { sleep_ms(5); }      # nothing yet (EAGAIN: 11 Linux, 35 macOS)
             else { draining = 0; }                        # a real read error
@@ -272,32 +499,16 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
     }
     sys_close(rfd);
 
-    var st[4];
-    if (timed_out == 1) {
+    if (timed_out == 1 || overflow == 1) {
         _agnosys_kill_tree(pid);
-        sys_waitpid(pid, &st, 0);     # lands: the child is killed
+        var stk[8];
+        sys_waitpid(pid, &stk, 0);    # lands: the child is killed
+        if (overflow == 1) { return sigil_err_io(EOVERFLOW, errmsg); }
         return sigil_err_unknown(errmsg);
     }
 
-    # Bounded reap. ⚠ CHECK waitpid's RETURN BEFORE READING THE STATUS — a wait
-    # that did not land leaves the buffer holding whatever was there before,
-    # which is how `exec_capture` reports a child it never reaped as exit 0.
-    var reaped = 0;
-    while (clock_now_ms() <= deadline) {
-        var r = sys_waitpid(pid, &st, WNOHANG);
-        if (r > 0) { reaped = 1; break; }
-        if (r < 0) { break; }
-        sleep_ms(2);
-    }
-    if (reaped == 0) {
-        _agnosys_kill_tree(pid);
-        sys_waitpid(pid, &st, 0);
-        return sigil_err_unknown(errmsg);
-    }
-
-    var status = load32(&st);
-    if (WIFEXITED(status) == 0) { return sigil_err_unknown(errmsg); }
-    if (WEXITSTATUS(status) != 0) { return sigil_err_unknown(errmsg); }
+    # Bounded reap (`_agnosys_reap` checks waitpid's return before it reads the status).
+    if (_agnosys_reap(pid, deadline) != 0) { return sigil_err_unknown(errmsg); }
     return Ok(total);
     #endif
     #endif
@@ -328,7 +539,8 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
 # chatty tool EPIPE and turn a successful command into a reported failure.
 #
 # `timeout_ms <= 0` takes AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS rather than waiting
-# forever. Returns Ok(0) only when the child exited 0 inside the deadline.
+# forever. Returns Ok(0) only when the child exited 0 inside the deadline. The child's stdin is
+# /dev/null too, and it inherits no fd of the caller's beyond 0, 1 and 2 (3.14.1).
 fn agnosys_run_checked_timeout(args, timeout_ms, errmsg): i64 {
     var argc = vec_len(args);
     if (argc < 1) { return sigil_err_invalid_argument("empty argv"); }
@@ -354,57 +566,27 @@ fn agnosys_run_checked_timeout(args, timeout_ms, errmsg): i64 {
     var tmo = timeout_ms;
     if (tmo <= 0) { tmo = AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS; }
 
-    # 3.13.5 — both allocs are checked before the fork (see agnosys_run_capture_timeout).
-    var argv = alloc((argc + 1) * 8);
+    # 3.13.5 — the alloc is checked before the fork (see agnosys_run_capture_timeout).
+    var argv = _agnosys_argv_new(args, argc);
     if (argv == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
-    var avi = 0;
-    while (avi < argc) {
-        store64(argv + avi * 8, vec_get(args, avi));
-        avi = avi + 1;
-    }
-    store64(argv + argc * 8, 0);
-    var envp = alloc(8);
-    if (envp == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
-    store64(envp, 0);
+    var envp = argv + (argc + 1) * 8;    # its zero slot: an empty environment
 
     var pid = sys_fork();
+    if (pid != 0) { fl_free(argv); }                  # the parent's copy; the child has its own
     if (pid < 0) { return sigil_err_unknown(errmsg); }
     if (pid == 0) {
         sys_setsid();                                  # its own group: see _agnosys_kill_tree
-        # 3.13.13 — one source, two targets: dup2 onto each it is not, and close it only when it
-        # is neither. With fd 1 (or 2) closed in the caller /dev/null opens AT 1 (or 2), and the
-        # unguarded close started the child with that std fd closed (see the capture above).
-        var devnull = file_open("/dev/null", O_WRONLY, 0);
-        if (devnull >= 0) {
-            if (devnull != 1) { sys_dup2(devnull, 1); }
-            if (devnull != 2) { sys_dup2(devnull, 2); }
-            if (devnull != 1 && devnull != 2) { file_close(devnull); }
-        }
+        # stdin, stdout and stderr all /dev/null, nothing else open (3.14.1; the 3.13.13
+        # same-fd guards are in `_agnosys_child_fds`).
+        _agnosys_child_fds(0 - 1, 0 - 1);
         sys_execve(vec_get(args, 0), argv, envp);
         sys_exit(127);
     }
 
-    # Bounded reap. ⚠ waitpid's RETURN is checked BEFORE the status is read —
-    # that check is exactly what `exec_vec` omits, and omitting it is how a
+    # Bounded reap. ⚠ waitpid's RETURN is checked BEFORE the status is read (in
+    # `_agnosys_reap`) — that check is exactly what `exec_vec` omits, and omitting it is how a
     # child that was never reaped reports as exit 0.
-    var st[4];
-    var deadline = clock_now_ms() + tmo;
-    var reaped = 0;
-    while (clock_now_ms() <= deadline) {
-        var r = sys_waitpid(pid, &st, WNOHANG);
-        if (r > 0) { reaped = 1; break; }
-        if (r < 0) { break; }
-        sleep_ms(2);
-    }
-    if (reaped == 0) {
-        _agnosys_kill_tree(pid);
-        sys_waitpid(pid, &st, 0);
-        return sigil_err_unknown(errmsg);
-    }
-
-    var status = load32(&st);
-    if (WIFEXITED(status) == 0) { return sigil_err_unknown(errmsg); }
-    if (WEXITSTATUS(status) != 0) { return sigil_err_unknown(errmsg); }
+    if (_agnosys_reap(pid, clock_now_ms() + tmo) != 0) { return sigil_err_unknown(errmsg); }
     return Ok(0);
     #endif
     #endif
@@ -433,16 +615,172 @@ fn agnosys_run_checked(args, errmsg): i64 {
     return agnosys_run_checked_timeout(args, 0, errmsg);
 }
 
+# 3.14.1 — A SECRET FOR A TOOL GOES ON ITS STDIN, NEVER THROUGH A FILE (audit OSI-1).
+# luks_format / luks_open wrote the volume key to /tmp/.agnos-luks-<pid>-<rnd> and unlinked it
+# after cryptsetup ran, without overwriting it: where /tmp is on the root filesystem (Debian,
+# Ubuntu server) the key stayed in freed blocks of the unencrypted disk — the offline attacker
+# LUKS exists to stop — and a crash or SIGKILL during the seconds-long Argon2id left the file
+# itself. cryptsetup's `--key-file -` reads the key from stdin as binary until EOF (not to the
+# first newline), so the same bytes reach it with no filesystem in the path.
+#
+# The data is written into the pipe BEFORE the fork, the write end is closed, and only then is
+# the child started: `len` is at most AGNOSYS_STDIN_MAX (one page, which every Linux pipe holds,
+# and atomic under O_NONBLOCK), so the write never blocks, and no write can happen after the
+# child might have exited, which would SIGPIPE the caller. The child reads exactly `len` bytes
+# and then EOF. Its stdout and stderr are /dev/null, and it inherits no fd of the caller's beyond
+# 0, 1 and 2. This function copies nothing: the only copy of `data` it makes is the one in the
+# kernel's pipe buffer, freed when the pipe closes.
+
+# Run a subprocess under a wall-clock bound with `data[0..len)` as its whole stdin, checking for
+# a zero exit. `len` is 0..AGNOSYS_STDIN_MAX (4096); `data` may be 0 only when `len` is 0.
+# Returns Ok(0) only when the child exited 0 within `timeout_ms`; Err(invalid_argument) for an
+# empty argv or a bad `len`; Err(errmsg) on a pipe / fork failure, timeout (the child's process
+# group SIGKILLed and the child reaped), abnormal termination or any non-zero exit.
+# `timeout_ms <= 0` uses AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS. Refused on agnos and Windows
+# (not_supported), like every subprocess verb here.
+fn agnosys_run_checked_stdin(args, data, len, timeout_ms, errmsg): i64 {
+    var argc = vec_len(args);
+    if (argc < 1) { return sigil_err_invalid_argument("empty argv"); }
+    if (len < 0 || len > AGNOSYS_STDIN_MAX) {
+        return sigil_err_invalid_argument("stdin data must be 0..4096 bytes");
+    }
+    if (len > 0 && data == 0) { return sigil_err_invalid_argument("stdin data is a null pointer"); }
+
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sigil_err_not_supported("subprocess run with stdin (no fork/execve on agnos)");
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    return sigil_err_not_supported("subprocess run with stdin (no fork/execve on windows)");
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+
+    var tmo = timeout_ms;
+    if (tmo <= 0) { tmo = AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS; }
+
+    var argv = _agnosys_argv_new(args, argc);
+    if (argv == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
+    var envp = argv + (argc + 1) * 8;    # its zero slot: an empty environment
+
+    var pipefd[16];
+    if (sys_pipe(&pipefd) < 0) { fl_free(argv); return sigil_err_unknown(errmsg); }
+    var rfd = load32(&pipefd);
+    var wfd = load32(&pipefd + 4);
+    var cx = _agnosys_pipe_cloexec(rfd, wfd);
+    if (cx < 0) {
+        fl_free(argv);
+        sys_close(rfd);
+        sys_close(wfd);
+        return sigil_err_syscall_failed(0 - cx, errmsg);
+    }
+    # Non-blocking, so a pipe smaller than a page (it is not, on any Linux) would answer EAGAIN
+    # rather than block the caller before its deadline is even set.
+    var nb = fd_set_nonblocking(wfd);
+    if (nb < 0) {
+        fl_free(argv);
+        sys_close(rfd);
+        sys_close(wfd);
+        return sigil_err_syscall_failed(0 - nb, errmsg);
+    }
+    if (len > 0) {
+        var w = agnosys_write_all(wfd, data, len);
+        if (w != len) {
+            fl_free(argv);
+            sys_close(rfd);
+            sys_close(wfd);
+            if (w < 0) { return sigil_err_syscall_failed(0 - w, errmsg); }
+            return sigil_err_syscall_failed(EIO, errmsg);
+        }
+    }
+    sys_close(wfd);                                    # the child reads `len` bytes, then EOF
+
+    var pid = sys_fork();
+    if (pid != 0) { fl_free(argv); }                  # the parent's copy; the child has its own
+    if (pid < 0) { sys_close(rfd); return sigil_err_unknown(errmsg); }
+    if (pid == 0) {
+        sys_setsid();                                  # its own group: see _agnosys_kill_tree
+        _agnosys_child_fds(rfd, 0);
+        sys_execve(vec_get(args, 0), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(rfd);
+
+    if (_agnosys_reap(pid, clock_now_ms() + tmo) != 0) { return sigil_err_unknown(errmsg); }
+    return Ok(0);
+    #endif
+    #endif
+}
+
+# Overwrite the first `len` bytes of the regular file at `path` with zeros, flush, then unlink
+# it. Returns the unlink's answer: 0, or -errno (-2 when nothing was there). Best effort: an
+# unlinked file's blocks keep their contents until reused, so a secret staged on a disk-backed
+# filesystem survives a bare unlink; a copy-on-write or data-journalled filesystem (btrfs, ZFS,
+# ext4 data=journal) can keep the old blocks even after this overwrite, so a secret belongs on
+# tmpfs or, better, off the filesystem altogether (`agnosys_run_checked_stdin`). O_NOFOLLOW:
+# never writes through a symlink. The shared form of tpm_core's `_tpm_shred_unlink` (3.13.1, L24),
+# used by luks_write_keyfile's error paths since 3.14.1 (audit OSI-1).
+# Anything but a regular file is unlinked without being written: a FIFO's open does not block
+# (O_NONBLOCK), and a device node is never zeroed.
+fn agnosys_shred_unlink(path, len): i64 {
+    var oflags = O_WRONLY | O_NOFOLLOW;
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    oflags = oflags | O_NONBLOCK;
+    #endif
+    #endif
+    var fd = file_open(path, oflags, 0);
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    if (fd >= 0) {
+        var st[256];
+        var reg = 0;
+        if (sys_fstat(fd, &st) == 0) {
+            if ((load32(&st + STAT_MODE) & 0xF000) == 0x8000) { reg = 1; }   # S_IFREG
+        }
+        if (reg == 0) {
+            file_close(fd);
+            fd = 0 - 1;
+        }
+    }
+    #endif
+    #endif
+    if (fd >= 0) {
+        var z[4096];
+        memset(&z, 0, 4096);
+        # Never past the file's own end: a caller's `len` from a failed write may be far larger
+        # than what reached the file, and zeros past the end would only grow it.
+        var span = len;
+        var size = xlseek(fd, 0, 2);
+        if (size >= 0 && size < span) { span = size; }
+        xlseek(fd, 0, 0);
+        var off = 0;
+        while (off < span) {
+            var n = span - off;
+            if (n > 4096) { n = 4096; }
+            if (agnosys_write_all(fd, &z, n) < 0) { break; }
+            off = off + n;
+        }
+        xfsync(fd);
+        file_close(fd);
+    }
+    return xunlink(path);
+}
+
 # Read up to `cap` bytes from `fd` into a fresh heap buffer, NUL-terminate,
 # and return it as a Str (also valid as a cstr). Drains short reads. The
 # buffer is `cap + 1` bytes so the terminator never writes past the end
 # even at a full read (the per-module copies alloc'd exactly `cap`, a
-# latent 1-byte overflow when the file filled the buffer). Shared by the
-# pam config / passwd readers. Returns 0 if a read fails: only a 0-byte read is end-of-file
-# (3.13.1 — a read error used to end the loop too, returning the prefix read so far as if it
-# were the whole file).
+# latent 1-byte overflow when the file filled the buffer). Returns 0 if a read fails: only a
+# 0-byte read is end-of-file (3.13.1 — a read error used to end the loop too, returning the
+# prefix read so far as if it were the whole file). Returns 0 too for a negative `cap` or an
+# allocation the bump heap refuses (3.14.1, audit POLSYS-14: the unchecked alloc read into, and
+# NUL-terminated, address 0). The buffer comes from the bump heap and is never reclaimed. No
+# caller inside sigil since the agnosys fold (it served the pam config / passwd readers); it
+# stays because it is public bundle API.
 fn agnosys_read_fd_to_str(fd, cap): i64 {
+    if (cap < 0) { return 0; }
     var buf = alloc(cap + 1);
+    if (buf == 0) { return 0; }
     var total = 0;
     var rgo = 1;
     while (rgo == 1) {

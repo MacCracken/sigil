@@ -32,23 +32,45 @@
 # 128-byte block are first SHA-384-hashed per the spec (yielding 48
 # bytes, zero-padded to 128); shorter keys are zero-padded. The K' /
 # ipad / opad scratch, the inner hash and the SHA-384 context (whose
-# final state is the MAC) are zeroized on return. Returns 0.
+# final state is the MAC) are zeroized on return. Returns 0, or -1 with
+# `out48` zeroed for a negative key_len or msg_len.
+#
+# 3.14.1: a negative length is refused (it used to give the empty-key MAC,
+# or a write below the stack context). The body is `_hmac_sha384_seg3`,
+# shared with HKDF-SHA384.
 fn hmac_sha384(key, key_len, msg, msg_len, out48): i64 {
-    # Per-call stack scratch (3.14.0; carved per crypto lane 3.9.6 to 3.13.x,
-    # after the `secret var` statics and `fl_alloc`'d ctxs before it raced
-    # under concurrent handshakes). The secret buffers are wiped explicitly on
-    # return; the SHA-384 ctx runs `_into` a stack buffer (no allocator).
-    # Block size B = 128, digest L = 48.
+    return _hmac_sha384_seg3(key, key_len, msg, msg_len, 0, 0, 0, 0, out48);
+}
+
+# HMAC-SHA384 over the concatenation s1 || s2 || s3 under `key` (a segment of
+# length 0 contributes nothing; its pointer is not read). Writes the 48-byte MAC
+# to `out`. Returns 0, or -1 with `out` zeroed for a negative key_len / l1 / l2 /
+# l3 (nothing is hashed then).
+#
+# The one HMAC-SHA384 body (3.14.1): hmac_sha384 is its one-segment case, and
+# hkdf_expand_sha384 streams T(i-1) || info || counter through it. Through 3.14.0
+# HKDF-SHA384 carried its own copy (`_hkdf384_hmac_seg3`) that left the context —
+# whose final state IS T(i), the derived key — and the inner hash in dead stack.
+#
+# Per-call stack scratch (3.14.0; carved per crypto lane 3.9.6 to 3.13.x,
+# after the `secret var` statics and `fl_alloc`'d ctxs before it raced under
+# concurrent handshakes). Block size B = 128, digest L = 48. Every buffer is
+# wiped before return.
+fn _hmac_sha384_seg3(key, key_len, s1, l1, s2, l2, s3, l3, out): i64 {
+    if ((key_len < 0) || (l1 < 0) || (l2 < 0) || (l3 < 0)) {
+        memset(out, 0, 48);
+        return 0 - 1;
+    }
     var kprime384[128];    var kprime384b = &kprime384;
     var ipad384[128];      var ipad384b = &ipad384;
     var opad384[128];      var opad384b = &opad384;
     var inner_hash384[48]; var inner_hash384b = &inner_hash384;
-    var hctx[208];        var hctxb = &hctx;   # (reused)
+    var hctx[208];         var hctxb = &hctx;   # (reused)
 
     # Step 1: Derive K' (128 bytes — the SHA-384 block size). The init
-    # memset is retained because the key_len <= 128 branch relies on the
+    # wipe is retained because the key_len <= 128 branch relies on the
     # upper bytes being zero.
-    memset(kprime384b, 0, 128);
+    _sigil_wipe64(kprime384b, 128);
     if (key_len > 128) {
         # Key longer than block — replace with its 48-byte hash
         # (48 B hash + 80 B zeros).
@@ -58,7 +80,7 @@ fn hmac_sha384(key, key_len, msg, msg_len, out48): i64 {
         # Rest already zeroed.
     }
 
-    # Step 2: inner = SHA-384((K' xor ipad) || message)
+    # Step 2: inner = SHA-384((K' xor ipad) || s1 || s2 || s3)
     var i = 0;
     while (i < 128) {
         store8(ipad384b + i, (load8(kprime384b + i) & 0xFF) ^ 0x36);
@@ -66,7 +88,9 @@ fn hmac_sha384(key, key_len, msg, msg_len, out48): i64 {
     }
     sha384_init_into(hctxb);
     sha384_update(hctxb, ipad384b, 128);
-    sha384_update(hctxb, msg, msg_len);
+    if (l1 > 0) { sha384_update(hctxb, s1, l1); }
+    if (l2 > 0) { sha384_update(hctxb, s2, l2); }
+    if (l3 > 0) { sha384_update(hctxb, s3, l3); }
     sha384_finalize(hctxb, inner_hash384b);
 
     # Step 3: outer = SHA-384((K' xor opad) || inner)  (reuse the ctx)
@@ -78,7 +102,7 @@ fn hmac_sha384(key, key_len, msg, msg_len, out48): i64 {
     sha384_init_into(hctxb);
     sha384_update(hctxb, opad384b, 128);
     sha384_update(hctxb, inner_hash384b, 48);
-    sha384_finalize(hctxb, out48);
+    sha384_finalize(hctxb, out);
 
     # Secret zeroization, explicit on return. The context and the inner
     # hash are wiped too (3.13.8): the context's final state IS the MAC —

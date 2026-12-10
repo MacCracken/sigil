@@ -1,0 +1,147 @@
+# integrity_hardening.tcyr — the 3.14.1 integrity-monitor repairs.
+#
+#   POLSYS-11  iv_tampered_files listed only hash mismatches: a monitored file that was deleted,
+#              made unreadable or replaced by a directory (a FILE_NOT_FOUND violation) was left
+#              out, and with no report yet it returned an empty vec — the same answer as
+#              "verified, nothing tampered". It now lists every violation, in a fresh vec, and
+#              returns 0 when nothing has been verified.
+#   POLSYS-13  iv_verify_all / iv_verify_file hashed through hash_file, which leaves a 65-byte hex
+#              digest on the never-freed bump heap per file per run; a periodic monitor grew
+#              without bound. They hash into stack buffers now (hash_file_into).
+
+# Stdlib
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+
+# Sigil modules
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "src/integrity.cyr"
+include "tests/scratch.cyr"
+
+# "<prefix><i>" as a fresh NUL-terminated C-string.
+fn _ih_id(prefix, i): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, prefix);
+    str_builder_add_int(sb, i);
+    var total = load64(sb + 8);
+    var out = alloc(total + 1);
+    memcpy(out, load64(sb), total);
+    store8(out + total, 0);
+    return out;
+}
+
+fn _ih_write(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 384);
+    if (fd < 0) { return 0 - 1; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    assert(scratch_init("integ") != 0, "scratch directory created");
+
+    test_group("POLSYS-11: nothing verified yet is not 'nothing tampered'");
+    var iv = integrity_verifier_new(integrity_policy_new());
+    assert_eq(iv_tampered_files(iv), 0, "no report: 0, not an empty list");
+    var fa = scratch_path("a.bin");
+    var fb = scratch_path("b.bin");
+    var fc = scratch_path("c.bin");
+    _ih_write(fa, "alpha");
+    _ih_write(fb, "bravo");
+    _ih_write(fc, "charlie");
+    assert(iv_add_baseline(iv, fa) != 0, "baseline a");
+    assert(iv_add_baseline(iv, fb) != 0, "baseline b");
+    assert(iv_add_baseline(iv, fc) != 0, "baseline c");
+    assert_eq(iv_tampered_files(iv), 0, "a baseline change resets the report: 0 again");
+    var r0 = iv_verify_all(iv);
+    assert_eq(ireport_is_clean(r0), 1, "clean run");
+    var t0 = iv_tampered_files(iv);
+    assert(t0 != 0, "after a run: a list");
+    if (t0 != 0) { assert_eq(vec_len(t0), 0, "and it is empty"); }
+
+    test_group("POLSYS-11: a deleted file is a violation iv_tampered_files reports");
+    xunlink(fb);
+    _ih_write(fc, "CHARLIE");
+    var r1 = iv_verify_all(iv);
+    assert_eq(vec_len(ireport_mismatches(r1)), 1, "one mismatch (c)");
+    assert_eq(vec_len(ireport_errors(r1)), 1, "one error (b deleted)");
+    var t1 = iv_tampered_files(iv);
+    assert(t1 != 0, "a list");
+    if (t1 != 0) {
+        assert_eq(vec_len(t1), 2, "both the deleted and the modified file are listed");
+        var saw_b = 0;
+        var saw_c = 0;
+        var j = 0;
+        while (j < vec_len(t1)) {
+            var m = vec_get(t1, j);
+            if (streq(meas_path(m), fb) == 1) { if (meas_status(m) == MSTATUS_FILE_NOT_FOUND) { saw_b = 1; } }
+            if (streq(meas_path(m), fc) == 1) { if (meas_status(m) == MSTATUS_MISMATCH) { saw_c = 1; } }
+            j = j + 1;
+        }
+        assert_eq(saw_b, 1, "b as FileNotFound");
+        assert_eq(saw_c, 1, "c as Mismatch");
+        vec_push(t1, 0);
+        assert_eq(vec_len(ireport_mismatches(r1)), 1, "the list is a copy: the report is not changed through it");
+    }
+
+    test_group("POLSYS-13: periodic runs do not grow the bump heap per file");
+    var iv2 = integrity_verifier_new(integrity_policy_new());
+    var paths = vec_new();
+    var i = 0;
+    while (i < 100) {
+        var p = scratch_path(_ih_id("m_", i));
+        _ih_write(p, "measured content");
+        iv_add_baseline(iv2, p);
+        vec_push(paths, p);
+        i = i + 1;
+    }
+    var before = alloc_used();
+    var k = 0;
+    while (k < 10) {
+        var rr = iv_verify_all(iv2);
+        assert_eq(ireport_verified(rr), 100, "100 verified");
+        k = k + 1;
+    }
+    var grown = alloc_used() - before;
+    assert(grown < 16384, "10 runs over 100 files grow the bump heap by < 16 KiB (was >= 65 KB of digests)");
+    var before2 = alloc_used();
+    k = 0;
+    while (k < 100) {
+        assert_eq(iv_verify_file(iv2, vec_get(paths, k)), MSTATUS_VERIFIED, "iv_verify_file");
+        k = k + 1;
+    }
+    var grown2 = alloc_used() - before2;
+    assert(grown2 < 2048, "100 iv_verify_file calls leave no digest behind (was 6.5 KB)");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

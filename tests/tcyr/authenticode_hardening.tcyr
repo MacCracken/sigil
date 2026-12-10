@@ -1,0 +1,488 @@
+# authenticode_hardening.tcyr — 3.14.1 regression locks for the Authenticode audit findings.
+#
+#   AUTH-1  The signature covers SpcIndirectDataContent's CONTENTS (no SEQUENCE header), as
+#           PKCS#7 v1.5 section 9.3, EDK2's AuthenticodeVerify and osslsigncode all have it.
+#           sigil <= 3.14.0 signed and verified the whole TLV: its own images were refused by
+#           EDK2 firmware and every third-party image with signedAttrs was refused by sigil.
+#           Checked here against OpenSSL-signed images (tests/data/authenticode/
+#           gen_openssl_fixture.py) and by verifying sigil's own signatures over the headerless
+#           bytes with the raw RSA / ECDSA primitives.
+#   AUTH-4  Chain mode refuses a signer leaf whose keyUsage lacks digitalSignature, or whose
+#           extendedKeyUsage lists neither codeSigning nor anyExtendedKeyUsage.
+#   AUTH-5  Every child TLV in the PKCS#7 walk lies inside its parent.
+#   AUTH-6  Every section's raw data, and the section table, lie inside the hashed span (the
+#           flat hash equals the spec's section-wise hash only then; outside it a section could
+#           map the unsigned bytes of the certificate table).
+#   AUTH-7  The PKCS#7 builders never write more than AC_MAX_P7 bytes.
+#   AUTH-2  An RSA-4096 key signs (the 256-byte signature buffer overflowed the stack). Last,
+#           because under 3.14.0 it is a SIGSEGV that ends the file.
+# AUTH-3 (concurrent verifies) is tests/tcyr/authenticode_race.tcyr; the capacity-checked
+# `_ex` sign entry points are tests/tcyr/authenticode_sign_cap.tcyr.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+include "src/authenticode.cyr"
+
+# The 256-byte synthetic PE32+ of authenticode.tcyr: byte pattern, e_lfanew 0x40, no sections,
+# a 0x98-byte optional header ending with data directory 4, security directory empty.
+fn _mk_pe256(pe): i64 {
+    var j = 0;
+    while (j < 256) { store8(pe + j, j); j = j + 1; }
+    store8(pe + 0x3c, 0x40); store8(pe + 0x3d, 0); store8(pe + 0x3e, 0); store8(pe + 0x3f, 0);
+    store8(pe + 0x40, 0x50); store8(pe + 0x41, 0x45); store8(pe + 0x42, 0); store8(pe + 0x43, 0);
+    store8(pe + 0x46, 0);    store8(pe + 0x47, 0);
+    store8(pe + 0x54, 0x98); store8(pe + 0x55, 0);
+    store8(pe + 0x58, 0x0b); store8(pe + 0x59, 0x02);
+    var k = 0;
+    while (k < 8) { store8(pe + 0xE8 + k, 0); k = k + 1; }
+    return 0;
+}
+
+# A 512-byte PE32+ with a full 0xF0-byte optional header (16 data directories) and `nsec`
+# section headers at 0x148, every one with raw data [rptr, rptr + rsz). Security directory
+# (0xE8) empty, CheckSum at 0x98.
+fn _mk_pe512(pe, nsec, soh, rptr, rsz): i64 {
+    memset(pe, 0, 512);
+    var j = 0x200 - 0x180;
+    var q = 0;
+    while (q < j) { store8(pe + 0x180 + q, q); q = q + 1; }
+    store8(pe, 0x4D); store8(pe + 1, 0x5A);
+    _wr32(pe, 0x3c, 0x40);
+    store8(pe + 0x40, 0x50); store8(pe + 0x41, 0x45);
+    _wr16(pe, 0x44, 0x8664);
+    _wr16(pe, 0x46, nsec);
+    _wr16(pe, 0x54, soh);
+    _wr16(pe, 0x58, 0x20B);
+    _wr32(pe, 0x58 + 108, 16);                       # NumberOfRvaAndSizes
+    var s = 0;
+    while (s < nsec) {
+        var sh = 0x148 + s * 40;
+        if (sh + 40 <= 512) {
+            store8(pe + sh, 0x2E); store8(pe + sh + 1, 0x74);    # ".t"
+            _wr32(pe, sh + 8, 0x1000);                           # VirtualSize
+            _wr32(pe, sh + 12, 0x1000);                          # VirtualAddress
+            _wr32(pe, sh + 16, rsz);                             # SizeOfRawData
+            _wr32(pe, sh + 20, rptr);                            # PointerToRawData
+        }
+        s = s + 1;
+    }
+    return 0;
+}
+
+# The Authenticode image hash computed here, independently of sigil's PE walker: the PE32+
+# CheckSum (opt + 64) and security directory (opt + 144) skips, for e_lfanew 0x40, up to `end`.
+fn _t_pe_hash(pe, end, out32): i64 {
+    var ctx[144];
+    sha256_init_into(&ctx);
+    sha256_update(&ctx, pe, 0x98);
+    sha256_update(&ctx, pe + 0x9C, 0xE8 - 0x9C);
+    sha256_update(&ctx, pe + 0xF0, end - 0xF0);
+    sha256_finalize(&ctx, out32);
+    return 0;
+}
+
+# Frame a PKCS#7 as the image's attribute-certificate table, the way authenticode_pe_sign does,
+# without going through sigil's sign path. Returns the signed image length.
+fn _t_frame(img, pe_len, p7, p7len): i64 {
+    var dw = 8 + p7len;
+    var entry = (dw + 7) & (0 - 8);
+    _wr32(img, pe_len, dw);
+    _wr16(img, pe_len + 4, 0x0200);
+    _wr16(img, pe_len + 6, 0x0002);
+    memcpy(img + pe_len + 8, p7, p7len);
+    memset(img + pe_len + 8 + p7len, 0, entry - dw);
+    _wr32(img, 0xE8, pe_len);
+    _wr32(img, 0xEC, entry);
+    return pe_len + entry;
+}
+
+# Offset of `pat` (plen bytes) in buf[0, len), or -1.
+fn _t_find(buf, len, pat, plen): i64 {
+    var i = 0;
+    while (i + plen <= len) {
+        if (memeq(buf + i, pat, plen) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# A structurally valid "certificate" of `clen` bytes (clen >= 64): Certificate SEQUENCE {
+# tbsCertificate SEQUENCE { [0] v3, serial 1, AlgId {}, issuer {}, OCTET STRING filler } }.
+# Enough for the signer's issuerAndSerialNumber copy; nothing else reads it.
+fn _t_big_cert(buf, clen): i64 {
+    var tbs_len = clen - 5 - 5;           # outer 30 83 xx xx xx, tbs 30 83 xx xx xx
+    var fill = tbs_len - 5 - 3 - 2 - 2 - 5;
+    store8(buf, 0x30); store8(buf + 1, 0x83);
+    store8(buf + 2, (clen - 5) >> 16); store8(buf + 3, (clen - 5) >> 8); store8(buf + 4, clen - 5);
+    store8(buf + 5, 0x30); store8(buf + 6, 0x83);
+    store8(buf + 7, tbs_len >> 16); store8(buf + 8, tbs_len >> 8); store8(buf + 9, tbs_len);
+    var p = 10;
+    store8(buf + p, 0xA0); store8(buf + p + 1, 3); store8(buf + p + 2, 2);
+    store8(buf + p + 3, 1); store8(buf + p + 4, 2); p = p + 5;                  # [0] v3
+    store8(buf + p, 2); store8(buf + p + 1, 1); store8(buf + p + 2, 1); p = p + 3;   # serial 1
+    store8(buf + p, 0x30); store8(buf + p + 1, 0); p = p + 2;                   # AlgId {}
+    store8(buf + p, 0x30); store8(buf + p + 1, 0); p = p + 2;                   # issuer {}
+    store8(buf + p, 0x04); store8(buf + p + 1, 0x83);
+    store8(buf + p + 2, fill >> 16); store8(buf + p + 3, fill >> 8); store8(buf + p + 4, fill);
+    p = p + 5;
+    memset(buf + p, 0x5A, fill);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _ac_oids_init();
+
+    var ac_key_der = hex_decode("308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100b83374f47407cffcecf5314d291cd1abb388a42edf932a8355c91a93aaee5d51a8db60b0ec215a05b298d36b58155a316c6b5b09f0a77230dccd5661eca20cb3b483190fa7836e6d782c5c5cfbea1457337c1825c09688c711ea335688157bcbd0a6536eb3958166985ca7bb030b68bbc8707a91091ef7e95ad69a02fcc6159763ad9edce3938ba80c95bbf4e3d0dd01e17bc01bc30c1ad5bfe32f92600e3e6ff8a12e8c6ff5a273f0a197ec33e634443fcc092ec1f212e9da0aa588427a499df5a05cf5fcba9ddfa3f4e1a2e04710720b4c2863857ef7eaf5f60f895693914b7b01fa538299a71ddcd37b3363ad919ed45dc86528f304c99dd936eee207f7810203010001028201001320009a2afbeeabe79c73a07bcecab445a13fcec016e3189ccd130dd6f705c8673c53d73ac521b82ab974661650ad3b297322122fa2eb17c8ad273566a0d2a9cbe9baade5ea1f0a8daa2972dc130b469c895b667c0f05278a24236d6e16b0f251f91afb88f8d2652917a1b0a899c4278f21a290317ebe25c3f1392f6b3853e065272be7b1b262ce7c1fefa3c1fe1bca4415ce2f25ba462c41692fb428fb200f75d5c06f23cb979f914aae9ecce7b25ad9a0dcf868dc2d8865f0aca1910476cadbb04019e5aca3271323cfa34c60944c10803379f5b614e0bd95e5cf01de34ca0edf118c077994b49a0594158f14732d0aca8e5f05b80f2306e0124904dca25302818100f488ed6a96d69169d5f4b1d36aedcfa1c0b8ac93b2bbffffcf4baa837de1381749ca062a9ea40436a511224499cd844d4baee8a022b0d34cf265383e23e0cdecd3838adf42a524752d86672d01f4eb08c39bb87b1137c4f16a5c8f3a9e56bfe9a64b570dd291a9109878e325d88072b3dc56611d1e0448c23419309076e79d2f02818100c0d65c9370e8acef30ccf4187e8dd8a24a8ebbd60529303dd95cc4b87a2d6fe4659506d3c43c83e10c800a7374e83390b279510ab4d3f0facf90b6965620f2ec59ebc4ef2cf63c4f3b634b4c03622105da2e0ef31cefccab02ab2664e42c16c42b509c0b8aafe4b007de965ad03b3cff3f99f457bf1eef14391506af69d76a4f0281802c01a0483850f0e64cfcb62bc7e8781f31e18a1d226336d4c0676b8e324f1f9b014a7c059b7b04cf18b196ab25ca986e989a277ef9ff3c67728fc8a9562794a774010e32d37988b015bb4442134212320791b4876137da175ffebc3fde52da42a00c9ae3ffeafab3e3dc8d74381c15884cb4b6d1589f88c07a43b63ba94a513d0281806e785f007826532b93a15614d22b2077988ebc3c97284962a52ae7e766d6b0caff06a8aa9838b2b4321d07dfac917938e3856c4fddd7acad824b3cce52f8fd3139323fd764c28b3a38a361776258cce235633d5d38ae876950560be0b07631749ffbc5e936c21d185ae9c0e8b571ba37df8faad2b9c256e416ef5cad10cd3f3102818100be2f4408f8a2826a1493340a6d7038efcbbf2bf35b1670ffb53a28107cc3c5d00c48e446139abd01dbbaf7889f89076348a52e6207b08715642316e1838dbd87dbb1a5e64381b369818c45c3b4e1458c6b3ffb4399ed4e6f6b8ad2dc63a89920e107dd13e51cb6a13752e5fcec4e3f9b081f8895653f8e666ec89934da02d7c0", 2434);
+    var ac_cert    = hex_decode("3082033830820220a00302010202145bf073ffd3b6147f912c5851588669ce8f77f921300d06092a864886f70d01010b050030253123302106035504030c1a536967696c2041757468656e7469636f64652054657374206462301e170d3236303733313033353930385a170d3436303732363033353930385a30253123302106035504030c1a536967696c2041757468656e7469636f6465205465737420646230820122300d06092a864886f70d01010105000382010f003082010a0282010100b83374f47407cffcecf5314d291cd1abb388a42edf932a8355c91a93aaee5d51a8db60b0ec215a05b298d36b58155a316c6b5b09f0a77230dccd5661eca20cb3b483190fa7836e6d782c5c5cfbea1457337c1825c09688c711ea335688157bcbd0a6536eb3958166985ca7bb030b68bbc8707a91091ef7e95ad69a02fcc6159763ad9edce3938ba80c95bbf4e3d0dd01e17bc01bc30c1ad5bfe32f92600e3e6ff8a12e8c6ff5a273f0a197ec33e634443fcc092ec1f212e9da0aa588427a499df5a05cf5fcba9ddfa3f4e1a2e04710720b4c2863857ef7eaf5f60f895693914b7b01fa538299a71ddcd37b3363ad919ed45dc86528f304c99dd936eee207f7810203010001a360305e301d0603551d0e04160414e42c72ba7cf99b5996468bf97b06d1d658ee0a14301f0603551d23041830168014e42c72ba7cf99b5996468bf97b06d1d658ee0a14300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300d06092a864886f70d01010b05000382010100145b0aa825b4f0759e57dd6e65b0d3cd56d2b25fa27e90d1f7749aa38a70e5f78520c566b42bac0791c896e9099a31223d8e2e8b0b24cd5333ac52223cd87579f73215f1a8598328685b3f51260a132c954d86e8951cb5d099b5dc8ea58394e4fe67942a4ee71f79c590e329e8349a12492e4f05ef191740433d68bbb0d8c99ee7789b8e693150da5a6a4520a705a502f01bb8c4de64d63bac896fe5b6ae4ea88893b29a654802766c1ce0795d8996cb2d063cd55ab41030ad30721bc152b5a78cf28cd3ddfe77a316ed4e1afbb3d7406c2e76a4f1e00c15103ee9a43937723974d41f2a9d9f35271909f54ee65080b35d4dd47a883eed194efadf20ea87ebef", 1656);
+    var ac_cert_len = 1656 / 2;
+    var ac_key = alloc(2384);
+    assert_eq(rsa_privkey_from_der(ac_key_der, 2434 / 2, ac_key) >= 0, 1, "db RSA-2048 key parses");
+
+    var pe[256];
+    _mk_pe256(&pe);
+    var secdir = 0xE8;
+
+    # ============================================================
+    # AUTH-1 — what the signature covers.
+    # ============================================================
+    test_group("AUTH-1: sigil's RSA signature covers the headerless SpcIndirectDataContent");
+
+    var sgn = alloc(8192);
+    var sgn_len = 0;
+    assert_eq(authenticode_pe_sign(&pe, 256, ac_key, ac_cert, ac_cert_len, sgn, &sgn_len), 0, "sign the synthetic PE");
+    var h[32];
+    authenticode_pe_hash(&pe, 256, &h);
+    var spc = _spc_indirect_data(&h);
+    assert_eq(dv_len(spc), 101, "SpcIndirectDataContent is 101 bytes (2-byte header)");
+    var tab = _pe_rd32(sgn, secdir);
+    var dw = _pe_rd32(sgn, tab);
+    var rsig = sgn + tab + dw - 256;            # encryptedDigest: the SignerInfo's last field
+    var acc = x509_cert_alloc();
+    assert_eq(x509_parse(ac_cert, ac_cert_len, acc), 1, "db cert parses");
+    var rb = x509_cert_rsa_pubkey(acc);
+    assert_eq(rsa_pkcs1v15_verify_sha256(rb, load64(rb + 528), rb + 512, load64(rb + 536),
+        dv_ptr(spc) + 2, dv_len(spc) - 2, rsig, 256), 1,
+      "signature verifies over the CONTENTS (what EDK2 hands Pkcs7Verify)");
+    assert_eq(rsa_pkcs1v15_verify_sha256(rb, load64(rb + 528), rb + 512, load64(rb + 536),
+        dv_ptr(spc), dv_len(spc), rsig, 256), 0,
+      "and NOT over the whole TLV (sigil <= 3.14.0)");
+
+    test_group("AUTH-1: sigil's ECDSA P-256 signature covers the headerless content");
+    var ec_scalar = hex_decode("8d41b0af1b1c286e252c5bdcc5106623f81302edf3662383a25939b2534a61a8", 64);
+    var ec_cert = hex_decode("308201b83082015ea00302010202142d8c1ce23573b814afb2bad85cc481614e9c85e9300a06082a8648ce3d040302302b3129302706035504030c20536967696c2041757468656e7469636f646520502d3235362054657374206462301e170d3236303733313033353931385a170d3436303732363033353931385a302b3129302706035504030c20536967696c2041757468656e7469636f646520502d32353620546573742064623059301306072a8648ce3d020106082a8648ce3d030107034200040fb5a98b3d2a18f66b0f7a6c5963cc6166cc11ae199b33cb004146e899ee33e15e58bf71eebf68b941e230fdd440356bf3a2d47c08ac5e7ba3ee667112e7317ea360305e301d0603551d0e04160414ca04c994792e807e266133a6e9b202ab77cf51d8301f0603551d23041830168014ca04c994792e807e266133a6e9b202ab77cf51d8300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300a06082a8648ce3d04030203480030450221008914d3935849e3b38d551c6b92477958827634696b551b96841c8040b007172c02205ab11e61660d9f4180e035e830298173eb6a5665f664d22cbe98db33c15bcc9b", 888);
+    var ec_cert_len = 888 / 2;
+    var esgn = alloc(8192);
+    var esgn_len = 0;
+    assert_eq(authenticode_pe_sign_p256(&pe, 256, ec_scalar, ec_cert, ec_cert_len, esgn, &esgn_len), 0,
+      "P-256 sign the synthetic PE");
+    var etab = _pe_rd32(esgn, secdir);
+    var ep7 = esgn + etab + 8;
+    var ep7_len = _pe_rd32(esgn, etab) - 8;
+    # The DER signature is the last field: OCTET STRING { SEQUENCE { r, s } }.
+    var esig = 0;
+    var esig_len = 0;
+    var cand = 68;
+    while (cand <= 72) {
+        var at = ep7_len - cand;
+        if ((load8(ep7 + at - 2) & 0xFF) == 0x04) {
+            if ((load8(ep7 + at - 1) & 0xFF) == cand) {
+                if ((load8(ep7 + at) & 0xFF) == 0x30) { esig = ep7 + at; esig_len = cand; }
+            }
+        }
+        cand = cand + 1;
+    }
+    assert_eq(esig != 0, 1, "ECDSA DER signature located");
+    var ecc = x509_cert_alloc();
+    assert_eq(x509_parse(ec_cert, ec_cert_len, ecc), 1, "P-256 cert parses");
+    var ed_hl[32];
+    var ed_full[32];
+    sha256(dv_ptr(spc) + 2, dv_len(spc) - 2, &ed_hl);
+    sha256(dv_ptr(spc), dv_len(spc), &ed_full);
+    assert_eq(_ecdsa_p256_verify_digest_der(x509_cert_pubkey(ecc), &ed_hl, 32, esig, esig_len), 1,
+      "P-256 signature verifies over SHA-256 of the contents");
+    assert_eq(_ecdsa_p256_verify_digest_der(x509_cert_pubkey(ecc), &ed_full, 32, esig, esig_len), 0,
+      "and NOT over SHA-256 of the whole TLV");
+
+    test_group("AUTH-1: OpenSSL-signed Authenticode images verify (both SignerInfo shapes)");
+    # Signed by `openssl cms -sign` over the headerless content, then rewrapped into the
+    # Authenticode container (gen_openssl_fixture.py; checked there with `openssl smime -verify
+    # -content <headerless>`). Under 3.14.0 the no-attrs image fails AC_VERR_SIGNATURE and the
+    # signedAttrs one AC_VERR_ATTRS.
+    var on_img = hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b40000000504500004445000048494a4b4c4d4e4f50515253980056570b025a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e70001000050050000f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff50050000000202003082054406092a864886f70d010702a082053530820531020101310d300b06096086480165030402013073060a2b060104018237020104a0653063302e060a2b06010401823702010f3020a21e801c003c003c003c004f00620073006f006c006500740065003e003e003e3031300d060960864801650304020105000420963b15bd0036ff3404921e3e3752e052a7c5cd767b94ee7f93e598301a73f1a6a082033c3082033830820220a00302010202145bf073ffd3b6147f912c5851588669ce8f77f921300d06092a864886f70d01010b050030253123302106035504030c1a536967696c2041757468656e7469636f64652054657374206462301e170d3236303733313033353930385a170d3436303732363033353930385a30253123302106035504030c1a536967696c2041757468656e7469636f6465205465737420646230820122300d06092a864886f70d01010105000382010f003082010a0282010100b83374f47407cffcecf5314d291cd1abb388a42edf932a8355c91a93aaee5d51a8db60b0ec215a05b298d36b58155a316c6b5b09f0a77230dccd5661eca20cb3b483190fa7836e6d782c5c5cfbea1457337c1825c09688c711ea335688157bcbd0a6536eb3958166985ca7bb030b68bbc8707a91091ef7e95ad69a02fcc6159763ad9edce3938ba80c95bbf4e3d0dd01e17bc01bc30c1ad5bfe32f92600e3e6ff8a12e8c6ff5a273f0a197ec33e634443fcc092ec1f212e9da0aa588427a499df5a05cf5fcba9ddfa3f4e1a2e04710720b4c2863857ef7eaf5f60f895693914b7b01fa538299a71ddcd37b3363ad919ed45dc86528f304c99dd936eee207f7810203010001a360305e301d0603551d0e04160414e42c72ba7cf99b5996468bf97b06d1d658ee0a14301f0603551d23041830168014e42c72ba7cf99b5996468bf97b06d1d658ee0a14300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300d06092a864886f70d01010b05000382010100145b0aa825b4f0759e57dd6e65b0d3cd56d2b25fa27e90d1f7749aa38a70e5f78520c566b42bac0791c896e9099a31223d8e2e8b0b24cd5333ac52223cd87579f73215f1a8598328685b3f51260a132c954d86e8951cb5d099b5dc8ea58394e4fe67942a4ee71f79c590e329e8349a12492e4f05ef191740433d68bbb0d8c99ee7789b8e693150da5a6a4520a705a502f01bb8c4de64d63bac896fe5b6ae4ea88893b29a654802766c1ce0795d8996cb2d063cd55ab41030ad30721bc152b5a78cf28cd3ddfe77a316ed4e1afbb3d7406c2e76a4f1e00c15103ee9a43937723974d41f2a9d9f35271909f54ee65080b35d4dd47a883eed194efadf20ea87ebef3182016630820162020101303d30253123302106035504030c1a536967696c2041757468656e7469636f6465205465737420646202145bf073ffd3b6147f912c5851588669ce8f77f921300b0609608648016503040201300d06092a864886f70d0101010500048201004caf26aa6c53b58d285827fecf6f42d9c1ce424d75619004b85328cc2c379b465f147de1b2a80e4698113624a6ceed5a49e616d0385b4f8f5e16ef79b0efa9a59de3ff9e061902fdd250e9513189e8b3b36c55d78db34fbf18e67bd31eb5b04f9ce425bd7c6bc4253b6996041ba850b126bcfde74c6501be0e14ee89d58214294c1b2d0302b8b37076944bcba59f7e9a36d8a5f53b46fba8c139d59ba9bc7ece9383d2e003f907d008a0ca50c2dc4ad46c7bd1efc8647d7391c7b3fcde7aa93f7c5114929e867cfbc157fd48a7eef74075153d20541ca21a1de6bf50fa51cda4f47a530947374a8e5a563fc8a56ab36494dfedcb329f90dbde61d344d602aa65", 3232);
+    var on_len = 3232 / 2;
+    var oa_img = hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b40000000504500004445000048494a4b4c4d4e4f50515253980056570b025a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e70001000008060000f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0106000000020200308205f506092a864886f70d010702a08205e6308205e2020101310d300b06096086480165030402013073060a2b060104018237020104a0653063302e060a2b06010401823702010f3020a21e801c003c003c003c004f00620073006f006c006500740065003e003e003e3031300d060960864801650304020105000420963b15bd0036ff3404921e3e3752e052a7c5cd767b94ee7f93e598301a73f1a6a082033c3082033830820220a00302010202145bf073ffd3b6147f912c5851588669ce8f77f921300d06092a864886f70d01010b050030253123302106035504030c1a536967696c2041757468656e7469636f64652054657374206462301e170d3236303733313033353930385a170d3436303732363033353930385a30253123302106035504030c1a536967696c2041757468656e7469636f6465205465737420646230820122300d06092a864886f70d01010105000382010f003082010a0282010100b83374f47407cffcecf5314d291cd1abb388a42edf932a8355c91a93aaee5d51a8db60b0ec215a05b298d36b58155a316c6b5b09f0a77230dccd5661eca20cb3b483190fa7836e6d782c5c5cfbea1457337c1825c09688c711ea335688157bcbd0a6536eb3958166985ca7bb030b68bbc8707a91091ef7e95ad69a02fcc6159763ad9edce3938ba80c95bbf4e3d0dd01e17bc01bc30c1ad5bfe32f92600e3e6ff8a12e8c6ff5a273f0a197ec33e634443fcc092ec1f212e9da0aa588427a499df5a05cf5fcba9ddfa3f4e1a2e04710720b4c2863857ef7eaf5f60f895693914b7b01fa538299a71ddcd37b3363ad919ed45dc86528f304c99dd936eee207f7810203010001a360305e301d0603551d0e04160414e42c72ba7cf99b5996468bf97b06d1d658ee0a14301f0603551d23041830168014e42c72ba7cf99b5996468bf97b06d1d658ee0a14300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300d06092a864886f70d01010b05000382010100145b0aa825b4f0759e57dd6e65b0d3cd56d2b25fa27e90d1f7749aa38a70e5f78520c566b42bac0791c896e9099a31223d8e2e8b0b24cd5333ac52223cd87579f73215f1a8598328685b3f51260a132c954d86e8951cb5d099b5dc8ea58394e4fe67942a4ee71f79c590e329e8349a12492e4f05ef191740433d68bbb0d8c99ee7789b8e693150da5a6a4520a705a502f01bb8c4de64d63bac896fe5b6ae4ea88893b29a654802766c1ce0795d8996cb2d063cd55ab41030ad30721bc152b5a78cf28cd3ddfe77a316ed4e1afbb3d7406c2e76a4f1e00c15103ee9a43937723974d41f2a9d9f35271909f54ee65080b35d4dd47a883eed194efadf20ea87ebef3182021730820213020101303d30253123302106035504030c1a536967696c2041757468656e7469636f6465205465737420646202145bf073ffd3b6147f912c5851588669ce8f77f921300b0609608648016503040201a081ae301906092a864886f70d010903310c060a2b060104018237020104301c06092a864886f70d010905310f170d3236313231303139333533325a302f06092a864886f70d01090431220420d2066511bd4f347e55b5c2382913973a0430ab2cd96436aad302f4eeed9c118e304206092a864886f70d01090f31353033300b060960864801650304012a300b0609608648016503040116300b0609608648016503040102300a06082a864886f70d0307300d06092a864886f70d010101050004820100afce2a2019669ff76349b9f4f6f30459fe123e0434610b32312c706830bdac9da00a781d131ffbbd87dc7c9206006481effd123c318519d66ceed773864b254af462709fed8a172483d47da54fa6478fcdc6ee45c5e203455eccdbf062af2765fae43c6070e7a33dc13b2715ccc4d86a10e5f625a6d645ecc3939cb5e6a90cf2e6c9654dc706eacf2c12f3629a4a94fe2032f45869a9cebf991b94e51f3ee62dc4174a2413135c51bcd771c68a111a76bdbba9f8f2b0e8fe274a6f1a9ddd607c5feda407bf5497f7286d3f9d16875063c4335ed0f31a5e74efd17d622907a202816cb97e1394cd3954ac8a034d3a90839ea0334aad420454d5ed3242a9f8ecb800000000000000", 3600);
+    var oa_len = 3600 / 2;
+    var rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(on_img, on_len, ac_cert, ac_cert_len, 0, &rsn), 1,
+      "openssl cms -noattr image verifies");
+    assert_eq(rsn, AC_VOK, "  reason AC_VOK");
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(oa_img, oa_len, ac_cert, ac_cert_len, 0, &rsn), 1,
+      "openssl cms signedAttrs image (contentType, signingTime, messageDigest, smimeCapabilities) verifies");
+    assert_eq(rsn, AC_VOK, "  reason AC_VOK");
+    var ob = load8(oa_img + 0x50);
+    store8(oa_img + 0x50, ob ^ 1);
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(oa_img, oa_len, ac_cert, ac_cert_len, 0, &rsn), 0,
+      "openssl image: tampered body refused");
+    assert_eq(rsn, AC_VERR_IMAGE_HASH, "  reason AC_VERR_IMAGE_HASH");
+    store8(oa_img + 0x50, ob);
+
+    # ============================================================
+    # AUTH-5 — child TLVs stay inside their parent.
+    # ============================================================
+    test_group("AUTH-5: a child TLV running past its parent is refused");
+
+    # digestAlgorithms SET { AlgId(sha256) }: grow the AlgId's length 0x0d -> 0x0f so it runs two
+    # bytes past the SET into encapContentInfo. The OID inside still reads as SHA-256.
+    var p7 = sgn + tab + 8;
+    var p7_len = dw - 8;
+    var dpat[9];
+    store8(&dpat, 0x31); store8(&dpat + 1, 0x0f); store8(&dpat + 2, 0x30); store8(&dpat + 3, 0x0d);
+    store8(&dpat + 4, 0x06); store8(&dpat + 5, 0x09); store8(&dpat + 6, 0x60); store8(&dpat + 7, 0x86);
+    store8(&dpat + 8, 0x48);
+    var da = _t_find(p7, p7_len, &dpat, 9);
+    assert_eq(da > 0, 1, "digestAlgorithms located");
+    store8(p7 + da + 3, 0x0f);
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(sgn, sgn_len, ac_cert, ac_cert_len, 0, &rsn), 0,
+      "digestAlgorithms AlgId straddling its SET refused");
+    assert_eq(rsn, AC_VERR_PKCS7, "  reason AC_VERR_PKCS7");
+    store8(p7 + da + 3, 0x0d);
+    assert_eq(authenticode_pe_verify(sgn, sgn_len, ac_cert, ac_cert_len, 0), 1, "restored image verifies");
+
+    # AlgorithmIdentifier SEQUENCE of length 5 whose OID (11 bytes) runs past it.
+    var alg = hex_decode("3005060960864801650304020105", 28);
+    assert_eq(_ac_algid_is(alg, 14, 0, &_OID_SHA256, 9), 0, "AlgId whose OID straddles the AlgId refused");
+    var alg_ok = hex_decode("300d06096086480165030402010500", 30);
+    assert_eq(_ac_algid_is(alg_ok, 15, 0, &_OID_SHA256, 9), 1, "a well-formed AlgId still matches");
+
+    # A contentType Attribute (27 bytes) that starts inside signedAttrs and runs past its end (20).
+    var attr = hex_decode("301906092a864886f70d010903310c060a2b060104018237020104", 54);
+    assert_eq(_ac_attr_find(attr, 27, 0, 20, &_OID_ATTR_CONTENTTYPE, 9, &rsn, &rsn), 0,
+      "Attribute straddling the signedAttrs end refused");
+    assert_eq(_ac_attr_find(attr, 27, 0, 27, &_OID_ATTR_CONTENTTYPE, 9, &rsn, &rsn), 1,
+      "the same Attribute inside its bound is found");
+
+    # ============================================================
+    # AUTH-6 — the section table and every section's raw data lie in the hashed span.
+    # ============================================================
+    test_group("AUTH-6: section raw data inside the hashed span");
+
+    var pg[512];
+    _mk_pe512(&pg, 1, 0xF0, 0x180, 0x80);
+    var g_img = alloc(8192);
+    var g_len = 0;
+    assert_eq(authenticode_pe_sign(&pg, 512, ac_key, ac_cert, ac_cert_len, g_img, &g_len), 0,
+      "PE with an in-bounds section signs");
+    assert_eq(authenticode_pe_verify(g_img, g_len, ac_cert, ac_cert_len, 0), 1, "  and verifies");
+
+    # One section whose raw data starts where the certificate table will: the region a loader
+    # would map holds the PKCS#7's unsigned bytes (crls, unsignedAttrs, padding).
+    var pb[512];
+    _mk_pe512(&pb, 1, 0xF0, 0x200, 0x1000);
+    var b_img = alloc(8192);
+    var b_len = 0;
+    assert_eq(authenticode_pe_sign(&pb, 512, ac_key, ac_cert, ac_cert_len, b_img, &b_len), 0 - 1,
+      "sign refuses a section past the image end");
+    var hb[32];
+    assert_eq(authenticode_pe_hash(&pb, 512, &hb), 0 - 1, "authenticode_pe_hash refuses it too");
+    # A validly signed copy of that image, built without sigil's sign path.
+    _t_pe_hash(&pb, 512, &hb);
+    var bp7 = alloc(AC_MAX_P7);
+    var bp7_len = authenticode_pkcs7_sign(&hb, ac_key, ac_cert, ac_cert_len, bp7);
+    assert_eq(bp7_len > 0, 1, "PKCS#7 over the image hash builds");
+    memcpy(b_img, &pb, 512);
+    b_len = _t_frame(b_img, 512, bp7, bp7_len);
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(b_img, b_len, ac_cert, ac_cert_len, 0, &rsn), 0,
+      "verify refuses a validly signed image whose section maps the certificate table");
+    assert_eq(rsn, AC_VERR_PE, "  reason AC_VERR_PE");
+
+    # The same image with the section pulled back inside: the identical construction verifies,
+    # so the refusal above is the section check and not the hand framing.
+    var pc[512];
+    _mk_pe512(&pc, 1, 0xF0, 0x180, 0x80);
+    _t_pe_hash(&pc, 512, &hb);
+    bp7_len = authenticode_pkcs7_sign(&hb, ac_key, ac_cert, ac_cert_len, bp7);
+    var c_img = alloc(8192);
+    memcpy(c_img, &pc, 512);
+    var c_len = _t_frame(c_img, 512, bp7, bp7_len);
+    assert_eq(authenticode_pe_verify(c_img, c_len, ac_cert, ac_cert_len, 0), 1,
+      "hand-framed image with an in-bounds section verifies");
+
+    # A section table that runs past the hashed span (20 headers from 0x148 = 0x468 > 0x200).
+    var pt[512];
+    _mk_pe512(&pt, 20, 0xF0, 0x180, 0x80);
+    assert_eq(authenticode_pe_sign(&pt, 512, ac_key, ac_cert, ac_cert_len, b_img, &b_len), 0 - 1,
+      "sign refuses a section table past the image end");
+    _t_pe_hash(&pt, 512, &hb);
+    bp7_len = authenticode_pkcs7_sign(&hb, ac_key, ac_cert, ac_cert_len, bp7);
+    memcpy(b_img, &pt, 512);
+    b_len = _t_frame(b_img, 512, bp7, bp7_len);
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(b_img, b_len, ac_cert, ac_cert_len, 0, &rsn), 0,
+      "verify refuses a section table past the hashed span");
+    assert_eq(rsn, AC_VERR_PE, "  reason AC_VERR_PE");
+
+    # A SizeOfOptionalHeader too small to hold data directory 4: the "security directory" would
+    # then be read out of the section table.
+    var ps[512];
+    _mk_pe512(&ps, 0, 0x80, 0, 0);
+    assert_eq(authenticode_pe_sign(&ps, 512, ac_key, ac_cert, ac_cert_len, b_img, &b_len), 0 - 1,
+      "sign refuses an optional header that ends before data directory 4");
+    _t_pe_hash(&ps, 512, &hb);
+    bp7_len = authenticode_pkcs7_sign(&hb, ac_key, ac_cert, ac_cert_len, bp7);
+    memcpy(b_img, &ps, 512);
+    b_len = _t_frame(b_img, 512, bp7, bp7_len);
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(b_img, b_len, ac_cert, ac_cert_len, 0, &rsn), 0,
+      "verify refuses it too");
+    assert_eq(rsn, AC_VERR_PE, "  reason AC_VERR_PE");
+
+    # ============================================================
+    # AUTH-4 — chain mode: the signer leaf must be fit for code signing.
+    # ============================================================
+    test_group("AUTH-4: chain mode checks the leaf's keyUsage and extendedKeyUsage");
+
+    var lf_key_der = hex_decode("308204bc020100300d06092a864886f70d0101010500048204a6308204a20201000282010100a9ad898f3f8bf66e3e08e9609215d1e58f0b1d96422e932cca68a176cae0d738fb4b743a466bae645dc17a883d0485795c9b1f83b40601995a27918c2fde11f3fbb1239eddc785e5dba3cdf4f937eae11775e9c282f92a8a19b8740512b3c5ce31f89ec5ba857c4f2c4c7cc771ebbb93d122e8199e1517e22f7147f89e0c1238fa847c5d6300e7af8954b6c529adb8f7fb97066c657e57be2ce06fa5bea12124b483f396c0d313b18e62dbebcab1e4dce4e22b408fd5215fa89641d614ddd3a262ed53fe31c46a606b44242d5d0083bb10228cc0e55fcab14147e147929fce5cfae67505e4024b1dfe45830e0a6b6598b3048f9ea1cfce6236c0e066c5d6b0890203010001028201001e87d573e34f0b9b2809e1f648aae8eee9976a2e367fdb67088f9d97faa6cccb19ba68b230a82103b9b3fdd884442b411c56e42b8649bb616ccda85c85636baf0f477f1d8f91de67aee6f140e653f7ad2353c9e9403855bd6e25d8a86e064f6e0be34cac4ee4c46a9991b4b50d6c497eee375df478139b0dcd94104b6da2c5e75437e707a304b9ba8c80bcd2f7614e120156e935a61156ad17352bb25a02d2b547f6528d1a01df55c543ebee35cef885da0dd248445808c01987785cbd732cbbc87c4919452cfaa60d5883db9b47a7288dbd4c5dbc44b38fbbbc67eb5784329e84e495c87685ed08e128b8b078a76a5b07969b36bfd20582d1958017251ac68502818100d3309dbb8220756d2992200426205eb450960c28d6a1b83cf2c65f30c9e49cebc5f0319ca848b84a5eb1e2652e68243602119820af13236a5a91f4c7977ffec4ee83c93281a62e727d6f50446010ee3358dd0b456b4bd550462b3efe2fa05e106d0feafa663511f927f468b31526d9e5ed4a7a2a442c193fcf5138e9a28b76fd02818100cdae13a531861d50f0fa378b4089c6ef08035eb600b7419bd585e129b68238fcab4400dbf4f2e6a7492f3f4e9e0ae87c95812eb0c74d7b76231f961bdc788905010c59296edda307f131dfd20448c2e4744be6fb9b5ecf5cafd7d6f13b8a5fdae539df04dba88302166241a937b60d4979267739966305f76f216be4dc2d237d0281806a36491dc4940e7a982da56c70c056e0d8a69df6ebfae96dbdab86b442d577161cb6703d19657949edd608c65a5085e5a3a4b59dba6f25a0976c506f11028e5efc95cada5bd9f8021c939f0ac445bf86936a980091b5d1d24d77f27663fd83513f8881e4ed0243c7cb106097b04b99cac94c6ba45624d78dfff6196967163d0102818012defee47037cae6cb4559e547e59c40002f36f861f66e699adcaebd0206ceadb81504332a35431e6423969e62f7c33ef304a84105f840f4a4e25806746306c753c24b47f6e914f53c9703df240f7cfa330567cafc0565e72e27128c8d96f39684e39b67b9b3ab597cae4531fe6f90a6861c16624d3f06a41e2925da18ad778d0281800f7f0e2b5a830463e72aa46b490da147221cf9e13eb0ee3e564a2fdeb25e2b50a87d502f4f5493fba54ab48af72ddcf9a6d500c834f2f7f09cafa7af7a58761da0fce9f0d14d6f995fda209261920c3991ade343619a523cca7632573b24902011a71b80c8ceccb24353c1ac33f73370477a59fc1d80da52a74302756c22ea23", 2432);
+    var lf_key = alloc(2384);
+    assert_eq(rsa_privkey_from_der(lf_key_der, 2432 / 2, lf_key) >= 0, 1, "leaf key parses");
+    var eku_ca = hex_decode("308203223082020aa003020102021448538faec8991cbb0f19e685d7a51d1e2c80d736300d06092a864886f70d01010b050030293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b55204341301e170d3236313231303139333434385a170d3436313230353139333434385a30293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b5520434130820122300d06092a864886f70d01010105000382010f003082010a0282010100cfeaa097f9dd56e46700145336f5fb2cf4d25213c7eff2a8672fc376d6dbbdd23ffec2142d3fd0ded78abdc9878185ca6b199a325c13770e44219d4e6dc613c2df4078b7baac288dc612463702ce295f2027bbadba49bdbb63748180f2cbb1f0f75bd03d76ec2fc3fc3d48bf0863cb487ac84a4528d3044befdf1c469f0d16f174cbceb705f83105a9835925e5c7337ad5b0c6477446d96cafccaac35534f15f8741de2bada57209a2eb7c2387b794606158602dd633a2b7c0d9c34d03eb83823e5abae9fb67cc6a3e6b6031e73201054b8ee9c53ad702fdbbc4634f6550fbee4840d10bf97a0162d45d9eb4eeb39d2b8c4e7db22a1a3163ab793e5221da3a350203010001a3423040301d0603551d0e04160414b20cba7712a0dfbb90b856f564b65d8079996587300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300d06092a864886f70d01010b050003820101003df2eaabb2234abcf531b2aa913a0d0c05c3678a61f0aeed84d93b8c163bbd3d9df356f5fd5046ee1b0962e0c0157f404e2ba597ec9e1c46970b7216435608998f8d436a1a00ee1a1c6e30454cdf8cf9886e82b167bce771864e1f8bd9bc79a44101ae2540baebedda38646ba45d6428bf624ecb5e44e92223e42d4be196b6dfa7a850e3bbcb1bba525ce93ba65c8e2b589f0833a181006ade329a9ec448aab7618ddb8bb245a63ea8f7b522c210a7cb14e775422298cb2d6b482209922a5bc06b17e6a91066d0dfd90a85028275084ad57d9b78be79ec579446b51c337b6ddc79305d70864085a5b49b05ca32f84e95d52341971a17e42a861465a5bd529b05", 1612);
+    var eku_ca_len = 1612 / 2;
+    var ximg = alloc(8192);
+    var xlen = 0;
+
+    var l_kenc = hex_decode("308202ee308201d6a00302010202021001300d06092a864886f70d01010b050030293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b55204341301e170d3236313231303139333434385a170d3436313230353139333434385a30293127302506035504030c1e536967696c2041757468656e7469636f64652054657374207369676e657230820122300d06092a864886f70d01010105000382010f003082010a0282010100a9ad898f3f8bf66e3e08e9609215d1e58f0b1d96422e932cca68a176cae0d738fb4b743a466bae645dc17a883d0485795c9b1f83b40601995a27918c2fde11f3fbb1239eddc785e5dba3cdf4f937eae11775e9c282f92a8a19b8740512b3c5ce31f89ec5ba857c4f2c4c7cc771ebbb93d122e8199e1517e22f7147f89e0c1238fa847c5d6300e7af8954b6c529adb8f7fb97066c657e57be2ce06fa5bea12124b483f396c0d313b18e62dbebcab1e4dce4e22b408fd5215fa89641d614ddd3a262ed53fe31c46a606b44242d5d0083bb10228cc0e55fcab14147e147929fce5cfae67505e4024b1dfe45830e0a6b6598b3048f9ea1cfce6236c0e066c5d6b0890203010001a320301e300c0603551d130101ff04023000300e0603551d0f0101ff040403020520300d06092a864886f70d01010b05000382010100135363c4f25fe61e43ba5d6ddb2f4c6baacfe5a9bb587c813b1cafd79aef1f31cbd462e73aa44094d9aa4b20c227dae4d0dd76c8718c7981bd8dc4e52d8d2d206bb8e5f7b2e2da8ba2244a3ce5e5b73d2f276daf8675cf1edd0c58ec4716798004c727a55f18204b9832080ffce76f3c479c105915e3d8e737a867b23a190d2eceb73465c490de618c3dc8a152100d9d79975e726daafc47d5a85b6b95d2151b3397822830c93c17c5ad5ba73a57bbbe9a3652a03c8fd2bf7b2aa0fa0826bb14c1def72b21f697f8085e5f955d9f4c943dbfcd6770d7b8a8c35b8e452b07516df9f68262792cbd1e766c175cadba3535c634b822ae9cdddff09d1a6a916ebd6e", 1508);
+    assert_eq(authenticode_pe_sign(&pe, 256, lf_key, l_kenc, 1508 / 2, ximg, &xlen), 0, "sign: KU keyEncipherment leaf");
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_chain_ex(ximg, xlen, eku_ca, eku_ca_len, 0, &rsn), 0,
+      "chain: leaf with keyUsage = keyEncipherment only refused");
+    assert_eq(rsn, AC_VERR_TRUST, "  reason AC_VERR_TRUST");
+    # Anchor-equality mode is unchanged: the db holds that exact leaf, so the operator chose it.
+    assert_eq(authenticode_pe_verify(ximg, xlen, l_kenc, 1508 / 2, 0), 1,
+      "anchor-equality with the same leaf still verifies (mode 0 is unchanged)");
+
+    var l_srv = hex_decode("30820303308201eba00302010202021002300d06092a864886f70d01010b050030293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b55204341301e170d3236313231303139333434385a170d3436313230353139333434385a30293127302506035504030c1e536967696c2041757468656e7469636f64652054657374207369676e657230820122300d06092a864886f70d01010105000382010f003082010a0282010100a9ad898f3f8bf66e3e08e9609215d1e58f0b1d96422e932cca68a176cae0d738fb4b743a466bae645dc17a883d0485795c9b1f83b40601995a27918c2fde11f3fbb1239eddc785e5dba3cdf4f937eae11775e9c282f92a8a19b8740512b3c5ce31f89ec5ba857c4f2c4c7cc771ebbb93d122e8199e1517e22f7147f89e0c1238fa847c5d6300e7af8954b6c529adb8f7fb97066c657e57be2ce06fa5bea12124b483f396c0d313b18e62dbebcab1e4dce4e22b408fd5215fa89641d614ddd3a262ed53fe31c46a606b44242d5d0083bb10228cc0e55fcab14147e147929fce5cfae67505e4024b1dfe45830e0a6b6598b3048f9ea1cfce6236c0e066c5d6b0890203010001a3353033300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300d06092a864886f70d01010b0500038201010023b8a431ff22468869231a70c5ef6f46f8cdcc7845a80bce85be4215c075be876ff8c3ac31d9f90d45a262100f939304c7a9ad3bb0284c9ca866c95d687c73bdd6428f37e43474f56cdb4c4b921a3ad3bd23146f4adb03bb4ebeb31cce11027187e9651d8fab107cdf1dfe1c8726d8c6e4f0dbfa29d408da374590f5b15477a50349d9883e132d8ebeac1ebda0a4579535549f5cd162f08008b128828c6b831cd926c5f54776da172b61b94d3aef2f11173d194c8639875ddc8ed291c90dae182d7e353615e8c47bbce87557c03e1a5c518e15b92b6743c54c625381a93ace46b4d2fe87952948e5a13eb6f8002028bae2b7f16c841bdcd10d692cbbf3f62554", 1550);
+    assert_eq(authenticode_pe_sign(&pe, 256, lf_key, l_srv, 1550 / 2, ximg, &xlen), 0, "sign: EKU serverAuth leaf");
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_chain_ex(ximg, xlen, eku_ca, eku_ca_len, 0, &rsn), 0,
+      "chain: leaf with extendedKeyUsage = serverAuth only refused");
+    assert_eq(rsn, AC_VERR_TRUST, "  reason AC_VERR_TRUST");
+
+    var l_code = hex_decode("30820303308201eba00302010202021003300d06092a864886f70d01010b050030293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b55204341301e170d3236313231303139333434385a170d3436313230353139333434385a30293127302506035504030c1e536967696c2041757468656e7469636f64652054657374207369676e657230820122300d06092a864886f70d01010105000382010f003082010a0282010100a9ad898f3f8bf66e3e08e9609215d1e58f0b1d96422e932cca68a176cae0d738fb4b743a466bae645dc17a883d0485795c9b1f83b40601995a27918c2fde11f3fbb1239eddc785e5dba3cdf4f937eae11775e9c282f92a8a19b8740512b3c5ce31f89ec5ba857c4f2c4c7cc771ebbb93d122e8199e1517e22f7147f89e0c1238fa847c5d6300e7af8954b6c529adb8f7fb97066c657e57be2ce06fa5bea12124b483f396c0d313b18e62dbebcab1e4dce4e22b408fd5215fa89641d614ddd3a262ed53fe31c46a606b44242d5d0083bb10228cc0e55fcab14147e147929fce5cfae67505e4024b1dfe45830e0a6b6598b3048f9ea1cfce6236c0e066c5d6b0890203010001a3353033300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070303300d06092a864886f70d01010b050003820101002311c38f79ad4a45e851306b0062c5906d3b7a85d2a3072f5f9b4ac5db378e36ecb9fc14d833d1fc259d3faa47d1783df2f636ddc67522baba083846b2bc29d55a2ee1b6a71c81e60d32eadba0fd73b858b906befecb34d50c1b694c4fcf9d44eb504e0ef22d21007f58faacc7966438140cef9f4e3e874a1476a06a7034ce11136a12af721be484077618e5ff279610bc27f3423cf2279e1af86179631d880dd1240641c8eb5adc7458cb2fa77cbbb60c0db720f947a738f2f01fc91694f4f10821a8318b8dc25a7973fba1adf492b95f5742005c37761fa005874840c166d9f2a61f6499aab6450677360147ba074a92b8050076ac8b9f9e70fde4601ce3ad", 1550);
+    assert_eq(authenticode_pe_sign(&pe, 256, lf_key, l_code, 1550 / 2, ximg, &xlen), 0, "sign: EKU codeSigning leaf");
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_chain_ex(ximg, xlen, eku_ca, eku_ca_len, 0, &rsn), 1,
+      "chain: digitalSignature + codeSigning leaf verifies");
+    assert_eq(rsn, AC_VOK, "  reason AC_VOK");
+
+    var l_any = hex_decode("308202ff308201e7a00302010202021004300d06092a864886f70d01010b050030293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b55204341301e170d3236313231303139333434385a170d3436313230353139333434385a30293127302506035504030c1e536967696c2041757468656e7469636f64652054657374207369676e657230820122300d06092a864886f70d01010105000382010f003082010a0282010100a9ad898f3f8bf66e3e08e9609215d1e58f0b1d96422e932cca68a176cae0d738fb4b743a466bae645dc17a883d0485795c9b1f83b40601995a27918c2fde11f3fbb1239eddc785e5dba3cdf4f937eae11775e9c282f92a8a19b8740512b3c5ce31f89ec5ba857c4f2c4c7cc771ebbb93d122e8199e1517e22f7147f89e0c1238fa847c5d6300e7af8954b6c529adb8f7fb97066c657e57be2ce06fa5bea12124b483f396c0d313b18e62dbebcab1e4dce4e22b408fd5215fa89641d614ddd3a262ed53fe31c46a606b44242d5d0083bb10228cc0e55fcab14147e147929fce5cfae67505e4024b1dfe45830e0a6b6598b3048f9ea1cfce6236c0e066c5d6b0890203010001a331302f300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300f0603551d25040830060604551d2500300d06092a864886f70d01010b050003820101006616fadf907d1d50c066c88ba3b53a55de02b1e7f32319349cb2a9b3265daab829569cac5517ae5903caa0160d86632e453853b32c9d93f15bb6e493634ba9dadad5497f349fda48708c92b05bc7bb7e2344e747ba16f076f8fca3d37f14a9f899e747b30360c84d67acff6024a15afb7e681ac9b0c9ae875c6ff4fed96331dd1bb4403513dc2ef119cbd834b445017e1cbfab44a643025bec6d76d70c967dabf0893ed3a418b4169ece819d5d7ae0475be23b5a230961055b956014168c4b155711a90ada4cab02663ab435da96e2cba9d9cfb1e13d3b7d14df729b44852cfe3837cef67e0b707ff1909b85ea4fb59c1e6e93af7ee1b3ae9218950648485d68", 1542);
+    assert_eq(authenticode_pe_sign(&pe, 256, lf_key, l_any, 1542 / 2, ximg, &xlen), 0, "sign: anyExtendedKeyUsage leaf");
+    assert_eq(authenticode_pe_verify_chain(ximg, xlen, eku_ca, eku_ca_len, 0), 1,
+      "chain: anyExtendedKeyUsage leaf verifies");
+
+    var l_sc = hex_decode("3082030d308201f5a00302010202021005300d06092a864886f70d01010b050030293127302506035504030c1e536967696c2041757468656e7469636f6465205465737420454b55204341301e170d3236313231303139333434385a170d3436313230353139333434385a30293127302506035504030c1e536967696c2041757468656e7469636f64652054657374207369676e657230820122300d06092a864886f70d01010105000382010f003082010a0282010100a9ad898f3f8bf66e3e08e9609215d1e58f0b1d96422e932cca68a176cae0d738fb4b743a466bae645dc17a883d0485795c9b1f83b40601995a27918c2fde11f3fbb1239eddc785e5dba3cdf4f937eae11775e9c282f92a8a19b8740512b3c5ce31f89ec5ba857c4f2c4c7cc771ebbb93d122e8199e1517e22f7147f89e0c1238fa847c5d6300e7af8954b6c529adb8f7fb97066c657e57be2ce06fa5bea12124b483f396c0d313b18e62dbebcab1e4dce4e22b408fd5215fa89641d614ddd3a262ed53fe31c46a606b44242d5d0083bb10228cc0e55fcab14147e147929fce5cfae67505e4024b1dfe45830e0a6b6598b3048f9ea1cfce6236c0e066c5d6b0890203010001a33f303d300c0603551d130101ff04023000300e0603551d0f0101ff040403020780301d0603551d250416301406082b0601050507030106082b06010505070303300d06092a864886f70d01010b0500038201010002382fa3249da751b8797ba0f49954bdfc2c86691be84200bb96bda2a676edcd7974c7275da4aa497db0c1c2fac961786b3f94c788e6b37a27ff1ecbb30118f9ca442302655d6900e34910e53516734be3b8f66b96522730997c2216ed00dbd6342000c610ea2d6290b3a5dd255708ea56201c5d6d3fe5497625b20935a65d714851219c2db3ee2d519b1a8e74d7513a926a8f00fefa2e9642692baf0d1652763d6166458ec0efca6630825e8201bf214cddc97e23d5a3f400a6d6251246b0be62ee0dc9fc00a8eea6dfef1498895345b038982ca053fb49e3769bb7c4c67c2156a6801a7a056b1404c2f1fbbbab88358a7b94f3469ceb57aa7b7f41c6ef408a", 1570);
+    assert_eq(authenticode_pe_sign(&pe, 256, lf_key, l_sc, 1570 / 2, ximg, &xlen), 0, "sign: serverAuth + codeSigning leaf");
+    assert_eq(authenticode_pe_verify_chain(ximg, xlen, eku_ca, eku_ca_len, 0), 1,
+      "chain: serverAuth + codeSigning leaf verifies");
+
+    # ============================================================
+    # AUTH-7 — the PKCS#7 never outgrows AC_MAX_P7.
+    # ============================================================
+    test_group("AUTH-7: PKCS#7 builders are bounded by AC_MAX_P7");
+
+    # A 40,000-byte signer certificate. Under 3.14.0 authenticode_pkcs7_sign copied all of it
+    # (and more) into `out`, and authenticode_pe_sign into its fixed 32 KB block.
+    var big = alloc(40000);
+    _t_big_cert(big, 40000);
+    var out = alloc(65536);
+    memset(out, 0xA5, 65536);
+    assert_eq(authenticode_pkcs7_sign(&h, ac_key, big, 40000, out), 0 - 1,
+      "authenticode_pkcs7_sign refuses a 40,000-byte signer cert");
+    var guard_ok = 1;
+    var gi = AC_MAX_P7;
+    while (gi < 65536) {
+        if ((load8(out + gi) & 0xFF) != 0xA5) { guard_ok = 0; }
+        gi = gi + 1;
+    }
+    assert_eq(guard_ok, 1, "  nothing written past AC_MAX_P7");
+    var big_img = alloc(131072);
+    var big_len = 0;
+    assert_eq(authenticode_pe_sign(&pe, 256, ac_key, big, 40000, big_img, &big_len), 0 - 1,
+      "authenticode_pe_sign refuses it too");
+    # 32,500 bytes fits AC_MAX_P7 on its own, but not once the PKCS#7 wraps it.
+    _t_big_cert(big, 32500);
+    assert_eq(authenticode_pkcs7_sign(&h, ac_key, big, 32500, out), 0 - 1,
+      "a PKCS#7 that would exceed AC_MAX_P7 is refused");
+    _t_big_cert(big, 20000);
+    var bl = authenticode_pkcs7_sign(&h, ac_key, big, 20000, out);
+    assert_eq(bl > 20000, 1, "a 20,000-byte cert still builds");
+    assert_eq(bl <= AC_MAX_P7, 1, "  within AC_MAX_P7");
+
+    # ============================================================
+    # AUTH-2 — RSA-4096 signing keys.
+    # ============================================================
+    test_group("AUTH-2: RSA-4096 db key signs and verifies");
+
+    var r4_key_der = hex_decode("30820943020100300d06092a864886f70d01010105000482092d308209290201000282020100ddb12e25122aef28fe049d8f024f6dbaa8cc4c7f20da70bfce5a614a131be776ede76e72274b3667e5ec123715fd28f6e7776bd44f977e8b7da24039f88abaa58f0e6ae6cde81152c1651f32f24c838bd82125802c7dd1e1f999cd9d3ec093164ba1d83e29ef7d1edee2f77208db24cf6e8aee593ba15c19b53df154893b23e85322f37dc96e57774e78888448933eb81df685110554e19aad63bad23b488bfe4fb23702d98e19cfe0a18034228fac0e14888f5e11e3ef0cfdd4b0ab5a1abdb003ccdc8e7c59573e34b620c95c4194c823620da677eb3acd3d2e2c6feed16af56ecfde8abfc6540fa780f391f1baacdafc118c608aa9a3725a00ec5d0f7ed6258227269ca6d28fbde04ee4a1a364d2b1a7616d4987c08ab8902f38653605ad92ab4962c7174f59ce5924f1f3526e72c5fdd37ae7248c2cfdbc628043454cb2253a6c8054659d5d659dac636b56cd9148114eb351dc112768a977b0d6fb9b71338fe9c70494db3faeacb56c363d0ed94f4e6bc777f19ac74d2afd2283e4552f156ac89bfd6431c00ab115279936bfb7e356381aac24eb3e735ba2cda6c6e3247d863978782d0716d60e5ffe8394a23f67d7fed98d8cb282be67a66c62567900a9155ec901e0dc8821e8d5eedfd0ff16661d35bcf846b002c1932df63d46dc89c350b3ecae8fba7ca7c0b172928f18dbea6726aa6b9378575f04d815c43a3a2561020301000102820200073a94cf9ea509c1636f11182db21b58dfd231985fa0dfd6514b3f2ae42e9fc0900760e196086cd0bc7d93267ab0139ae177526bcce09abebfacffbd242e99e17625b934a7782ec06d0ff8117837287ef1e03ad1d021962b713123b441ec939f417e1888066409c76ceb27b86f337e22c96efc50aa921b67b7323ae14fcc3ee27f7b7f4715bf6458be954d964aab8a7b04771a65b0afd0df7351f23092c04dd8500ef69e402bd309a5407ee6b44dcd057483f370d4d282e4008ee3e7e27b46be2b918d8b93e071e8d45d2ffa80e89e8a5c25015ef140195dc1e5f48afdd594504679bebef57be917cd9575dbc76f17ddd82456587b8d06885f08f2ac222a379f57ea57586b6cd2674e8412d31b953645d7052a8c925963442676143aa5b04c5e1f881a0c5d5dbbb8eacffb224b576dbd657fd0be1e838953837f35e576892e724b66eddc2f97964db1ea4eef10c48dfe1d7749e350e1421770f95c16ada928b1bd76ce02860e3cf16130cff00b22d3aaa4600140b9625f576a319833e253c7f0308d4e7b712442ef50ac77bde00b21daf1faa3197be7761f0069f8d54258bdc34c4417cfb4d8c83a7e5f779c8b30d4a031ca7cdca6a26c30b07f45756b0017fcd490075174cdf36b0da8107633a2d93b8d17725afe58e38dcbf82d61a1a46925a912044489d12cb308bee859aa7450dc03d526bde2e8b0df4f18fa20b45d9d010282010100fe4c29ce67a5e5d10c4052d009ee58c667d0a32ce02ec6dcb9f6757489d265e098b4ec9097c33e609a669e84764788fe73b2bda13a8217f32f76c02467d80c28945082473e42f4777c2a5494cd003dd4555564f4eea68b6fd5a301d06e09d78bc46c1790fd849ea571bf3ed6765f7af0a2dd61725b7212684b94e08c7b07f26e123f547c3616147b3652975a8d6faf9bf73e5b533f6e0d49145b03385dca9733c66387740ea99ffbe21bc1018a6b3a3e26ad49307d295ef8cd555aa724b8b622f20d9dc5f235b4eb56622fcfb9bd0d481be621e704d51aae470a5f44e94339f3c0fe6c8522a5cc19f0dd915162f8ab6d5b73f96eaa872f71a910f7ba61c4b0910282010100df2d2291c73b4c9710bf39a0ea0bc1ca07bda4e32a63b0bf3d18eeeff6b8015372821054feff195073866373d598b535f60978663a57ba59e0174ef449501d0156c762e77bf47a443c94c39003eaf19eaf7786d559299081fbdda926b016c4cb1d7c123e090d32086031d1bfb8ec9b689baa7994aa0883cdcedfe26ee7017ec8970263165e6baef725f8c7c9c49ff2778c4ecab69332700067fcc521f5da9af09e7c722d9bbb225d468193a37c74231bbf220c181e9ef6989900eeab34ec9dca3c219ff9abe0a8af8e201dab17bb29c5eae8e37d77897559ac74e34d4bfbed73888f5d9839b93992ca344d7ad1159c24cb5941932c6fcdf63a14d6333c358fd10282010100d59619031111492ec5307d9dd8c9856cd7a3687a77ad3240103d8e379ccec7dcd5c6186ff5d7fa5b5f33d3ee83fddf7580addf123d3729708b2c1d84366843060e5474a7ec068698990460d83e3af6b3921cd057dcdeab7cfa1e1896fce56d522a5f7387c7378d9c7e26585bff3e80defe9c1c8dd57ac135324e50300de205e0279963979442055fdba79112707b1f2f4b81e768cb7cded1c3b411c75517a4d9cac6abed71a74d055dcb5bd7b4700d92482001ba25560b3bc412edba3760a13246c5e2ff704965b4c8705da2066a606e7168608f4e02c38f1f81f9b4c28b41709767dab413fed7a7ee23db3b557a7159bf97702860387d43e4f1a870b64f62d10282010100d328a964b4d4ee8aa055cdf8ea796549fa38fd21d2a1b041c1552dfdedb9fbc730b8cf2b1c79d141c58c89dcb7645d5049127cd07cb334a684d888e3a9da1b17813bf5e07fefb91f87125a5690de62ee79a6e5f4470084b1f7d4aa8ee85d22a5eba7d0bad165a2c939fae932358de91cf8ec3b4ce5f458810a13daf283af6e7dec235e0d7418fedae91a922dddd4585db46b787176a46a44781f398600506df8ec7b62acb48442e76e267bc25ba6a6f141cebd12b52642bbef486a89a2f19dfa131add7a259dd2fd07c46b4dce8e4fdfeb7b9e82bfef571119931eddabdf19b40ea9572d08b0b040ab0101ae0ad61f7ed0c80abb6d77fbafd51491f6b82915810282010010f166d786b092660dedee716812a464225867c43bddcbf3b3deb261ed449f6a802f9573603d2cc732e7b99267f58f7fb2a5acf44cad666a6ce28c9f59826d74faed824dc6018e8e3621f5a91e0c1f66e4be5eec7c8bdc2ea6bd5fcb13dffeb4732e6b55bbf68bfdcfc8ef18cd2e2d5895a4ca7579192783655a4181a693dfc767ed2bac3c33e6186ff52796c12aa4fed3392fb52c52a0b2de77d2bd7cf35fe7e4281e00b08329302e90623c44a253c95cbfe3117a540a53bbf49d783f134dddb743d6af797d6d2aab977b5d531f2901a839cb21cffa8a49fa2402aea29efefc8dc8278ff04690949239ee21d94b645836f0e48f052f5e8aff55a630327e1f7b", 4750);
+    var r4_cert = hex_decode("3082052930820311a00302010202145580e2a2a5c1f59acf2d178928de6c0328376e79300d06092a864886f70d01010b0500302e312c302a06035504030c23536967696c2041757468656e7469636f64652054657374206462205253412d34303936301e170d3236313231303139333434385a170d3436313230353139333434385a302e312c302a06035504030c23536967696c2041757468656e7469636f64652054657374206462205253412d3430393630820222300d06092a864886f70d01010105000382020f003082020a0282020100ddb12e25122aef28fe049d8f024f6dbaa8cc4c7f20da70bfce5a614a131be776ede76e72274b3667e5ec123715fd28f6e7776bd44f977e8b7da24039f88abaa58f0e6ae6cde81152c1651f32f24c838bd82125802c7dd1e1f999cd9d3ec093164ba1d83e29ef7d1edee2f77208db24cf6e8aee593ba15c19b53df154893b23e85322f37dc96e57774e78888448933eb81df685110554e19aad63bad23b488bfe4fb23702d98e19cfe0a18034228fac0e14888f5e11e3ef0cfdd4b0ab5a1abdb003ccdc8e7c59573e34b620c95c4194c823620da677eb3acd3d2e2c6feed16af56ecfde8abfc6540fa780f391f1baacdafc118c608aa9a3725a00ec5d0f7ed6258227269ca6d28fbde04ee4a1a364d2b1a7616d4987c08ab8902f38653605ad92ab4962c7174f59ce5924f1f3526e72c5fdd37ae7248c2cfdbc628043454cb2253a6c8054659d5d659dac636b56cd9148114eb351dc112768a977b0d6fb9b71338fe9c70494db3faeacb56c363d0ed94f4e6bc777f19ac74d2afd2283e4552f156ac89bfd6431c00ab115279936bfb7e356381aac24eb3e735ba2cda6c6e3247d863978782d0716d60e5ffe8394a23f67d7fed98d8cb282be67a66c62567900a9155ec901e0dc8821e8d5eedfd0ff16661d35bcf846b002c1932df63d46dc89c350b3ecae8fba7ca7c0b172928f18dbea6726aa6b9378575f04d815c43a3a25610203010001a33f303d301d0603551d0e04160414143f7cf918d045ca1765e3acb275c5f77da289fd300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300d06092a864886f70d01010b0500038202010099e7aed76eac48207670d7ac19bb025f0473398b0ad85883e8476e281af3fcf31bcb2e81e682439fceeac1470a75f4ac4aa6060883929d4d3cf096a3a56c921e3196c34d7088790746e3e59cc753c7f4dfa96e511a9560a1b507f520296eda2eb88abffcac56d422c81adb889963f37250c8d8930df0cf57325b0a2c01a053145f008063effdc877baa7732c92ca5b1433546a6d20f114f28867776f6a12cabf914dce73c665d91c3545c3f2a8a54e13114aca18743fa55bd1044da94be2c2abc6870345fa4b5de02d1da89f7a6948432e46c8c469d791d46100b9f733df3dadf135f08ebdf874247779c200d2a982659152d32b1924a378781aa9ee406f971cd1b1eac35591e6351bfb490a16deaa645b003f12f58391fa428ce242acd79c6da76fd151d5bd00dca372ddabc762ccaa90686f233e9d6f403d8ec5679353a81f38dd4d8e09b2a0e67f0fcb865bc107d8051fc16aaccb48f19b6cbfabffbfd8f45fd7bde60e9206164c20b306b47043fc8c470d4d2482aab2f5cbf51caec69ddf1bf95df52cb6df547fd9bcf2bdd71d8b77d1924f3e63fc8d9b8c4a2d9f998fcf1499fa9f1d9f7f4b1f48945bfe24c42579f26f663c682c12099528292834023c251cc23f4da433ee647da3172112a7769423c1f6b4a8370d691b89884b71328d6801d539bacb8c745a873cadcc3f086b685b5edb36a78f0dd8cdda6d25262055", 2650);
+    var r4_cert_len = 2650 / 2;
+    var r4_key = alloc(2384);
+    assert_eq(rsa_privkey_from_der(r4_key_der, 4750 / 2, r4_key) >= 0, 1, "RSA-4096 key parses");
+    var r4_img = alloc(16384);
+    var r4_len = 0;
+    assert_eq(authenticode_pe_sign(&pe, 256, r4_key, r4_cert, r4_cert_len, r4_img, &r4_len), 0,
+      "RSA-4096 signs (512-byte signature)");
+    rsn = 0 - 1;
+    assert_eq(authenticode_pe_verify_ex(r4_img, r4_len, r4_cert, r4_cert_len, 0, &rsn), 1,
+      "RSA-4096 image verifies");
+    assert_eq(rsn, AC_VOK, "  reason AC_VOK");
+    var r4tab = _pe_rd32(r4_img, secdir);
+    var r4dw = _pe_rd32(r4_img, r4tab);
+    var r4c = x509_cert_alloc();
+    assert_eq(x509_parse(r4_cert, r4_cert_len, r4c), 1, "RSA-4096 cert parses");
+    var r4b = x509_cert_rsa_pubkey(r4c);
+    assert_eq(rsa_pkcs1v15_verify_sha256(r4b, load64(r4b + 528), r4b + 512, load64(r4b + 536),
+        dv_ptr(spc) + 2, dv_len(spc) - 2, r4_img + r4tab + r4dw - 512, 512), 1,
+      "the 512-byte signature is the SignerInfo's encryptedDigest, over the headerless content");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

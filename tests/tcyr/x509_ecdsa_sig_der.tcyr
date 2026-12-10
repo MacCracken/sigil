@@ -1,0 +1,158 @@
+# x509_ecdsa_sig_der.tcyr — a certificate's ECDSA signature is accepted in canonical DER only
+# (3.14.1, 2026-12-10 deep audit EC256-2).
+#
+# x509_parse_into decodes the r and s INTEGERs of every ECDSA certificate signature with
+# _ecdsa_der_int_w (src/ecdsa_p256.cyr). Through 3.14.0 that decoder tolerated a redundant
+# leading 0x00 and a negative (unpadded) encoding, so one certificate had several accepted
+# byte encodings — and several whole-certificate fingerprints — for the same signature (the
+# OpenSSL CVE-2014-8275 class). Here the test root's r gets a redundant 0x00 and the test leaf's
+# s loses the 0x00 its high bit needs, with every enclosing length fixed up; both must now be
+# refused, and the untouched certificates must still parse.
+#
+# Note: ECDSA's own s -> n - s malleability (no low-s rule in X.509) still gives a second valid
+# encoding of any certificate; identify certificates by SPKI pin or TBS hash, not by the hash
+# of the whole certificate.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+
+# ROOT_DER: 421 bytes, hex in 72-digit pieces (the fixture of tests/tcyr/x509.tcyr).
+fn _root_der(buf): i64 {
+    hex_decode_into("308201a130820148a003020102021438d027306f383dd1d498df28c0cab9abb6a2617330", 72, buf + 0);
+    hex_decode_into("0a06082a8648ce3d040302301d311b301906035504030c12536967696c20546573742052", 72, buf + 36);
+    hex_decode_into("6f6f74204341301e170d3236303532323030333730365a170d3336303531393030333730", 72, buf + 72);
+    hex_decode_into("365a301d311b301906035504030c12536967696c205465737420526f6f74204341305930", 72, buf + 108);
+    hex_decode_into("1306072a8648ce3d020106082a8648ce3d030107034200044d9f804c6dc263817b4ac3d5", 72, buf + 144);
+    hex_decode_into("a6f86be88ff2961103cee9ca304d6fcde5e37c7c3f5b953938324747f44e2bdd51d849ce", 72, buf + 180);
+    hex_decode_into("61ba7c7dcd8c5e63f687f6f65a3c0a9ea3663064301d0603551d0e04160414c97b20ae5b", 72, buf + 216);
+    hex_decode_into("a585c6752e0a9ba7200be5a658d768301f0603551d23041830168014c97b20ae5ba585c6", 72, buf + 252);
+    hex_decode_into("752e0a9ba7200be5a658d76830120603551d130101ff040830060101ff020101300e0603", 72, buf + 288);
+    hex_decode_into("551d0f0101ff040403020106300a06082a8648ce3d040302034700304402201f82729ebb", 72, buf + 324);
+    hex_decode_into("77cca9b15528a89c8580537784e71e1a5face3040de63d9578ac7d02206ec8546b67b2c3", 72, buf + 360);
+    hex_decode_into("448d038bd0d19f1c38845135f44b77ae75e163e95e1d17fe4a", 50, buf + 396);
+    return 421;
+}
+
+# LEAF_DER: 413 bytes, hex in 72-digit pieces (the fixture of tests/tcyr/x509.tcyr).
+fn _leaf_der(buf): i64 {
+    hex_decode_into("308201993082013fa00302010202143a4b051073c53e3a443145eb11485caef9f09adc30", 72, buf + 0);
+    hex_decode_into("0a06082a8648ce3d040302301d311b301906035504030c12536967696c20546573742052", 72, buf + 36);
+    hex_decode_into("6f6f74204341301e170d3236303532323030333730365a170d3237303532323030333730", 72, buf + 72);
+    hex_decode_into("365a301a3118301606035504030c0f536967696c2054657374204c656166305930130607", 72, buf + 108);
+    hex_decode_into("2a8648ce3d020106082a8648ce3d03010703420004665d76a0781a7263dab8c5d88d2f7d", 72, buf + 144);
+    hex_decode_into("2ed1028eaa116020b7602a71d9957a182f0513bbfdaca9bda7df5571dc08a24a6d974f71", 72, buf + 180);
+    hex_decode_into("962bfd7b979509a4c48044dbaca360305e300c0603551d130101ff04023000300e060355", 72, buf + 216);
+    hex_decode_into("1d0f0101ff040403020780301d0603551d0e04160414c0bd5bc3cf47d2b8869ab999263e", 72, buf + 252);
+    hex_decode_into("9b5aae0b7842301f0603551d23041830168014c97b20ae5ba585c6752e0a9ba7200be5a6", 72, buf + 288);
+    hex_decode_into("58d768300a06082a8648ce3d040302034800304502202ee70f3665b4dd8c6cb9aadea008", 72, buf + 324);
+    hex_decode_into("2dca0442c5304e72a08469248d5506e7bf45022100d0691fa7bcd1782f60d50346fc8a37", 72, buf + 360);
+    hex_decode_into("30a200298dcd28319eff454205e593e728", 34, buf + 396);
+    return 413;
+}
+
+# Copies der[0 .. sig_at) into out with the outer SEQUENCE's two-byte length (bytes 2..3)
+# adjusted by delta, then the signature BIT STRING built from r_hdr / s_hdr: each is the
+# INTEGER's header bytes (tag, length, and an optional 0x00 pad) as given, followed by the
+# 32 value bytes taken from the original. Returns the new length.
+fn _reencode(der, sig_at, r_at, s_at, out, delta, r_pad, s_pad): i64 {
+    memcpy(out, der, sig_at);
+    var outer = ((load8(der + 2) & 0xFF) << 8) | (load8(der + 3) & 0xFF);
+    outer = outer + delta;
+    store8(out + 2, (outer >> 8) & 0xFF);
+    store8(out + 3, outer & 0xFF);
+    var rl = 32 + r_pad;
+    var sl = 32 + s_pad;
+    var seq = 2 + rl + 2 + sl;
+    var p = sig_at;
+    store8(out + p, 0x03); store8(out + p + 1, seq + 3); store8(out + p + 2, 0x00);
+    store8(out + p + 3, 0x30); store8(out + p + 4, seq);
+    p = p + 5;
+    store8(out + p, 0x02); store8(out + p + 1, rl);
+    p = p + 2;
+    if (r_pad == 1) { store8(out + p, 0x00); p = p + 1; }
+    memcpy(out + p, der + r_at, 32);
+    p = p + 32;
+    store8(out + p, 0x02); store8(out + p + 1, sl);
+    p = p + 2;
+    if (s_pad == 1) { store8(out + p, 0x00); p = p + 1; }
+    memcpy(out + p, der + s_at, 32);
+    p = p + 32;
+    return p;
+}
+
+fn main() {
+    alloc_init();
+    var root = alloc(480);
+    var leaf = alloc(480);
+    var rlen = _root_der(root);
+    var llen = _leaf_der(leaf);
+    var out = alloc(480);
+
+    test_group("EC256-2 a certificate's ECDSA signature: canonical DER only");
+    assert_eq(rlen, 421, "root fixture decoded");
+    assert_eq(llen, 413, "leaf fixture decoded");
+    assert_eq(x509_parse(root, rlen, x509_cert_alloc()), 1, "root (canonical r, s) parses");
+    assert_eq(x509_parse(leaf, llen, x509_cert_alloc()), 1, "leaf (canonical r, s) parses");
+
+    # Root: BIT STRING at 348 = 03 47 00 30 44 | 02 20 r(32, high bit clear) | 02 20 s(32).
+    # The same layout rebuilt with no change must still parse (the helper is sound) ...
+    var n = _reencode(root, 348, 355, 389, out, 0, 0, 0);
+    assert_eq(n, 421, "root rebuilt unchanged: same length");
+    assert_eq(memeq(out, root, 421), 1, "root rebuilt unchanged: same bytes");
+    assert_eq(x509_parse(out, n, x509_cert_alloc()), 1, "root rebuilt unchanged parses");
+    # ... and with a redundant 0x00 in front of r it must not.
+    n = _reencode(root, 348, 355, 389, out, 1, 1, 0);
+    assert_eq(n, 422, "root with 02 21 00 r: one byte longer");
+    assert_eq(x509_parse(out, n, x509_cert_alloc()), 0,
+      "root with a redundant 0x00 before r is refused");
+
+    # Leaf: BIT STRING at 339 = 03 48 00 30 45 | 02 20 r(32) | 02 21 00 s(32, high bit set).
+    n = _reencode(leaf, 339, 346, 381, out, 0, 0, 1);
+    assert_eq(memeq(out, leaf, 413), 1, "leaf rebuilt unchanged: same bytes");
+    assert_eq(x509_parse(out, n, x509_cert_alloc()), 1, "leaf rebuilt unchanged parses");
+    # s without the 0x00 its high bit needs: a negative INTEGER.
+    n = _reencode(leaf, 339, 346, 381, out, 0 - 1, 0, 0);
+    assert_eq(n, 412, "leaf with 02 20 s: one byte shorter");
+    assert_eq(x509_parse(out, n, x509_cert_alloc()), 0,
+      "leaf with a negative s (pad dropped) is refused");
+    # r (high bit clear) with a redundant 0x00, s untouched.
+    n = _reencode(leaf, 339, 346, 381, out, 1, 1, 1);
+    assert_eq(x509_parse(out, n, x509_cert_alloc()), 0,
+      "leaf with a redundant 0x00 before r is refused");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

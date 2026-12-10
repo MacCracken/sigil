@@ -1,0 +1,845 @@
+# tpm_hardening.tcyr — the 3.14.1 TPM repairs (2026-12-10 deep audit, TPM-1 .. TPM-6).
+#
+#   TPM-1  tpm_seal handed the PCR selection to tpm2_create's -L (a policy FILE) and used the
+#          owner hierarchy as tpm2_create's parent, so no seal could ever succeed. It now builds
+#          a primary (tpm2_createprimary), a PolicyPCR digest (tpm2_createpolicy) and seals under
+#          both; unseal recreates the primary and loads the persisted pub/priv.
+#   TPM-2  tpm_pcr_selection's buffer assumed every index was 0-99 and nothing validated it:
+#          [100,200,300] or any negative index wrote past the block.
+#   TPM-3  a PCR missing from tpm2_pcrread's output read as an all-zero digest, which a zero
+#          baseline then "verified". It is an Err now, and every value is length- and
+#          hex-checked and lower-cased.
+#   TPM-4  every seal used the same four names in output_dir, so two seals aliased and
+#          concurrent seals could stage, seal or remove each other's plaintext. Each seal now
+#          works in its own new 0700 directory.
+#   TPM-5  tpm_get_random kept the hex of the random bytes in a never-wiped bump block, read a
+#          non-hex character as 0 and returned Ok on short output.
+#   TPM-6  no allocation in the TPM layer was checked.
+#
+# This host class (CI, dev laptops) has no tpm2-tools, and often no TPM a test may touch, so the
+# parsers and argv builders are tested directly, and the seal / unseal / PCR-read / random flows
+# run end to end against /bin/sh stand-ins for the tpm2 tools, written into this run's private
+# scratch directory and reached through the internal `_tpm_*_in(tool_dir, ...)` entry points.
+# The stand-ins refuse what the real tools would: tpm2_create refuses a parent that is not the
+# primary's context file, a -L that is not the policy tpm2_createpolicy wrote, and attributes
+# that let a password stand in for the policy; tpm2_unseal refuses once the simulated PCR state
+# no longer matches the policy. They prove the flow and the files, not the TPM.
+#
+# Real hardware: export SIGIL_TPM_HW_TEST=1 on a host with tpm2-tools and access to /dev/tpmrm0.
+# That group seals to PCR 16 (the debug PCR), unseals, extends PCR 16, expects the unseal to be
+# refused, and resets PCR 16 with tpm2_pcrreset. Skipped otherwise.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/tpm_core.cyr"
+include "src/tpm.cyr"
+include "tests/scratch.cyr"
+
+fn v1(a): i64 {
+    var v = vec_new();
+    vec_push(v, a);
+    return v;
+}
+
+fn v2(a, b): i64 {
+    var v = v1(a);
+    vec_push(v, b);
+    return v;
+}
+
+fn v3(a, b, c): i64 {
+    var v = v2(a, b);
+    vec_push(v, c);
+    return v;
+}
+
+fn cat2(a, b): i64 {
+    var al = strlen(a);
+    var bl = strlen(b);
+    var out = alloc(al + bl + 1);
+    memcpy(out, a, al);
+    memcpy(out + al, b, bl);
+    store8(out + al + bl, 0);
+    return out;
+}
+
+fn cat3(a, b, c): i64 { return cat2(cat2(a, b), c); }
+
+fn lowest_free_fd(): i64 {
+    var fd = file_open("/dev/null", O_RDONLY, 0);
+    file_close(fd);
+    return fd;
+}
+
+# Create `path` (never over an existing name) holding data[len], with `mode`. 0 or -errno.
+fn put_new(path, data, len, mode): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    if (fd < 0) { return fd; }
+    var w = agnosys_write_all(fd, data, len);
+    file_close(fd);
+    if (w < 0) { return w; }
+    return 0;
+}
+
+# Replace `path` with the C string `s` (0600).
+fn put(path, s): i64 {
+    xunlink(path);
+    return put_new(path, s, strlen(s), 384);
+}
+
+# A /bin/sh stand-in for a tpm2 tool, at <tdir><name>, mode 0700. Every stand-in logs its argv
+# to <tdir>log and parses each single-letter flag into $o_<letter> (-C x -> o_C=x).
+fn put_tool(tdir, name, body): i64 {
+    var src = cat3("#!/bin/sh\nPATH=/usr/bin:/bin\nd=${0%/*}\necho ", name, " \"$@\" >> \"$d/log\"\n");
+    src = cat2(src, "while [ $# -gt 0 ]; do case $1 in\n");
+    src = cat2(src, "  --policy-pcr) pp=1; shift;;\n  -?) eval \"o_${1#-}=\\$2\"; shift 2;;\n");
+    src = cat2(src, "  *) shift;;\nesac; done\n");
+    src = cat2(src, body);
+    return put_new(cat2(tdir, name), src, strlen(src), 448);
+}
+
+# Read up to 4095 bytes of `path` into a fresh NUL-terminated buffer; 0 if unreadable.
+fn slurp(path, out_len): i64 {
+    var buf = alloc(4096);
+    memset(buf, 0, 4096);
+    var n = file_read_all(path, buf, 4095);
+    if (n < 0) { store64(out_len, 0); return 0; }
+    store64(out_len, n);
+    return buf;
+}
+
+fn entries(dir): i64 { return vec_len(dir_list(str_from(dir))); }
+
+fn starts_with(s, p): i64 {
+    var pl = strlen(p);
+    if (strlen(s) < pl) { return 0; }
+    return memeq(s, p, pl);
+}
+
+fn all_byte(buf, n, b): i64 {
+    var ok = 1;
+    var i = 0;
+    while (i < n) {
+        if (load8(buf + i) != b) { ok = 0; }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn lower_str(s): i64 {
+    var n = strlen(s);
+    var o = alloc(n + 1);
+    var i = 0;
+    while (i < n) {
+        var c = load8(s + i);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        store8(o + i, c);
+        i = i + 1;
+    }
+    store8(o + n, 0);
+    return o;
+}
+
+# The Err kind of a Result pair, or -1 for Ok.
+fn err_kind(tag, v): i64 {
+    if (is_err_result(tag) == 0) { return 0 - 1; }
+    return syserr_kind(v);
+}
+
+# A tpm2_pcrread-shaped listing: "  sha256:\n    <i> : 0x<hex>\n..." for the given pairs.
+fn pcr_out2(bank_line, i0, h0, i1, h1): i64 {
+    var s = cat2("  ", bank_line);
+    s = cat2(s, "\n");
+    if (i0 >= 0) {
+        var b0[24];
+        memset(&b0, 0, 24);
+        fmt_int_buf(i0, &b0);
+        s = cat3(s, "    ", &b0);
+        s = cat3(s, " : 0x", h0);
+        s = cat2(s, "\n");
+    }
+    if (i1 >= 0) {
+        var b1[24];
+        memset(&b1, 0, 24);
+        fmt_int_buf(i1, &b1);
+        s = cat3(s, "    ", &b1);
+        s = cat3(s, " : 0x", h1);
+        s = cat2(s, "\n");
+    }
+    return s;
+}
+
+# Every `= alloc(` / `= fl_alloc(` in `path` is checked against 0 within the next two lines.
+# Returns the number of unchecked allocations (-1 if the file could not be read).
+fn unchecked_allocs(path): i64 {
+    var n = 0;
+    var buf = file_read_whole(path, &n);
+    if (buf == 0) { return 0 - 1; }
+    var bad = 0;
+    var ls = 0;
+    while (ls < n) {
+        var le = ls;
+        while (le < n && load8(buf + le) != 10) { le = le + 1; }
+        var p = ls;
+        while (p < le && (load8(buf + p) == 32 || load8(buf + p) == 9)) { p = p + 1; }
+        var is_comment = 0;
+        if (p < le && load8(buf + p) == 35) { is_comment = 1; }
+        var hit = 0 - 1;
+        var q = p;
+        while (is_comment == 0 && q + 8 <= le && hit < 0) {
+            if (memeq(buf + q, " = alloc(", 9) == 1 || memeq(buf + q, " = fl_alloc(", 12) == 1) { hit = q; }
+            q = q + 1;
+        }
+        if (hit >= 0) {
+            # the identifier just before " = "
+            var ne = hit;
+            var ns = ne;
+            while (ns > p && load8(buf + ns - 1) != 32) { ns = ns - 1; }
+            var want = alloc(ne - ns + 16);
+            memcpy(want, "if (", 4);
+            memcpy(want + 4, buf + ns, ne - ns);
+            memcpy(want + 4 + ne - ns, " == 0)", 6);
+            var wl = 4 + ne - ns + 6;
+            # search the next two lines
+            var found = 0;
+            var s2 = le + 1;
+            var lines = 0;
+            while (lines < 2 && s2 < n && found == 0) {
+                var e2 = s2;
+                while (e2 < n && load8(buf + e2) != 10) { e2 = e2 + 1; }
+                var k = s2;
+                while (k + wl <= e2 && found == 0) {
+                    if (memeq(buf + k, want, wl) == 1) { found = 1; }
+                    k = k + 1;
+                }
+                s2 = e2 + 1;
+                lines = lines + 1;
+            }
+            if (found == 0) {
+                bad = bad + 1;
+                print(buf + ls, le - ls);
+                println("  <- unchecked allocation");
+            }
+        }
+        ls = le + 1;
+    }
+    return bad;
+}
+
+var H0 = "3D458CFE55CC03EA1F443F1562BEEC8DF51C75E14A9FCF9A7234A13F198E7969";
+var H7 = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
+var Z64 = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn group_selection(): i64 {
+    test_group("TPM-2: PCR selection is validated and sized exactly");
+    assert_eq(tpm_pcr_selection(TPM_SHA256, v3(100, 200, 300)), 0,
+      "[100,200,300] is refused (wrote 19 bytes into a 17-byte block)");
+    assert_eq(tpm_pcr_selection(TPM_SHA256, v1(0 - 10)), 0, "[-10] is refused");
+    assert_eq(tpm_pcr_selection(TPM_SHA256, v1(24)), 0, "[24] is refused");
+    assert_eq(tpm_pcr_selection(TPM_SHA256, vec_new()), 0, "no index is refused");
+    var s = tpm_pcr_selection(TPM_SHA256, v3(0, 7, 23));
+    assert_eq(s != 0, 1, "[0,7,23] is accepted");
+    if (s != 0) { assert_eq(streq(s, "sha256:0,7,23"), 1, "and renders sha256:0,7,23"); }
+    var all = vec_new();
+    var i = 0;
+    while (i <= 23) { vec_push(all, i); i = i + 1; }
+    var sa = tpm_pcr_selection(TPM_SHA512, all);
+    assert_eq(streq(sa, "sha512:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23"), 1,
+      "all 24 indices render in full");
+
+    #ifndef CYRIUS_TARGET_WIN
+    var r_t, r_v = tpm_read_pcr_timeout(TPM_SHA256, v1(0 - 1), 1000);
+    assert_eq(err_kind(r_t, r_v), SIGIL_ERR_INVALID_ARGUMENT,
+      "tpm_read_pcr: -1 is invalid_argument, the tool is not run");
+    var r2_t, r2_v = tpm_read_pcr_timeout(TPM_SHA256, v2(7, 24), 1000);
+    assert_eq(err_kind(r2_t, r2_v), SIGIL_ERR_INVALID_ARGUMENT, "tpm_read_pcr: 24 is invalid_argument");
+    var e_t, e_v = tpm_extend_pcr(TPM_SHA256, 0 - 5, "00");
+    assert_eq(err_kind(e_t, e_v), SIGIL_ERR_INVALID_ARGUMENT, "tpm_extend_pcr: -5 is invalid_argument");
+    var s1_t, s1_v = tpm_seal(TPM_SHA256, v1(0 - 1), "secret", 6, scratch_dir());
+    assert_eq(err_kind(s1_t, s1_v), SIGIL_ERR_INVALID_ARGUMENT, "tpm_seal: [-1] is invalid_argument");
+    var s2_t, s2_v = tpm_seal(TPM_SHA256, v3(100, 200, 300), "secret", 6, scratch_dir());
+    assert_eq(err_kind(s2_t, s2_v), SIGIL_ERR_INVALID_ARGUMENT, "tpm_seal: [100,200,300] is invalid_argument");
+    var s3_t, s3_v = tpm_seal(TPM_SHA256, vec_new(), "secret", 6, scratch_dir());
+    assert_eq(err_kind(s3_t, s3_v), SIGIL_ERR_INVALID_ARGUMENT,
+      "tpm_seal: no PCR is invalid_argument (nothing to bind to)");
+    #endif
+    return 0;
+}
+
+fn group_stranger_files(): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    test_group("TPM-4: tpm_seal never touches fixed names in output_dir");
+    var sd = scratch_path("stranger");
+    assert_eq(xmkdir(sd, 448), 0, "a directory holding another seal's files");
+    put(cat2(sd, "/seal_input.bin"), "OTHER-CALLERS-PLAINTEXT");
+    put(cat2(sd, "/sealed.ctx"), "OTHER-CALLERS-CONTEXT");
+    var base = lowest_free_fd();
+    var r_t, r_v = tpm_seal(TPM_SHA256, v1(16), "secret", 6, sd);
+    var n = 0;
+    var a = slurp(cat2(sd, "/seal_input.bin"), &n);
+    assert_eq(n, 23, "another call's staged plaintext is not unlinked");
+    if (n == 23) { assert_eq(memeq(a, "OTHER-CALLERS-PLAINTEXT", 23), 1, "nor overwritten"); }
+    var c = slurp(cat2(sd, "/sealed.ctx"), &n);
+    assert_eq(n, 21, "another seal's sealed.ctx is untouched");
+    if (is_err_result(r_t) == 1) {
+        assert_eq(entries(sd), 2, "a failed seal leaves nothing behind in output_dir");
+    } else {
+        assert_eq(entries(sd), 3, "a seal adds exactly its own directory");
+    }
+    assert_eq(lowest_free_fd(), base, "and leaks no fd");
+    #endif
+    return 0;
+}
+
+fn group_parser(): i64 {
+    test_group("TPM-3: tpm2_pcrread output parser");
+    var ok_out = pcr_out2("sha256:", 0, H0, 7, H7);
+    var p_t, p_v = _tpm_parse_pcrread(ok_out, strlen(ok_out), TPM_SHA256, v2(0, 7));
+    assert_eq(is_err_result(p_t), 0, "a well-formed listing parses");
+    if (is_err_result(p_t) == 0) {
+        assert_eq(vec_len(p_v), 2, "one value per requested PCR");
+        var a = vec_get(p_v, 0);
+        var b = vec_get(p_v, 1);
+        assert_eq(tpm_pcr_value_index(a), 0, "first is PCR 0");
+        assert_eq(tpm_pcr_value_bank(a), TPM_SHA256, "in the sha256 bank");
+        assert_eq(streq(tpm_pcr_value_value(a), lower_str(H0)), 1, "its value, lower-cased");
+        assert_eq(tpm_pcr_value_index(b), 7, "second is PCR 7");
+        assert_eq(streq(tpm_pcr_value_value(b), lower_str(H7)), 1, "its value, lower-cased");
+    }
+    var miss = pcr_out2("sha256:", 0, H0, 0 - 1, 0);
+    var m_t, m_v = _tpm_parse_pcrread(miss, strlen(miss), TPM_SHA256, v2(0, 7));
+    assert_eq(is_err_result(m_t), 1, "a requested PCR missing from the output is Err (was a made-up zero digest)");
+    var short = pcr_out2("sha256:", 7, "A1B2C3", 0 - 1, 0);
+    var sh_t, sh_v = _tpm_parse_pcrread(short, strlen(short), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(sh_t), 1, "a value of the wrong length for its bank is Err");
+    var nonhex = pcr_out2("sha256:", 7, "G1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90", 0 - 1, 0);
+    var nh_t, nh_v = _tpm_parse_pcrread(nonhex, strlen(nonhex), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(nh_t), 1, "a non-hex value is Err");
+    var dup = pcr_out2("sha256:", 7, H7, 7, H0);
+    var d_t, d_v = _tpm_parse_pcrread(dup, strlen(dup), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(d_t), 1, "a PCR listed twice is Err");
+    var nohdr = cat3("    7 : 0x", H7, "\n");
+    var nb_t, nb_v = _tpm_parse_pcrread(nohdr, strlen(nohdr), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(nb_t), 1, "a value outside any bank section is not taken");
+    var other = pcr_out2("sha1:", 7, "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4", 0 - 1, 0);
+    var o_t, o_v = _tpm_parse_pcrread(other, strlen(other), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(o_t), 1, "a value in another bank's section is not taken");
+    # A value of sha256's own length under another bank's header: only the header test can
+    # refuse this one (the sha1 row above is also refused by its 40-digit length).
+    var o384 = pcr_out2("sha384:", 7, H7, 0 - 1, 0);
+    var o3_t, o3_v = _tpm_parse_pcrread(o384, strlen(o384), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(o3_t), 1, "a 64-digit value under 'sha384:' is not taken for sha256");
+    var after = cat3(pcr_out2("sha256:", 7, H7, 0 - 1, 0), "  sha384:\n    7 : 0x", cat2(H0, "\n"));
+    var af_t, af_v = _tpm_parse_pcrread(after, strlen(after), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(af_t), 0, "sha256's section ends at the next bank's header");
+    if (is_err_result(af_t) == 0) {
+        assert_eq(streq(tpm_pcr_value_value(vec_get(af_v, 0)), lower_str(H7)), 1,
+          "and its own value is the one taken");
+    }
+    var before = cat3("  sha1:\n    7 : 0x", H0, cat2("\n", pcr_out2("sha256:", 7, H7, 0 - 1, 0)));
+    var bf_t, bf_v = _tpm_parse_pcrread(before, strlen(before), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(bf_t), 0, "a bank listed before sha256 is skipped");
+    if (is_err_result(bf_t) == 0) {
+        assert_eq(streq(tpm_pcr_value_value(vec_get(bf_v, 0)), lower_str(H7)), 1,
+          "and sha256's value is the one taken");
+    }
+    var two = cat3("  sha256:\n    10: 0x", H7, "\n");
+    var t_t, t_v = _tpm_parse_pcrread(two, strlen(two), TPM_SHA256, v1(10));
+    assert_eq(is_err_result(t_t), 0, "the two-digit form '10: 0x..' parses");
+    var t1_t, t1_v = _tpm_parse_pcrread(two, strlen(two), TPM_SHA256, v1(1));
+    assert_eq(is_err_result(t1_t), 1, "and is not read as PCR 1");
+    var crlf = cat3("  sha256:\r\n    7 : 0X", H7, "\r\n");
+    var c_t, c_v = _tpm_parse_pcrread(crlf, strlen(crlf), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(c_t), 0, "CRLF line ends and an upper-case 0X parse");
+    var noprefix = cat3("sha256:\n  7 : ", H7, "\n");
+    var np_t, np_v = _tpm_parse_pcrread(noprefix, strlen(noprefix), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(np_t), 0, "an unindented header and a value without 0x parse");
+    var oor_t, oor_v = _tpm_parse_pcrread(ok_out, strlen(ok_out), TPM_SHA256, v1(24));
+    assert_eq(err_kind(oor_t, oor_v), SIGIL_ERR_INVALID_ARGUMENT, "an index outside 0-23 is invalid_argument");
+    var bad7 = cat3(cat3("  sha256:\n    7 : 0x", H7, "\n"), "    7 0x", H0);
+    var b7_t, b7_v = _tpm_parse_pcrread(bad7, strlen(bad7), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(b7_t), 1, "a requested PCR's line without a colon is Err");
+    var trail = cat3("  sha256:\n    7 : 0x", H7, " junk\n");
+    var tj_t, tj_v = _tpm_parse_pcrread(trail, strlen(trail), TPM_SHA256, v1(7));
+    assert_eq(is_err_result(tj_t), 1, "trailing text after the value is Err");
+
+    test_group("TPM-3: baseline comparison");
+    if (is_err_result(p_t) == 0) {
+        var exp = vec_new();
+        vec_push(exp, tpm_pcr_value_new(0, TPM_SHA256, H0));
+        vec_push(exp, tpm_pcr_value_new(7, TPM_SHA256, lower_str(H7)));
+        assert_eq(_tpm_measured_boot_compare(exp, p_v), 1, "an upper-case baseline matches tpm2_pcrread's digest");
+        var exp2 = vec_new();
+        vec_push(exp2, tpm_pcr_value_new(7, TPM_SHA256, Z64));
+        assert_eq(_tpm_measured_boot_compare(exp2, p_v), 0, "a different digest does not");
+        var exp3 = vec_new();
+        vec_push(exp3, tpm_pcr_value_new(16, TPM_SHA256, Z64));
+        assert_eq(_tpm_measured_boot_compare(exp3, p_v), 0, "a PCR that was not read does not");
+        var exp4 = vec_new();
+        vec_push(exp4, tpm_pcr_value_new(7, TPM_SHA256, "a1b2"));
+        assert_eq(_tpm_measured_boot_compare(exp4, p_v), 0, "a prefix of the digest does not");
+    }
+    return 0;
+}
+
+fn group_hex(): i64 {
+    test_group("TPM-5: exact, branch-free hex decode");
+    var out = alloc(256);
+    memset(out, 0x55, 256);
+    assert_eq(_tpm_hex_decode_exact("00ff10Ab", 8, out, 4), 0, "00ff10Ab decodes");
+    assert_eq(load8(out) == 0 && load8(out + 1) == 255 && load8(out + 2) == 16 && load8(out + 3) == 171, 1,
+      "to 00 ff 10 ab");
+    memset(out, 0x55, 256);
+    assert_eq(_tpm_hex_decode_exact("zz", 2, out, 1), 0 - 1, "'zz' is refused (was byte 0x00)");
+    assert_eq(load8(out), 0, "and the output is wiped");
+    memset(out, 0x55, 256);
+    assert_eq(_tpm_hex_decode_exact("0g", 2, out, 1), 0 - 1, "'0g' is refused");
+    assert_eq(_tpm_hex_decode_exact("00ff", 4, out, 3), 0 - 1, "short output is refused (was Ok(2))");
+    assert_eq(all_byte(out, 3, 0), 1, "and the output is wiped");
+    assert_eq(_tpm_hex_decode_exact("00ff1011", 8, out, 3), 0 - 1, "long output is refused");
+    var hx = "0123456789abcdef";
+    var HX = "0123456789ABCDEF";
+    var lo = alloc(513);
+    var up = alloc(513);
+    var i = 0;
+    while (i < 256) {
+        store8(lo + i * 2, load8(hx + (i >> 4)));
+        store8(lo + i * 2 + 1, load8(hx + (i & 15)));
+        store8(up + i * 2, load8(HX + (i >> 4)));
+        store8(up + i * 2 + 1, load8(HX + (i & 15)));
+        i = i + 1;
+    }
+    var rt = 1;
+    assert_eq(_tpm_hex_decode_exact(lo, 512, out, 256), 0, "all 256 byte values, lower case");
+    i = 0;
+    while (i < 256) { if (load8(out + i) != i) { rt = 0; } i = i + 1; }
+    assert_eq(_tpm_hex_decode_exact(up, 512, out, 256), 0, "all 256 byte values, upper case");
+    i = 0;
+    while (i < 256) { if (load8(out + i) != i) { rt = 0; } i = i + 1; }
+    assert_eq(rt, 1, "round-trip exactly");
+    # Every byte value, in the high and the low position, against the plain table.
+    var nib = 1;
+    var two = alloc(2);
+    var c = 0;
+    while (c < 256) {
+        var want = 256;
+        if (c >= 48 && c <= 57) { want = c - 48; }
+        if (c >= 97 && c <= 102) { want = c - 87; }
+        if (c >= 65 && c <= 70) { want = c - 55; }
+        store8(two, c);
+        store8(two + 1, 48);
+        var rh = _tpm_hex_decode_exact(two, 2, out, 1);
+        if (want == 256) {
+            if (rh != 0 - 1) { nib = 0; }
+        } else {
+            if (rh != 0 || load8(out) != want * 16) { nib = 0; }
+        }
+        store8(two, 48);
+        store8(two + 1, c);
+        var rl = _tpm_hex_decode_exact(two, 2, out, 1);
+        if (want == 256) {
+            if (rl != 0 - 1) { nib = 0; }
+        } else {
+            if (rl != 0 || load8(out) != want) { nib = 0; }
+        }
+        c = c + 1;
+    }
+    assert_eq(nib, 1, "every byte value decodes as the table says, in both positions");
+    return 0;
+}
+
+fn group_dirs(): i64 {
+    test_group("TPM-4: private per-call directory names");
+    var d = scratch_dir();
+    var n1 = _tpm_private_dir_name(d, "seal");
+    var n2 = _tpm_private_dir_name(d, "seal");
+    assert_eq(n1 != 0 && n2 != 0, 1, "named");
+    assert_eq(streq(n1, n2), 0, "two calls never share a directory");
+    var pre = cat2(d, "/sigil-seal-");
+    assert_eq(starts_with(n1, pre), 1, "<output_dir>/sigil-seal-<random>");
+    assert_eq(strlen(n1), strlen(pre) + 16, "with 16 hex characters of randomness");
+    return 0;
+}
+
+fn group_argv(): i64 {
+    test_group("TPM-1: the argv each tool is given");
+    var cr = _tpm_create_args("/t/tpm2_create", "/d/primary.ctx", "/d/pcr.policy", "/d/seal_input.bin",
+      "/d/sealed.pub", "/d/sealed.priv");
+    var ok_L = 0;
+    var ok_C = 0;
+    var ok_a = 0;
+    var i = 1;
+    while (i + 1 < vec_len(cr)) {
+        var k = vec_get(cr, i);
+        var v = vec_get(cr, i + 1);
+        if (streq(k, "-L") == 1 && streq(v, "/d/pcr.policy") == 1) { ok_L = 1; }
+        if (streq(k, "-C") == 1 && streq(v, "/d/primary.ctx") == 1) { ok_C = 1; }
+        if (streq(k, "-a") == 1 && streq(v, "fixedtpm|fixedparent|noda|adminwithpolicy") == 1) { ok_a = 1; }
+        i = i + 1;
+    }
+    assert_eq(streq(vec_get(cr, 0), "/t/tpm2_create"), 1, "tpm2_create: argv[0] is the tool");
+    assert_eq(ok_L, 1, "tpm2_create: -L is the policy FILE (was the selection string)");
+    assert_eq(ok_C, 1, "tpm2_create: -C is the primary's context (was the owner hierarchy)");
+    assert_eq(ok_a, 1, "tpm2_create: attributes carry no userwithauth");
+    var pol = _tpm_createpolicy_args("/t/tpm2_createpolicy", "sha256:0,7", "/d/pcr.policy");
+    assert_eq(streq(vec_get(pol, 1), "--policy-pcr"), 1, "tpm2_createpolicy --policy-pcr");
+    assert_eq(streq(vec_get(pol, 4), "-l") == 1 && streq(vec_get(pol, 5), "sha256:0,7") == 1, 1, "-l <selection>");
+    assert_eq(streq(vec_get(pol, 6), "-L") == 1 && streq(vec_get(pol, 7), "/d/pcr.policy") == 1, 1, "-L <policy file>");
+    var pr = _tpm_createprimary_args("/t/tpm2_createprimary", "/d/primary.ctx");
+    assert_eq(streq(vec_get(pr, 2), "o") == 1 && streq(vec_get(pr, 8), "/d/primary.ctx") == 1, 1,
+      "tpm2_createprimary -C o ... -c <ctx>");
+    var ld = _tpm_load_args("/t/tpm2_load", "/u/primary.ctx", "/d/sealed.pub", "/d/sealed.priv", "/u/sealed.ctx");
+    assert_eq(streq(vec_get(ld, 2), "/u/primary.ctx") == 1 && streq(vec_get(ld, 8), "/u/sealed.ctx") == 1, 1,
+      "tpm2_load -C <primary ctx> ... -c <object ctx>");
+    var un = _tpm_unseal_args("/t/tpm2_unseal", "/u/sealed.ctx", "pcr:sha256:0,7");
+    assert_eq(streq(vec_get(un, 2), "/u/sealed.ctx") == 1 && streq(vec_get(un, 4), "pcr:sha256:0,7") == 1, 1,
+      "tpm2_unseal -c <object ctx> -p pcr:<selection>");
+    return 0;
+}
+
+# The tpm2 stand-ins. tpm2_create refuses (as the TPM would) a parent that is not a primary's
+# context file, a -L that is not the policy tpm2_createpolicy wrote, and attributes that let an
+# empty password stand in for the policy; tpm2_unseal refuses once <tools>/pcrstate differs
+# from the state the policy was made under.
+fn write_tools(t): i64 {
+    var ok = 1;
+    ok = ok & (put_tool(t, "tpm2_probe", "exit 0\n") == 0);
+    var cp = "[ \"$o_C\" = o ] && [ -n \"$o_c\" ] || exit 3\nprintf PRIMARY > \"$o_c\"\n";
+    ok = ok & (put_tool(t, "tpm2_createprimary", cp) == 0);
+    var pol = cat2("[ \"$pp\" = 1 ] && [ -n \"$o_l\" ] && [ -n \"$o_L\" ] || exit 3\n",
+      "printf 'POLICY:%s:%s' \"$o_l\" \"$(cat \"$d/pcrstate\")\" > \"$o_L\"\n");
+    ok = ok & (put_tool(t, "tpm2_createpolicy", pol) == 0);
+    var cr = "[ -f \"$d/fail_create\" ] && exit 1\n";
+    cr = cat2(cr, "[ \"$(cat \"$o_C\" 2>/dev/null)\" = PRIMARY ] || exit 3\n");
+    cr = cat2(cr, "case \"$(cat \"$o_L\" 2>/dev/null)\" in POLICY:*) ;; *) exit 4;; esac\n");
+    cr = cat2(cr, "case \"$o_a\" in ''|*userwithauth*) exit 6;; esac\n");
+    cr = cat2(cr, "stat -c %a \"${o_i%/*}\" \"$o_i\" > \"$d/modes\" 2>/dev/null\n");
+    # Any fd of this process open on the staged plaintext (Linux /proc): sigil's own, inherited.
+    cr = cat2(cr, "[ -d /proc/$$/fd ] && for f in /proc/$$/fd/*; do\n");
+    cr = cat2(cr, "  [ \"$f\" -ef \"$o_i\" ] && : > \"$d/inherited\"\ndone\n");
+    cr = cat2(cr, "ln -f \"$o_i\" \"$d/staged_link\" || exit 5\n");
+    cr = cat2(cr, "cat \"$o_L\" > \"$o_u\" && cat \"$o_i\" > \"$o_r\"\n");
+    ok = ok & (put_tool(t, "tpm2_create", cr) == 0);
+    var ld = cat2("[ \"$(cat \"$o_C\" 2>/dev/null)\" = PRIMARY ] || exit 3\n",
+      "{ cat \"$o_u\" && echo && cat \"$o_r\"; } > \"$o_c\" || exit 4\n");
+    ok = ok & (put_tool(t, "tpm2_load", ld) == 0);
+    var un = cat2("[ \"$(head -n 1 \"$o_c\")\" = \"POLICY:${o_p#pcr:}:$(cat \"$d/pcrstate\")\" ] || exit 1\n",
+      "tail -n +2 \"$o_c\"\n");
+    ok = ok & (put_tool(t, "tpm2_unseal", un) == 0);
+    ok = ok & (put_tool(t, "tpm2_pcrread", "cat \"$d/pcrread.out\"\n") == 0);
+    var gr = "cat \"$d/getrandom.out\"\n[ -f \"$d/fail_random\" ] && exit 1\nexit 0\n";
+    ok = ok & (put_tool(t, "tpm2_getrandom", gr) == 0);
+    return ok;
+}
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion), so the region
+# hex_left_in_stack scans is mapped and holds nothing from earlier calls. Returns 0.
+fn pad_stack(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { pad_stack(lv - 1); }
+    return 0;
+}
+
+# Draws `count` bytes through the stand-in tpm2_getrandom, whose output repeats
+# "5ca1ab1edeadbeef", then counts the 8-byte words of the 64 KB of dead stack below this frame
+# that still read "5ca1ab1e": captured hex the call did not wipe. Each word is matched as two
+# 4-byte halves, so no slot holding the needle itself (a constant, a spilled temporary) can
+# match. Returns the count, or -1 - count when the call was an Err.
+fn hex_left_in_stack(t, rb, count): i64 {
+    var ref[8];
+    pad_stack(5);
+    var g_t, g = _tpm_get_random_in(t, rb, count);
+    var c = 0;
+    var i = 8;
+    while (i <= 65536) {
+        if (load32(&ref - i) == 0x31616335) {
+            if (load32(&ref - i + 4) == 0x65316261) { c = c + 1; }
+        }
+        i = i + 8;
+    }
+    if (is_err_result(g_t) == 1) { return 0 - 1 - c; }
+    return c;
+}
+
+fn group_flows(): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var tdir = scratch_path("tools");
+    assert_eq(xmkdir(tdir, 448), 0, "a directory for the tpm2 stand-ins");
+    var t = cat2(tdir, "/");
+    assert_eq(write_tools(t), 1, "the stand-ins are written");
+    var pr_t, pr_v = agnosys_run_checked(v1(cat2(t, "tpm2_probe")), "probe");
+    if (is_err_result(pr_t) == 1) {
+        println("  SKIP: the scratch directory does not allow exec; the stand-in flows cannot run");
+        return 0;
+    }
+    put(cat2(t, "pcrstate"), "A");
+
+    test_group("TPM-1/4: seal and unseal through the stand-ins");
+    var sd = scratch_path("seals");
+    assert_eq(xmkdir(sd, 448), 0, "an output_dir");
+    var base = lowest_free_fd();
+    var sec1 = "s3cret-key-0123456789";
+    var l1 = strlen(sec1);
+    var h1_t, h1 = _tpm_seal_in(t, TPM_SHA256, v1(16), sec1, l1, sd);
+    assert_eq(is_err_result(h1_t), 0, "seal is Ok (primary -> PolicyPCR -> create under both)");
+    if (is_err_result(h1_t) == 1) { return 0; }
+    var d1 = tpm_sealed_dir(h1);
+    assert_eq(starts_with(d1, cat2(sd, "/sigil-seal-")), 1, "in a private directory of its own");
+    assert_eq(streq(tpm_sealed_context(h1), d1), 1, "which the handle names as its context");
+    assert_eq(streq(tpm_sealed_pcr_sel(h1), "sha256:16"), 1, "bound to sha256:16");
+    assert_eq(entries(d1), 2, "only sealed.pub and sealed.priv remain");
+    assert_eq(file_exists(cat2(d1, "/sealed.pub")) & file_exists(cat2(d1, "/sealed.priv")), 1,
+      "both present");
+    var n = 0;
+    var st = slurp(cat2(t, "staged_link"), &n);
+    assert_eq(n, l1, "the staged plaintext's inode still holds data_len bytes");
+    assert_eq(all_byte(st, n, 0), 1, "all overwritten with zeros before the unlink");
+    #ifdef CYRIUS_TARGET_LINUX
+    var mo = slurp(cat2(t, "modes"), &n);
+    assert_eq(streq(mo, "700\n600\n"), 1, "the seal directory is 0700, the staged plaintext 0600");
+    assert_eq(file_exists(cat2(t, "inherited")), 0,
+      "tpm2_create inherits no fd to the staged plaintext (O_CLOEXEC)");
+    #endif
+
+    var sec2 = "a-different-secret";
+    var l2 = strlen(sec2);
+    var h2_t, h2 = _tpm_seal_in(t, TPM_SHA256, v1(16), sec2, l2, sd);
+    assert_eq(is_err_result(h2_t), 0, "a second seal to the same output_dir is Ok");
+    assert_eq(streq(tpm_sealed_dir(h2), d1), 0, "in a directory of its own");
+
+    var ub = alloc(256);
+    memset(ub, 0, 256);
+    var u1_t, u1 = _tpm_unseal_in(t, h1, ub, 255);
+    assert_eq(is_err_result(u1_t), 0, "unseal of the first handle is Ok");
+    assert_eq(u1 == l1 && memeq(ub, sec1, l1) == 1, 1, "and returns the FIRST secret (the handles no longer alias)");
+    memset(ub, 0, 256);
+    var u2_t, u2 = _tpm_unseal_in(t, h2, ub, 255);
+    assert_eq(u2 == l2 && memeq(ub, sec2, l2) == 1, 1, "the second handle returns the second secret");
+    assert_eq(entries(d1), 2, "unseal's transient contexts are removed");
+
+    put(cat2(t, "pcrstate"), "B");    # PCR 16 extended
+    memset(ub, 0x55, 256);
+    var u3_t, u3 = _tpm_unseal_in(t, h1, ub, 255);
+    assert_eq(is_err_result(u3_t), 1, "after the PCR changes, unseal is refused");
+    assert_eq(all_byte(ub, 255, 0), 1, "and the output buffer is wiped");
+    assert_eq(entries(d1), 2, "and leaves nothing behind");
+
+    # A legacy handle (a context the caller made) still unseals through tpm2_unseal -c.
+    var lctx = cat2(t, "legacy.ctx");
+    put(lctx, "POLICY:sha256:16:B\nlegacy-secret");
+    var lh = tpm_sealed_new(lctx, "sha256:16");
+    assert_eq(tpm_sealed_dir(lh), 0, "tpm_sealed_new makes a legacy handle");
+    memset(ub, 0, 256);
+    var u4_t, u4 = _tpm_unseal_in(t, lh, ub, 255);
+    assert_eq(u4 == 13 && memeq(ub, "legacy-secret", 13) == 1, 1, "which unseals from its context");
+
+    var before = entries(sd);
+    put(cat2(t, "fail_create"), "1");
+    var f_t, f_v = _tpm_seal_in(t, TPM_SHA256, v1(16), sec1, l1, sd);
+    xunlink(cat2(t, "fail_create"));
+    assert_eq(is_err_result(f_t), 1, "a failing tpm2_create is Err");
+    assert_eq(entries(sd), before, "and its directory is removed");
+
+    var f2_t, f2_v = _tpm_seal_in(t, TPM_SHA256, v1(16), 1, l1, sd);
+    assert_eq(is_err_result(f2_t), 1, "a staging write that fails (unreadable source) is Err");
+    assert_eq(entries(sd), before, "and its directory is removed");
+
+    # A refused allocation after the directory exists: the directory is still removed.
+    var cut = strlen(sd) + 35;    # the directory's name fits, the paths inside it do not
+    var i16 = v1(16);
+    ALLOC_MAX = cut;
+    var o_t, o_v = _tpm_seal_in(t, TPM_SHA256, i16, sec1, l1, sd);
+    ALLOC_MAX = 0x80000000;
+    assert_eq(is_err_result(o_t), 1, "a refused allocation mid-seal is Err");
+    if (is_err_result(o_t) == 1) { assert_eq(syserr_errno(o_v), ENOMEM, "ENOMEM"); }
+    assert_eq(entries(sd), before, "and the half-built directory is removed");
+    assert_eq(lowest_free_fd(), base, "no seal or unseal leaked an fd");
+
+    test_group("TPM-3: PCR read and measured boot through tpm2_pcrread");
+    put(cat2(t, "pcrread.out"), pcr_out2("sha256:", 0, H0, 7, H7));
+    var r_t, r_v = _tpm_read_pcr_in(t, TPM_SHA256, v2(0, 7), 5000);
+    assert_eq(is_err_result(r_t), 0, "a full listing reads Ok");
+    if (is_err_result(r_t) == 0) {
+        assert_eq(streq(tpm_pcr_value_value(vec_get(r_v, 1)), lower_str(H7)), 1, "PCR 7's digest, lower-cased");
+    }
+    var bl = vec_new();
+    vec_push(bl, tpm_pcr_value_new(0, TPM_SHA256, H0));
+    vec_push(bl, tpm_pcr_value_new(7, TPM_SHA256, H7));
+    var vb_t, vb = _tpm_verify_measured_boot_in(t, bl);
+    assert_eq(is_err_result(vb_t) == 0 && vb == 1, 1, "an upper-case baseline verifies");
+    var zb = vec_new();
+    vec_push(zb, tpm_pcr_value_new(7, TPM_SHA256, Z64));
+    put(cat2(t, "pcrread.out"), pcr_out2("sha256:", 0, H0, 0 - 1, 0));
+    var r2_t, r2_v = _tpm_read_pcr_in(t, TPM_SHA256, v2(0, 7), 5000);
+    assert_eq(is_err_result(r2_t), 1, "PCR 7 missing from the output: Err, not a zero digest");
+    var vz_t, vz = _tpm_verify_measured_boot_in(t, zb);
+    assert_eq(is_err_result(vz_t), 1, "and a zero baseline for it is Err, not Ok(1)");
+
+    test_group("TPM-5: random bytes through tpm2_getrandom");
+    var rb = alloc(64);
+    var hex32 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    put(cat2(t, "getrandom.out"), cat2(hex32, "\n"));
+    var g_t, g = _tpm_get_random_in(t, rb, 32);
+    var seq = 1;
+    var i = 0;
+    while (i < 32) { if (load8(rb + i) != i) { seq = 0; } i = i + 1; }
+    assert_eq(is_err_result(g_t) == 0 && g == 32 && seq == 1, 1, "64 hex characters decode to 32 bytes");
+    put(cat2(t, "getrandom.out"), "zz0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    memset(rb, 0x55, 64);
+    var g2_t, g2 = _tpm_get_random_in(t, rb, 32);
+    assert_eq(is_err_result(g2_t), 1, "a non-hex character is Err (was a zero nibble)");
+    assert_eq(all_byte(rb, 32, 0), 1, "and the output is wiped");
+    put(cat2(t, "getrandom.out"), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e");
+    var g3_t, g3 = _tpm_get_random_in(t, rb, 32);
+    assert_eq(is_err_result(g3_t), 1, "31 bytes for 32 is Err (was Ok(31))");
+    put(cat2(t, "getrandom.out"), cat2(hex32, "2021"));
+    var g4_t, g4 = _tpm_get_random_in(t, rb, 32);
+    assert_eq(is_err_result(g4_t), 1, "33 bytes for 32 is Err");
+
+    # The captured hex is wiped from the stack on every return: after each call the dead
+    # stack below the caller holds no copy of the tool's output.
+    var pat = alloc(2049);
+    var pi = 0;
+    while (pi < 128) { memcpy(pat + pi * 16, "5ca1ab1edeadbeef", 16); pi = pi + 1; }
+    store8(pat + 2048, 0);
+    put(cat2(t, "getrandom.out"), pat);
+    var rk = alloc(1024);
+    var left = hex_left_in_stack(t, rk, 1024);
+    assert_eq(left, 0, "Ok: the 2048 hex digits are wiped from the stack");
+    assert_eq(load8(rk) == 0x5c && load8(rk + 3) == 0x1e && load8(rk + 1023) == 0xef, 1,
+      "(and decoded: 5c a1 ab 1e de ad be ef ...)");
+    put(cat2(t, "fail_random"), "1");
+    memset(rk, 0x55, 1024);
+    var left2 = hex_left_in_stack(t, rk, 1024);
+    xunlink(cat2(t, "fail_random"));
+    assert_eq(left2, 0 - 1, "a tool that prints and then fails is Err, its output wiped from the stack");
+    assert_eq(all_byte(rk, 1024, 0), 1, "and the caller's buffer is zeroed");
+    put(cat2(t, "getrandom.out"), cat2("zz", pat + 2));
+    var left3 = hex_left_in_stack(t, rk, 1024);
+    assert_eq(left3, 0 - 1, "a non-hex digit: Err, the output wiped from the stack");
+    #endif
+    #endif
+    return 0;
+}
+
+fn group_oom(): i64 {
+    test_group("TPM-6: refused allocations are Err / 0, never a store through 0");
+    var sel_v = v1(7);
+    var out = pcr_out2("sha256:", 7, H7, 0 - 1, 0);
+    var outl = strlen(out);
+    var rbuf = alloc(16);
+    ALLOC_MAX = 1;
+    var s = tpm_pcr_selection(TPM_SHA256, sel_v);
+    var pv = tpm_pcr_value_new(7, TPM_SHA256, H7);
+    var sh = tpm_sealed_new("ctx", "sha256:7");
+    var p_t, p_v = _tpm_parse_pcrread(out, outl, TPM_SHA256, sel_v);
+    ALLOC_MAX = 0x80000000;
+    assert_eq(s, 0, "tpm_pcr_selection is 0");
+    assert_eq(pv, 0, "tpm_pcr_value_new is 0");
+    assert_eq(sh, 0, "tpm_sealed_new is 0");
+    assert_eq(is_err_result(p_t), 1, "the pcrread parser is Err");
+    assert_eq(syserr_errno(p_v), ENOMEM, "parser: ENOMEM (a packed error: building it allocates nothing)");
+    # Windows refuses these before any allocation, with an error that is itself allocated.
+    #ifndef CYRIUS_TARGET_WIN
+    ALLOC_MAX = 1;
+    var r_t, r_v = tpm_read_pcr_timeout(TPM_SHA256, sel_v, 1000);
+    var se_t, se_v = tpm_seal(TPM_SHA256, sel_v, "secret", 6, scratch_dir());
+    var g_t, g_v = tpm_get_random(rbuf, 16);
+    ALLOC_MAX = 0x80000000;
+    assert_eq(is_err_result(r_t), 1, "tpm_read_pcr is Err");
+    assert_eq(is_err_result(se_t), 1, "tpm_seal is Err");
+    assert_eq(is_err_result(g_t), 1, "tpm_get_random is Err");
+    assert_eq(syserr_errno(r_v), ENOMEM, "tpm_read_pcr: ENOMEM");
+    assert_eq(syserr_errno(se_v), ENOMEM, "tpm_seal: ENOMEM");
+    assert_eq(syserr_errno(g_v), ENOMEM, "tpm_get_random: ENOMEM");
+    #endif
+    assert_eq(unchecked_allocs("src/tpm_core.cyr"), 0, "every alloc in tpm_core.cyr is checked");
+    assert_eq(unchecked_allocs("src/tpm.cyr"), 0, "every fl_alloc in tpm.cyr is checked");
+    return 0;
+}
+
+fn group_hardware(): i64 {
+    var on = getenv("SIGIL_TPM_HW_TEST");
+    if (on == 0 || streq(on, "1") == 0) {
+        println("  SKIP: real-TPM seal/unseal (SIGIL_TPM_HW_TEST=1 with tpm2-tools and /dev/tpmrm0 access)");
+        return 0;
+    }
+    test_group("TPM-1: real TPM (PCR 16)");
+    var sd = scratch_path("hw");
+    assert_eq(xmkdir(sd, 448), 0, "an output_dir");
+    var rs = vec_new();
+    vec_push(rs, "/usr/bin/tpm2_pcrreset");
+    vec_push(rs, "16");
+    var rs_t, rs_v = agnosys_run_checked(rs, "tpm2_pcrreset 16");
+    assert_eq(is_err_result(rs_t), 0, "PCR 16 reset to a known state");
+    var sec = "hardware-sealed-secret";
+    var sl = strlen(sec);
+    var h_t, h = tpm_seal(TPM_SHA256, v1(16), sec, sl, sd);
+    assert_eq(is_err_result(h_t), 0, "tpm_seal to PCR 16 is Ok");
+    if (is_err_result(h_t) == 1) { return 0; }
+    var ub = alloc(256);
+    memset(ub, 0, 256);
+    var u_t, u = tpm_unseal(h, ub, 255);
+    assert_eq(is_err_result(u_t) == 0 && u == sl && memeq(ub, sec, sl) == 1, 1, "tpm_unseal returns the secret");
+    var x_t, x_v = tpm_extend_pcr(TPM_SHA256, 16, H0);
+    assert_eq(is_err_result(x_t), 0, "PCR 16 extended");
+    var u2_t, u2 = tpm_unseal(h, ub, 255);
+    assert_eq(is_err_result(u2_t), 1, "after the extend, tpm_unseal is refused");
+    var rs2_t, rs2_v = agnosys_run_checked(rs, "tpm2_pcrreset 16");
+    assert_eq(is_err_result(rs2_t), 0, "PCR 16 reset again");
+    memset(ub, 0, 256);
+    var u3_t, u3 = tpm_unseal(h, ub, 255);
+    assert_eq(is_err_result(u3_t) == 0 && u3 == sl && memeq(ub, sec, sl) == 1, 1,
+      "back in the sealed state, tpm_unseal returns the secret again");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("tpm_hardening") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    group_selection();
+    group_parser();
+    group_hex();
+    group_dirs();
+    group_argv();
+    group_stranger_files();
+    group_flows();
+    group_oom();
+    group_hardware();
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

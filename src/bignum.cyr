@@ -13,21 +13,23 @@
 #
 # SCOPE / THREADING / TIMING
 # --------------------------
-# This is the engine for RSA. RSA *verification* (the first consumer)
-# operates entirely on PUBLIC data -- signature, public modulus n,
-# public exponent e -- so:
-#   * no constant-time requirement (data-dependent branches in the
-#     reduction loop are fine; there is no secret to leak). RSA *sign*
-#     shipped in 3.6.4 — it uses blinding + a constant-time ladder
-#     (`bn_mont_modexp`); do NOT reuse this non-CT `bn_modexp` for
-#     secret exponents.
-#   * not on the parallel batch-verify path (that is Ed25519). The
-#     working buffers WERE plain static function-scope scratch, then
-#     3.9.7 banked them across `cbank()` lanes for race-freedom. **As of
-#     3.12.9 they are ordinary stack locals and the engine holds no
-#     shared mutable state at all** — see the banking note below. The
-#     secret-exponent mont/inv residues are wiped per CALL, in the frame
-#     that produced them (quirk #9), not per lane.
+# This is the engine for RSA, on two kinds of data:
+#   * PUBLIC (verification: signature, modulus n, exponent e). `bn_mod`,
+#     `bn_cmp`, `bn_bitlen`, `bn_modexp` and `bn_modinv` branch on their
+#     operands and are for public values only (bn_modinv: see its note).
+#   * SECRET (signing: the primes p and q, d / dP / dQ / qInv, the blinding
+#     factor r and everything derived from them). The Montgomery layer
+#     (`_bn_mont_mul` .. `_bn_mont_ladder`, `bn_mont_modexp`), `bn_mul`,
+#     `bn_add_assign` and `bn_sub_assign` are constant-time since 3.14.1 (the
+#     W2 item; audit RSA-1 / RSA-2): see "THE CONSTANT-TIME CONTRACT" below.
+#     Before 3.14.1 the signer's blinding was the only defence, and the R^2
+#     set-up and the reductions by p and q ran on `bn_mod`, whose branch trace
+#     gives the divisor back.
+# Every working buffer is a function-scope stack local (per call, per thread;
+# the banked `cbank()` scratch this module carried until 3.12.9 is gone, and
+# 3.14.0 removed the lanes). No bignum path shares mutable state between
+# threads. Secret residue is wiped by the function that produced it, or by the
+# RSA sign entry points' stack burn (see ZEROISATION below).
 #
 # Correctness is the bar for this schoolbook engine; the Montgomery pass
 # shipped in 3.6.6 (`bn_mont_modexp`) and carries the live RSA verify +
@@ -41,46 +43,19 @@
 # below stand). Roadmap "bn_modexp dead-code" item: resolved → keep.
 
 # Max width: 128 limbs = 8192 bits (RSA-8192 VERIFY, 3.14.0: agnosai's 2026-11-05 issue; 64 /
-# RSA-4096 before). The public-exponent path (`bn_mont_modexp_pub`, `_bn_mont_mul`, `bn_mod`) is
-# sized for it; the secret-exponent ladder `bn_mont_modexp` and the RSA signer stay at 64 limbs
+# RSA-4096 before). Every routine here is sized for it; the RSA signer stays at 64 limbs
 # (rsa.cyr's key struct holds RSA-4096). Products are 2x the limbs; the reduction's running
 # remainder needs 1 extra limb. Loops run over the caller's `limbs`, so a smaller key costs the
 # same as before.
-var BN_MAX_LIMBS = 128;
+const BN_MAX_LIMBS = 128;
 
-# ⛔ 3.12.9: THE BIGNUM ENGINE HOLDS NO BANKED SCRATCH ANY MORE.
-#
-# Every working buffer in this module is now a function-scope stack local,
-# so no bignum path shares mutable state between threads and none carries
-# the 63-lifetime-thread `cbank()` ceiling. Deleted here: `_bn_modrem` /
-# `_bn_modn1` (dead since 3.12.5 localised `bn_mod`), `_bn_exp_result` /
-# `_bn_exp_prod` / `_bn_exp_base` (→ `bn_modexp`), `_bn_m64` (→ `bn_mul`;
-# `_bn_mont_mul` got its own at 3.12.4), `_bn_mont_t` / `_r2` / `_r2src` /
-# `_base` / `_res` / `_tmp` / `_one` (→ `bn_mont_modexp`), and `_bn_inv_u`
-# / `_v` / `_x1` / `_x2` (→ `bn_modinv`). **4,751,360 B of .bss removed.**
-#
-# ⚠ That figure is 8x the declared sizes, and it is not a typo: a MODULE-LEVEL
-# `var X[N]` allocates N *8-byte slots*, i.e. 8N bytes — unlike a function-local
-# `var X[N]`, which really is N bytes (CLAUDE.md quirk #3). Verified by probe
-# under cycc 6.5.21 (`var G[20000]` -> 160,000 B of static data). So every
-# banked global here cost 8x what its `# 512 * SIGIL_CRYPTO_BANKS` comment
-# implied, and the 17 declarations above summing to 593,920 declared units were
-# really 4,751,360 bytes.
-#
-# The banking existed for CLAUDE.md quirk #1 — "function-scope `var X[N]`
-# arrays are static globals" — which was true under cycc 6.0.52 and has
-# been FALSE since cyrius 6.3.15 routed array locals to per-thread stack
-# slots. Every buffer above is far inside the 122,880-byte per-fn budget,
-# and the compiler warns if one ever is not — since cyrius 6.6.5 the text is
-# `warning: array local over the per-fn frame budget gets STATIC storage`,
-# naming the declaration's file:line (it was a `note: oversized array local`
-# before). That warning is the only signal to trust here;
-# do not re-introduce a lane on the strength of the old quirk text.
-#
-# Secret residue is still wiped, but per CALL rather than per LANE:
-# `_bn_mont_scrub` (secret-exponent ladder) and `_bn_inv_scrub` (blinding
-# factor) zero the calling frame's own buffers before returning, which is
-# tighter than the old whole-lane memset and cannot reach a sibling.
+# A MODULE-LEVEL `var X[N]` allocates N 8-byte slots (8N bytes), unlike a
+# function-local `var X[N]`, which is N bytes (CLAUDE.md quirk #3) — verified
+# under cycc 6.5.21. This module has no module-level buffers; every array here
+# is a function local well inside the 122,880-byte per-fn frame budget. Past
+# that budget the compiler warns (`warning: array local over the per-fn frame
+# budget gets STATIC storage`, cyrius 6.6.5+) and the array becomes one buffer
+# shared by every call and thread: treat that warning as a hard stop.
 
 # ----------------------------------------------------------------
 # Basic limb ops (all take a `limbs` count; buffers are byte ptrs)
@@ -127,26 +102,23 @@ fn bn_cmp(a, b, limbs): i64 {
 }
 
 # a -= b (both `limbs` limbs); caller guarantees a >= b. Returns the
-# out-borrow (0 on a valid subtraction).
+# out-borrow (0 on a valid subtraction). Branch-free since 3.14.1: the borrow
+# is the full-subtractor majority form on the operands' top bits (the shape
+# src/ec_ct.cyr uses), so the loop runs the same instructions for any operands.
 fn bn_sub_assign(a, b, limbs): i64 {
-    var sbit = 1 << 63;
-    var borrow = 0;
+    var ones = 0 - 1;
+    var bw = 0;
     var i = 0;
     while (i < limbs) {
-        var av = load64(a + i * 8);
-        var bv = load64(b + i * 8);
-        if (borrow == 0) {
-            store64(a + i * 8, av - bv);
-            # borrow out iff av < bv (unsigned)
-            if ((av ^ sbit) < (bv ^ sbit)) { borrow = 1; } else { borrow = 0; }
-        } else {
-            store64(a + i * 8, av - bv - 1);
-            # borrow out iff av <= bv (unsigned), i.e. NOT (bv < av)
-            if ((bv ^ sbit) < (av ^ sbit)) { borrow = 0; } else { borrow = 1; }
-        }
+        var x = load64(a + i * 8);
+        var y = load64(b + i * 8);
+        var d = x - y - bw;
+        var nx = x ^ ones;
+        bw = ((nx & y) | ((nx | y) & d)) >> 63;
+        store64(a + i * 8, d);
         i = i + 1;
     }
-    return borrow;
+    return bw;
 }
 
 # a <<= 1 over `limbs` limbs; returns the bit shifted out of the top.
@@ -164,8 +136,9 @@ fn bn_shl1(a, limbs): i64 {
 }
 
 # a >>= 1 (logical) over `limbs` limbs; returns the bit shifted out of
-# the bottom. The 0x7FFF.. mask clears the sign bit that cyrius's
-# arithmetic `>>` would otherwise smear in.
+# the bottom. cyrius's `>>` is a LOGICAL shift (`shr`; (0-2) >> 63 == 1, probed
+# under 6.7.18), so the 0x7FFF.. mask is defensive only. The constant-time code
+# below relies on `x >> 63` being 0 or 1.
 fn bn_shr1(a, limbs): i64 {
     var carry = 0;                  # bit descending from the limb above
     var i = limbs - 1;
@@ -179,25 +152,22 @@ fn bn_shr1(a, limbs): i64 {
     return carry;
 }
 
-# a += b (both `limbs` limbs); returns the carry out.
+# a += b (both `limbs` limbs); returns the carry out. Branch-free since 3.14.1
+# (majority-form carry, as bn_sub_assign): the RSA signer's CRT recombination
+# adds secret values here.
 fn bn_add_assign(a, b, limbs): i64 {
-    var sbit = 1 << 63;
-    var carry = 0;
+    var ones = 0 - 1;
+    var c = 0;
     var i = 0;
     while (i < limbs) {
-        var av = load64(a + i * 8);
-        var bv = load64(b + i * 8);
-        var s1 = av + bv;
-        var c1 = 0;
-        if ((s1 ^ sbit) < (av ^ sbit)) { c1 = 1; }
-        var s2 = s1 + carry;
-        var c2 = 0;
-        if ((s2 ^ sbit) < (s1 ^ sbit)) { c2 = 1; }
-        store64(a + i * 8, s2);
-        carry = c1 + c2;
+        var x = load64(a + i * 8);
+        var y = load64(b + i * 8);
+        var t = x + y + c;
+        c = ((x & y) | ((x | y) & (t ^ ones))) >> 63;
+        store64(a + i * 8, t);
         i = i + 1;
     }
-    return carry;
+    return c;
 }
 
 # 1 if the `limbs`-limb value equals 1, else 0.
@@ -278,72 +248,54 @@ fn bn_to_be(bytes, blen, a, limbs): i64 {
 # ----------------------------------------------------------------
 
 # out (2*limbs) = a * b (each `limbs` limbs). Schoolbook; out is zeroed.
+# Constant-time since 3.14.1 (the RSA signer's CRT recombination multiplies the
+# secret q by h here): majority-form carries, and the row's final carry is
+# STORED into out[i + limbs] rather than propagated by a `while (carry != 0)`
+# loop. That limb is still zero when row i ends (row i - 1 wrote only up to
+# out[i - 1 + limbs]), and the carry fits one limb (a*b + prev + carry <=
+# 2^128 - 1), so the store is exactly the old propagation's result.
 fn bn_mul(out, a, b, limbs): i64 {
-    # 3.12.9: stack local, not a `cbank()` lane. Pure within-call scratch —
-    # `_nmul64` writes lo||hi and both are read before the next call, so
-    # nothing survives and nothing needed a lane. Matches `_bn_mont_mul`'s
-    # 3.12.4 localisation; see quirk #1's 6.3.15 revision.
+    # Stack local: `_nmul64` writes lo||hi and both are read before the next call.
     var m64buf[16];
     var m64 = &m64buf;
     bn_zero(out, 2 * limbs);
-    var sbit = 1 << 63;
+    var ones = 0 - 1;
     var i = 0;
     while (i < limbs) {
         var av = load64(a + i * 8);
         var carry = 0;
         var j = 0;
         while (j < limbs) {
-            var bv = load64(b + j * 8);
-            _nmul64(av, bv, m64, m64 + 8);
+            _nmul64(av, load64(b + j * 8), m64, m64 + 8);
             var lov = load64(m64);
-            var hiv = load64(m64 + 8);
             var prev = load64(out + (i + j) * 8);
-            # s1 = prev + lov
             var s1 = prev + lov;
-            var c1 = 0;
-            if ((s1 ^ sbit) < (prev ^ sbit)) { c1 = 1; }
-            # s2 = s1 + carry
+            var c1 = ((prev & lov) | ((prev | lov) & (s1 ^ ones))) >> 63;
             var s2 = s1 + carry;
-            var c2 = 0;
-            if ((s2 ^ sbit) < (s1 ^ sbit)) { c2 = 1; }
+            var c2 = ((s1 & carry) | ((s1 | carry) & (s2 ^ ones))) >> 63;
             store64(out + (i + j) * 8, s2);
-            carry = hiv + c1 + c2;
+            carry = load64(m64 + 8) + c1 + c2;
             j = j + 1;
         }
-        # propagate the final column carry upward
-        var k = i + limbs;
-        while (carry != 0) {
-            var prev = load64(out + k * 8);
-            var s = prev + carry;
-            var cc = 0;
-            if ((s ^ sbit) < (prev ^ sbit)) { cc = 1; }
-            store64(out + k * 8, s);
-            carry = cc;
-            k = k + 1;
-        }
+        store64(out + (i + limbs) * 8, carry);
         i = i + 1;
     }
+    store64(m64, 0);
+    store64(m64 + 8, 0);
     return 0;
 }
 
 # rem (m_limbs) = x (x_limbs) mod modulus (m_limbs), via binary long
-# division. NOT constant-time -- intended for public operands (RSA
-# verify). Running remainder uses m_limbs+1 limbs internally so the
-# pre-subtract shift can't overflow.
-# ⛔ 3.12.5: STACK LOCALS, not `cbank()` lanes — the last shared state on the public
-# verify path. `bn_mont_modexp_pub` calls this at the R^2 setup (`:661`/`:740`), so a
-# localised modexp still reached a banked lane here. Measured on the pinned-lane harness:
-# 3.12.3 verified 1 of 2,000 valid signatures, 3.12.4 (mont localised) 712, and this is
-# the remainder.
-#
-# ⚠ NOT a copy-paste of the other localisations. `bn_mod` is ALSO called on SECRET
-# operands by the CRT sign path (rsa.cyr:538/:539/:547), and rsa.cyr scrubbed the shared
-# lane on the sign return. Moving to stack locals would make that scrub a no-op on a dead
-# global and leave the secret residue live on the stack — so the buffers ZERO THEMSELVES
-# before returning (quirk #9 / ADR 0004 intent, applied per-call). That is strictly
-# better than the lane scrub: it wipes exactly this call's data instead of a whole lane,
-# and it cannot miss a lane a sibling is using. The now-dangling lane memsets in
-# rsa.cyr's `_rsa_scrub_sign_lanes` are deleted rather than left pointing at nothing.
+# division. NOT constant-time: PUBLIC operands only. Its branch trace is the
+# quotient bits of x / modulus, so with a secret divisor it gives the divisor
+# back (3.14.1 audit RSA-1 / RSA-2: through 3.14.0 the RSA signer ran it on the
+# primes p and q, and the R^2 set-up of both Montgomery ladders ran it too).
+# Since 3.14.1 nothing in sigil calls it on the sign or verify path: R^2 comes
+# from `_bn_mont_r2` and secret reductions from `_bn_mont_reduce` (Montgomery
+# products, constant-time). It stays as a public helper and as the independent
+# oracle tests/tcyr/bignum.tcyr checks the Montgomery code against.
+# Running remainder uses m_limbs+1 limbs internally so the pre-subtract shift
+# can't overflow. The two buffers are stack locals wiped before the return.
 fn bn_mod(rem, x, x_limbs, modulus, m_limbs): i64 {
     var modrembuf[1032];   # (BN_MAX_LIMBS + 1) limbs: an RSA-8192 modulus (520 until 3.14.0)
     var modn1buf[1032];
@@ -366,8 +318,7 @@ fn bn_mod(rem, x, x_limbs, modulus, m_limbs): i64 {
         i = i - 1;
     }
     bn_copy(rem, modrem, m_limbs);
-    # Self-scrub: this fn sees SECRET operands on the CRT sign path, and a stack local
-    # is not wiped by anything else. Plain stores, at the declared width.
+    # Hygiene: a caller's operand may still be sensitive even where its divisor is public.
     _sigil_wipe64(&modrembuf, 1032);
     _sigil_wipe64(&modn1buf, 1032);
     return 0;
@@ -426,36 +377,23 @@ fn bn_modexp(out, base, exp, exp_blen, modulus, limbs): i64 {
 }
 
 # ================================================================
-# Constant-time Montgomery modular exponentiation (3.6.3c)
+# Modular inverse (binary inversion, odd modulus) — VARIABLE-TIME
 # ================================================================
-# For the SECRET exponent (RSA sign): unlike `bn_modexp`, this does a
-# square AND a multiply every iteration over a FIXED bit count, with a
-# constant-time select instead of a branch on the exponent bit — so the
-# control flow and memory-access pattern do not depend on the secret.
-# (Residual: the per-multiply Montgomery final conditional subtract and
-# `bn_sub_assign`'s borrow chain are minor value-dependent timing paths;
-# RSA sign blinds the base so they don't correlate with the key.)
+# GECC Alg. 2.22 shape, kept fully reduced in [0, n) throughout. Its branch
+# trace (the halving counts and the direction of every subtraction) determines
+# its input, so it must never see a value that has to stay secret.
 #
-# CIOS Montgomery multiplication (Koc et al.). Modulus must be ODD
-# (true for RSA n and primes p, q). R = 2^(64*limbs).
-
-# The SECRET mont scratch (`_bn_mont_t` / `_r2` / `_r2src` / `_base` /
-# `_res` / `_tmp` / `_one`) used to live here as seven banked globals.
-# 3.12.9 moved them into `bn_mont_modexp`'s frame as stack locals, wiped
-# per call by `_bn_mont_scrub`; `_bn_mont_t` went into `_bn_mont_mul` at
-# 3.12.4. See the module header for why the banking is gone.
-
-# ================================================================
-# Modular inverse (binary inversion, odd modulus)
-# ================================================================
-# Used only for the ephemeral per-signature RSA blinding factor (r is
-# random, not the key), so this is NOT constant-time. GECC Alg. 2.22
-# shape, kept fully reduced in [0, n) throughout.
+# Its one production caller is the RSA signer's blinding (rsa.cyr
+# `_rsa_gen_blind`), and since 3.14.1 that caller hands it only the BLINDED
+# product t = r * b mod n, never r itself: b is a second fresh random factor that
+# reaches nothing but constant-time Montgomery products, so the trace gives back
+# t, which is uniformly random and says nothing about r (BoringSSL's
+# bn_mod_inverse_blinded). Through 3.14.0 it inverted r directly, on the grounds
+# that "r is random, not the key"; a trace that returns r undoes the blinding
+# (3.14.1 audit RSA-4).
 #
-# 3.12.9: the four working buffers (`_bn_inv_u` / `_v` / `_x1` / `_x2`)
-# are now stack locals inside `bn_modinv`, wiped per call by
-# `_bn_inv_scrub` instead of per lane from rsa.cyr. The residue
-# (r / r^-1 / gcd intermediates) is still zeroed on every return path.
+# The four working buffers are stack locals wiped before every return
+# (`_bn_inv_scrub`).
 
 # x = x/2 mod n (n odd): if x even, plain halve; else (x+n)/2 — x+n is
 # even and < 2n, so capture the add-carry into the top bit after the
@@ -473,7 +411,7 @@ fn _bn_halve_mod(x, n, limbs): i64 {
     return 0;
 }
 
-# a = (a - b) mod n, with a, b in [0, n).
+# a = (a - b) mod n, with a, b in [0, n). Variable-time (bn_modinv only).
 fn _bn_submod(a, b, n, limbs): i64 {
     if (bn_cmp(a, b, limbs) < 0) { bn_add_assign(a, n, limbs); }
     bn_sub_assign(a, b, limbs);
@@ -493,13 +431,9 @@ fn _bn_inv_scrub(u, v, x1, x2): i64 {
 }
 
 # rinv = r^-1 mod n  (n odd, gcd(r,n)=1). Returns 0 on success, -1 if r
-# is 0 or not invertible (iteration cap). NOT constant-time.
+# is 0 or not invertible (iteration cap). NOT constant-time: see above.
 fn bn_modinv(rinv, r, n, limbs): i64 {
     if (bn_is_zero(r, limbs) == 1) { return 0 - 1; }
-    # 3.12.9: stack locals, not `cbank()` lanes. These carry the ephemeral
-    # RSA blinding residue (r / r^-1 / gcd intermediates), so they are wiped
-    # before every return below — per-call, which is strictly tighter than
-    # the old whole-lane wipe in rsa.cyr's `_rsa_scrub_sign_lanes`.
     var ubuf[512];
     var vbuf[512];
     var x1buf[512];
@@ -550,8 +484,43 @@ fn bn_modinv(rinv, r, n, limbs): i64 {
     return 0;
 }
 
+# ================================================================
+# Montgomery arithmetic (3.6.3c; constant-time throughout since 3.14.1)
+# ================================================================
+# CIOS Montgomery multiplication (Koc, Acar, Kaliski 1996). The modulus must
+# be ODD (RSA n and the primes p, q are). R = 2^(64*limbs).
+#
+# THE CONSTANT-TIME CONTRACT (`_bn_mont_mul` through `_bn_mont_ladder`)
+# The RSA signer hands this layer secret operands: the primes p and q as
+# moduli, the private exponents d / dP / dQ, the blinding factor r, and every
+# residue derived from them. So, as in src/ec_ct.cyr:
+#   - no `if` and no loop condition depends on an operand's value. Loops run
+#     over the public limb count, the public exponent byte length, or (in
+#     `_bn_mont_r2`) a count derived from a public bit index;
+#   - no memory address depends on an operand's value;
+#   - carries and borrows are the majority form on the operands' top bits,
+#     never a comparison, and the Montgomery final subtraction is always
+#     computed and kept by mask;
+#   - the only multiply is the 64 x 64 -> 128 product (`_nmul64`: x86-64 `MUL
+#     r64`, elsewhere the branch-free `_nmul64_hi_sw`).
+# `_bn_mont_pow_pub` branches on its exponent's bits and nothing else; the
+# exponent is public (e), and a secret base (the signer's r) reaches only the
+# constant-time products.
+#
+# Through 3.14.0 the carries were `if`s, the final subtraction an early-exit
+# compare plus a conditional subtract, and R^2 came from `bn_mod`, whose trace
+# with the secret prime as divisor is floor(2^K / p) and gives p back; the
+# signer also reduced by p and q with `bn_mod` (3.14.1 audit RSA-1 / RSA-2).
+#
+# ZEROISATION. The orchestrators (`_bn_mont_r2`, `_bn_mont_reduce`,
+# `_bn_mont_ladder`, `_bn_mont_pow_pub`, and the two public modexps) wipe their
+# own buffers before returning. The leaf products' temporaries (`_bn_mont_mul`'s
+# `t`, a few thousand calls per signature) are not wiped call by call: the RSA
+# sign entry points end by burning the stack those calls used (rsa.cyr
+# `_rsa_burn_stack`), the shape src/ec_ct.cyr uses for the same reason.
+
 # -n[0]^-1 mod 2^64 via Newton's iteration (n0 odd). Each step doubles
-# the number of correct low bits: 1 -> 2 -> 4 -> ... -> 64.
+# the number of correct low bits: 1 -> 2 -> 4 -> ... -> 64. Fixed six steps.
 fn _bn_mont_n0inv(n0): i64 {
     var inv = 1;
     var i = 0;
@@ -562,30 +531,19 @@ fn _bn_mont_n0inv(n0): i64 {
     return 0 - inv;                   # -inv mod 2^64
 }
 
-# out = a * b * R^-1 mod n   (CIOS). a, b, n, out are `limbs` limbs.
+# out = a * b * R^-1 mod n (CIOS). a, b, n, out are `limbs` limbs; out may alias a
+# or b. Correct whenever a * b < n * R, i.e. one operand below n and the other below
+# R. Constant-time: majority-form carries, final subtraction computed and kept by mask.
 fn _bn_mont_mul(out, a, b, n, n0inv, limbs): i64 {
-    # ⛔ 3.12.4: STACK LOCALS, not `cbank()` lanes. Both are pure within-call scratch —
-    # `t` is zeroed at entry and consumed before `out` is written; `m64` is just
-    # `_nmul64`'s lo||hi slot. Nothing survives the call, so nothing needed a lane.
-    #
-    # The banking existed for cyrius **quirk #1** — "function-scope `var X[N]` arrays are
-    # static globals", confirmed under cycc 6.0.52. **That is no longer true.** cyrius
-    # v6.3.15 routed array locals to per-thread STACK slots (`_STACK_ARRAYS = 1`,
-    # src/frontend/parse.cyr:287 at 6.3.15; :1000 at 6.6.6) and sigil never revisited the workaround. Verified
-    # directly on cycc 6.5.12 with two real threads writing distinct sentinels into their
-    # own `var buf[64]` and reading them back after the sibling wrote: 111111 / 222222, no
-    # collision.
-    #
-    # This is the root cause the 3.12.3 residual pointed at — "two threads on one lane
-    # corrupt each other's modexp", which turned the closed bypass into a fail-closed DoS
-    # (1 of 2,000 VALID signatures verified). A stack local has no lane to collide on and
-    # no 63-thread ceiling.
-    var tbuf[1040];        # (BN_MAX_LIMBS + 2) limbs (528 until 3.14.0's RSA-8192 verify)
+    # Stack locals, per call and per thread (array locals inside the per-fn frame
+    # budget are; CLAUDE.md quirk #1, revised). `t` is zeroed at entry and consumed
+    # before `out` is written; `m64` is `_nmul64`'s lo||hi slot.
+    var tbuf[1040];        # (BN_MAX_LIMBS + 2) limbs
     var t = &tbuf;
     var m64buf[16];
     var m64 = &m64buf;
     var s = limbs;
-    var sbit = 1 << 63;
+    var ones = 0 - 1;
     bn_zero(t, s + 2);
 
     var i = 0;
@@ -596,63 +554,70 @@ fn _bn_mont_mul(out, a, b, n, n0inv, limbs): i64 {
         var j = 0;
         while (j < s) {
             _nmul64(load64(a + j * 8), bi, m64, m64 + 8);
+            var lo = load64(m64);
             var tj = load64(t + j * 8);
-            var s1 = tj + load64(m64);
-            var c1 = 0;
-            if ((s1 ^ sbit) < (tj ^ sbit)) { c1 = 1; }
+            var s1 = tj + lo;
+            var c1 = ((tj & lo) | ((tj | lo) & (s1 ^ ones))) >> 63;
             var s2 = s1 + C;
-            var c2 = 0;
-            if ((s2 ^ sbit) < (s1 ^ sbit)) { c2 = 1; }
+            var c2 = ((s1 & C) | ((s1 | C) & (s2 ^ ones))) >> 63;
             store64(t + j * 8, s2);
             C = load64(m64 + 8) + c1 + c2;
             j = j + 1;
         }
         var ts = load64(t + s * 8);
         var s3 = ts + C;
-        var c3 = 0;
-        if ((s3 ^ sbit) < (ts ^ sbit)) { c3 = 1; }
         store64(t + s * 8, s3);
-        store64(t + (s + 1) * 8, c3);
+        store64(t + (s + 1) * 8, ((ts & C) | ((ts | C) & (s3 ^ ones))) >> 63);
 
-        # m = t[0] * n0inv mod 2^64; t += m * n; shift down one limb
-        var m = load64(t) * n0inv;
-        _nmul64(m, load64(n), m64, m64 + 8);
+        # q = t[0] * n0inv mod 2^64; t = (t + q * n) / 2^64 (the low limb cancels)
+        var q = load64(t) * n0inv;
+        _nmul64(q, load64(n), m64, m64 + 8);
         var t0 = load64(t);
-        var u0 = t0 + load64(m64);
-        var d0 = 0;
-        if ((u0 ^ sbit) < (t0 ^ sbit)) { d0 = 1; }
-        C = load64(m64 + 8) + d0;       # t[0]+m*n[0] is == 0 mod 2^64 by construction
+        var l0 = load64(m64);
+        var u0 = t0 + l0;
+        C = load64(m64 + 8) + (((t0 & l0) | ((t0 | l0) & (u0 ^ ones))) >> 63);
         j = 1;
         while (j < s) {
-            _nmul64(m, load64(n + j * 8), m64, m64 + 8);
-            var tj = load64(t + j * 8);
-            var x1 = tj + load64(m64);
-            var e1 = 0;
-            if ((x1 ^ sbit) < (tj ^ sbit)) { e1 = 1; }
+            _nmul64(q, load64(n + j * 8), m64, m64 + 8);
+            var lo2 = load64(m64);
+            var tj2 = load64(t + j * 8);
+            var x1 = tj2 + lo2;
+            var e1 = ((tj2 & lo2) | ((tj2 | lo2) & (x1 ^ ones))) >> 63;
             var x2 = x1 + C;
-            var e2 = 0;
-            if ((x2 ^ sbit) < (x1 ^ sbit)) { e2 = 1; }
+            var e2 = ((x1 & C) | ((x1 | C) & (x2 ^ ones))) >> 63;
             store64(t + (j - 1) * 8, x2);
             C = load64(m64 + 8) + e1 + e2;
             j = j + 1;
         }
         var ts2 = load64(t + s * 8);
         var y = ts2 + C;
-        var f = 0;
-        if ((y ^ sbit) < (ts2 ^ sbit)) { f = 1; }
         store64(t + (s - 1) * 8, y);
-        store64(t + s * 8, load64(t + (s + 1) * 8) + f);
+        store64(t + s * 8, load64(t + (s + 1) * 8)
+          + (((ts2 & C) | ((ts2 | C) & (y ^ ones))) >> 63));
         i = i + 1;
     }
 
-    # t (low s limbs + carry t[s]) is < 2n; reduce to [0, n).
-    bn_copy(out, t, s);
-    var extra = load64(t + s * 8);
-    # subtract n iff extra != 0 OR out >= n
-    var dosub = 0;
-    if (extra != 0) { dosub = 1; }
-    else { if (bn_cmp(out, n, s) >= 0) { dosub = 1; } }
-    if (dosub == 1) { bn_sub_assign(out, n, s); }
+    # t = t[0 .. s) + t[s] * R, below 2n. Write t - n into `out`, then keep t - n when
+    # t[s] is non-zero or the subtraction did not borrow, else t, by mask.
+    var bw = 0;
+    i = 0;
+    while (i < s) {
+        var x = load64(t + i * 8);
+        var y2 = load64(n + i * 8);
+        var d = x - y2 - bw;
+        var nx = x ^ ones;
+        bw = ((nx & y2) | ((nx | y2) & d)) >> 63;
+        store64(out + i * 8, d);
+        i = i + 1;
+    }
+    var hi = load64(t + s * 8);
+    var mask = 0 - (((hi | (0 - hi)) >> 63) | (bw ^ 1));
+    i = 0;
+    while (i < s) {
+        var x = load64(t + i * 8);
+        store64(out + i * 8, x ^ (mask & (x ^ load64(out + i * 8))));
+        i = i + 1;
+    }
     return 0;
 }
 
@@ -669,147 +634,230 @@ fn _bn_ct_select(out, a_buf, b_buf, bit, limbs): i64 {
     return 0;
 }
 
-# Per-CALL secret zeroization of a mont-modexp workspace (quirk #9 /
-# ADR 0004). `res`/`tmp`/`basem` carry the secret-exponent residue
-# (m^d / mp^dp / mq^dq) on the RSA sign path; `r2`/`r2src`/`one` derive
-# from public n or the constant 1 but are wiped too, so there is one
-# hygiene surface rather than two.
-#
-# 3.12.9 replaced the previous `_bn_mont_scrub_lanes()`, which wiped the
-# caller's `cbank()` lane of seven file-scope globals. Those globals are
-# gone — every buffer here is a stack local of the calling frame, so the
-# wipe now touches exactly this call's data and cannot reach a sibling
-# thread's in-flight state. Sizes are the declared buffer widths, not
-# `limbs`-derived, so the wipe is complete regardless of key size.
-fn _bn_mont_scrub(r2src, r2, one, basem, res, tmp): i64 {
-    memset(r2src, 0, 1040);
-    memset(r2,    0, 512);
-    memset(one,   0, 512);
-    memset(basem, 0, 512);
-    memset(res,   0, 512);
-    memset(tmp,   0, 512);
+# r = a + b mod m (a, b in [0, m); `limbs` limbs; r may alias a or b), constant-time:
+# both a + b and a + b - m are computed and the second is kept, by mask, when the sum
+# carried out of the top limb or the subtraction did not borrow.
+fn _bn_ct_modadd(r, a, b, m, limbs): i64 {
+    var sbuf[1024];
+    var sp = &sbuf;
+    var ones = 0 - 1;
+    var c = 0;
+    var i = 0;
+    while (i < limbs) {
+        var x = load64(a + i * 8);
+        var y = load64(b + i * 8);
+        var t = x + y + c;
+        c = ((x & y) | ((x | y) & (t ^ ones))) >> 63;
+        store64(sp + i * 8, t);
+        i = i + 1;
+    }
+    var bw = 0;
+    i = 0;
+    while (i < limbs) {
+        var x = load64(sp + i * 8);
+        var y = load64(m + i * 8);
+        var d = x - y - bw;
+        var nx = x ^ ones;
+        bw = ((nx & y) | ((nx | y) & d)) >> 63;
+        store64(r + i * 8, d);
+        i = i + 1;
+    }
+    var mask = 0 - (c | (bw ^ 1));
+    i = 0;
+    while (i < limbs) {
+        var x = load64(sp + i * 8);
+        store64(r + i * 8, x ^ (mask & (x ^ load64(r + i * 8))));
+        i = i + 1;
+    }
+    _sigil_wipe64(sp, limbs * 8);
     return 0;
 }
 
-# out (limbs) = base^exp mod modulus, `exp` = `exp_blen` big-endian
-# bytes. Constant-time in the exponent (square+multiply every bit over
-# the full width). Modulus MUST be odd. Safe for the secret exponent.
-#
-# For a PUBLIC exponent (RSA verify, blinding, verify-after-sign) call
-# `bn_mont_modexp_pub` below instead — same Montgomery core, ~2.5x
-# fewer multiplies. This entry point stays the one for d / dp / dq.
-fn bn_mont_modexp(out, base, exp, exp_blen, modulus, limbs): i64 {
-    # 3.12.9: stack locals, not `cbank()` lanes — the last banked buffers on
-    # any RSA path. `res`/`tmp`/`basem` carry the SECRET-exponent residue
-    # (m^d / mp^dp / mq^dq), so they are wiped by `_bn_mont_scrub` before the
-    # return. That wipe is now per-call rather than per-lane, which is both
-    # tighter (only this call's data) and safe with no sibling to clobber.
-    var r2srcbuf[1040];
-    var r2buf[512];
-    var onebuf[512];
-    var basembuf[512];
-    var resbuf[512];
-    var tmpbuf[512];
-    var r2src = &r2srcbuf;
-    var r2    = &r2buf;
+# r = a - b mod m (a, b in [0, m); r may alias a or b), constant-time: a - b, plus m
+# masked in when the subtraction borrowed. The RSA signer's Garner step.
+fn _bn_ct_modsub(r, a, b, m, limbs): i64 {
+    var ones = 0 - 1;
+    var bw = 0;
+    var i = 0;
+    while (i < limbs) {
+        var x = load64(a + i * 8);
+        var y = load64(b + i * 8);
+        var d = x - y - bw;
+        var nx = x ^ ones;
+        bw = ((nx & y) | ((nx | y) & d)) >> 63;
+        store64(r + i * 8, d);
+        i = i + 1;
+    }
+    var mask = 0 - bw;
+    var c = 0;
+    i = 0;
+    while (i < limbs) {
+        var x = load64(r + i * 8);
+        var y = mask & load64(m + i * 8);
+        var t = x + y + c;
+        c = ((x & y) | ((x | y) & (t ^ ones))) >> 63;
+        store64(r + i * 8, t);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# r2 = R^2 mod m (R = 2^(64*limbs)), constant-time in m. `sbit` is a PUBLIC bit index
+# with 2^sbit < m: the modulus's bit length - 1 for a public modulus, 8 * (byte length
+# - 1) for an RSA prime (its stored magnitude has a non-zero leading byte), or 0.
+# Starts from 2^sbit, doubles mod m up to 2^(65*limbs) = 2^limbs * R (the Montgomery
+# form of 2^limbs), then squares that six times in Montgomery form: (2^limbs)^64 = R,
+# whose Montgomery form is R^2 mod m. Each doubling computes 2x and 2x - m and keeps
+# one by mask (the _ect_ctx_new / BoringSSL bn_mont_ctx_set_RR_consttime shape).
+# Replaces `bn_mod(2^(128*limbs), m)` (3.14.1 audit RSA-1, RSA-11): constant-time, and
+# for a full-width modulus limbs + 1 doublings and six products instead of a
+# 128*limbs-step bit-serial division.
+fn _bn_mont_r2(r2, m, n0inv, limbs, sbit): i64 {
+    var ubuf[1024];        # BN_MAX_LIMBS limbs
+    var u = &ubuf;
+    var ones = 0 - 1;
+    bn_zero(r2, limbs);
+    store64(r2 + (sbit / 64) * 8, 1 << (sbit % 64));
+    var k = 65 * limbs - sbit;
+    while (k > 0) {
+        # r2 = 2 * r2 (carry c out of the top), u = 2 * r2 - m (borrow bw), in one pass
+        var c = 0;
+        var bw = 0;
+        var i = 0;
+        while (i < limbs) {
+            var x = load64(r2 + i * 8);
+            var s = (x << 1) | c;
+            c = x >> 63;
+            var y = load64(m + i * 8);
+            var d = s - y - bw;
+            var ns = s ^ ones;
+            bw = ((ns & y) | ((ns | y) & d)) >> 63;
+            store64(r2 + i * 8, s);
+            store64(u + i * 8, d);
+            i = i + 1;
+        }
+        var mask = 0 - (c | (bw ^ 1));
+        i = 0;
+        while (i < limbs) {
+            var s2 = load64(r2 + i * 8);
+            store64(r2 + i * 8, s2 ^ (mask & (s2 ^ load64(u + i * 8))));
+            i = i + 1;
+        }
+        k = k - 1;
+    }
+    var j = 0;
+    while (j < 6) {
+        _bn_mont_mul(r2, r2, r2, m, n0inv, limbs);
+        j = j + 1;
+    }
+    _sigil_wipe64(u, limbs * 8);
+    return 0;
+}
+
+# out (limbs) = x (xl limbs, any width) mod m, constant-time in x and m: Horner over
+# limbs-wide chunks of x, most significant first, in Montgomery form. acc = acc * R
+# (a Montgomery product with R^2), then + chunk * R (a Montgomery product of the chunk,
+# which is below R, with R^2), then one product with 1 leaves the plain residue.
+# `r2` = R^2 mod m (`_bn_mont_r2`). out may alias x. This is how the RSA signer
+# reduces by the secret primes (the blinded message mod p and q, s2 mod p in Garner)
+# since 3.14.1; it used `bn_mod`, whose branch trace is the quotient (audit RSA-2).
+fn _bn_mont_reduce(out, x, xl, m, n0inv, r2, limbs): i64 {
+    var accbuf[1024];
+    var chbuf[1024];
+    var acc = &accbuf;
+    var ch = &chbuf;
+    bn_zero(acc, limbs);
+    var c = (xl + limbs - 1) / limbs - 1;    # index of the top chunk (public)
+    while (c >= 0) {
+        _bn_mont_mul(acc, acc, r2, m, n0inv, limbs);
+        bn_zero(ch, limbs);
+        var w = xl - c * limbs;
+        if (w > limbs) { w = limbs; }        # the top chunk may be short (public sizes)
+        bn_copy(ch, x + c * limbs * 8, w);
+        _bn_mont_mul(ch, ch, r2, m, n0inv, limbs);
+        _bn_ct_modadd(acc, acc, ch, m, limbs);
+        c = c - 1;
+    }
+    bn_zero(ch, limbs);
+    store64(ch, 1);
+    _bn_mont_mul(out, acc, ch, m, n0inv, limbs);
+    _sigil_wipe64(acc, limbs * 8);
+    _sigil_wipe64(ch, limbs * 8);
+    return 0;
+}
+
+# out (limbs) = base^exp mod m for a SECRET exponent (`exp` = `exp_blen` big-endian
+# bytes), base any limbs-limb value. Montgomery ladder over every bit of exp's byte
+# width: a square AND a multiply each bit, the product kept or dropped by a
+# constant-time select, never a branch on the bit. Takes the modulus's Montgomery
+# constants (`n0inv`, `r2` = R^2 mod m) so the RSA signer computes them once per
+# prime. Up to BN_MAX_LIMBS limbs.
+fn _bn_mont_ladder(out, base, exp, exp_blen, m, n0inv, r2, limbs): i64 {
+    var onebuf[1024];
+    var basembuf[1024];
+    var resbuf[1024];
+    var tmpbuf[1024];
     var one   = &onebuf;
     var basem = &basembuf;
     var res   = &resbuf;
     var tmp   = &tmpbuf;
-    var n0inv = _bn_mont_n0inv(load64(modulus));
-
-    # R^2 mod n  =  2^(128*limbs) mod n
-    var r2limbs = 2 * limbs + 1;
-    bn_zero(r2src, r2limbs);
-    store64(r2src + (2 * limbs) * 8, 1);
-    bn_mod(r2, r2src, r2limbs, modulus, limbs);
-
     bn_zero(one, limbs);
     store64(one, 1);
-
-    # base_m = base*R mod n ; res = 1*R mod n (Montgomery 1)
-    _bn_mont_mul(basem, base, r2, modulus, n0inv, limbs);
-    _bn_mont_mul(res, one, r2, modulus, n0inv, limbs);
-
+    # base_m = base*R mod m ; res = 1*R mod m (Montgomery 1)
+    _bn_mont_mul(basem, base, r2, m, n0inv, limbs);
+    _bn_mont_mul(res, one, r2, m, n0inv, limbs);
     var i = exp_blen * 8 - 1;
     while (i >= 0) {
-        _bn_mont_mul(res, res, res, modulus, n0inv, limbs);
-        _bn_mont_mul(tmp, res, basem, modulus, n0inv, limbs);
+        _bn_mont_mul(res, res, res, m, n0inv, limbs);
+        _bn_mont_mul(tmp, res, basem, m, n0inv, limbs);
         _bn_ct_select(res, tmp, res, _bn_exp_bit(exp, exp_blen, i), limbs);
         i = i - 1;
     }
-
-    # convert out of Montgomery form: out = res * 1 * R^-1 mod n
-    _bn_mont_mul(out, res, one, modulus, n0inv, limbs);
-    _bn_mont_scrub(r2src, r2, one, basem, res, tmp);   # this call's secret residue
+    # out of Montgomery form: out = res * 1 * R^-1 mod m
+    _bn_mont_mul(out, res, one, m, n0inv, limbs);
+    _sigil_wipe64(basem, limbs * 8);
+    _sigil_wipe64(res, limbs * 8);
+    _sigil_wipe64(tmp, limbs * 8);
     return 0;
 }
 
-# ================================================================
-# PUBLIC-exponent Montgomery modular exponentiation (3.12.2)
-# ================================================================
-# Same CIOS Montgomery core as `bn_mont_modexp`, but with `bn_modexp`'s
-# public-exponent schedule transplanted in: locate the exponent's high
-# bit, seed the accumulator with the base, then square every iteration
-# and multiply ONLY when the bit is set. The control flow therefore
-# depends on the exponent — which is exactly why this must NEVER be
-# called with a secret exponent (RSA d / dp / dq). Use `bn_mont_modexp`
-# there.
+# out (limbs) = base^exp mod modulus, `exp` = `exp_blen` big-endian
+# bytes. Constant-time in the exponent, the base and the modulus (square
+# + multiply every bit over the full byte width; R^2 from `_bn_mont_r2`
+# with no bit-length shortcut, since this entry point cannot know the
+# modulus is public). Modulus MUST be odd. Safe for a secret exponent.
+# Up to BN_MAX_LIMBS limbs (64 until 3.14.1).
 #
-# Why it exists: RSA *verification* is a public operation on public
-# operands (s^e mod n with e = 65537), and the constant-time ladder is
-# over-provisioning that costs 2.3x. For e = 65537 handed back by
-# `rsa_pubkey_from_der` as the 3 bytes `01 00 01`:
-#
-#   bn_mont_modexp      24 bits x (square + unconditional multiply)
-#                       + 3 setup/teardown                  = 51 mont_muls
-#   bn_mont_modexp_pub  high bit at 16 -> 16 squarings + 1 multiply
-#                       + 3 setup/teardown                  = 20 mont_muls
-#
-# Seeding `res = basem` at the high bit (rather than starting from
-# Montgomery 1 and letting the first iteration square it) saves the
-# leading square+multiply pair, which is where the last 2 of the 22 in
-# the filed issue's estimate go.
-#
-# Modulus MUST be odd (RSA n is p.q of two odd primes; callers enforce
-# this at their trust boundary). 3.12.9: there is no shared scratch left
-# to inherit residue from — both ladders are fully stack-local — so the
-# wipe on the return path is pure hygiene over this call's own frame.
-# Sized for RSA-8192 (128 limbs) since 3.14.0; the secret ladder stays at 64.
-#
-# Issue: docs/development/issues/2026-07-30-rsa-verify-uses-secret-exponent-ladder.md
-fn bn_mont_modexp_pub(out, base, exp, exp_blen, modulus, limbs): i64 {
-    # ⛔ 3.12.4: STACK LOCALS, not `cbank()` lanes — see the note on `_bn_mont_mul`.
-    # All five are within-call scratch (each is fully written before it is read), so the
-    # PUBLIC verify path now shares NO mutable state between threads. This is what the
-    # 3.12.3 residual was blocked on: with the lanes gone there is no collision to corrupt
-    # a sibling's modexp, and no 63-lifetime-thread ceiling.
-    # Sized for BN_MAX_LIMBS = 128 (RSA-8192 verify, 3.14.0; 64 before): 6,160 B of a 122,880 B
-    # budget.
-    var r2srcbuf[2064];    # 2 * 128 + 1 limbs, rounded up
+# For a PUBLIC exponent (RSA verify) call `bn_mont_modexp_pub` below
+# instead — same Montgomery core, ~2.5x fewer multiplies. The RSA signer
+# calls `_bn_mont_ladder` directly with constants it computes once.
+fn bn_mont_modexp(out, base, exp, exp_blen, modulus, limbs): i64 {
     var r2buf[1024];
+    var r2 = &r2buf;
+    var n0inv = _bn_mont_n0inv(load64(modulus));
+    _bn_mont_r2(r2, modulus, n0inv, limbs, 0);
+    _bn_mont_ladder(out, base, exp, exp_blen, modulus, n0inv, r2, limbs);
+    _sigil_wipe64(r2, limbs * 8);
+    return 0;
+}
+
+# out (limbs) = base^exp mod m for a PUBLIC exponent, base any limbs-limb value, with
+# the modulus's Montgomery constants supplied. Seeds the accumulator with the base at
+# the exponent's high bit, then squares every bit and multiplies only where the bit is
+# set: the schedule follows the exponent and nothing else. The products are
+# constant-time, so a secret BASE is safe here (the RSA signer's r^e); a secret
+# exponent is not — use `_bn_mont_ladder`. Up to BN_MAX_LIMBS limbs.
+fn _bn_mont_pow_pub(out, base, exp, exp_blen, m, n0inv, r2, limbs): i64 {
     var onebuf[1024];
     var basembuf[1024];
     var resbuf[1024];
-    var r2src = &r2srcbuf;
-    var r2    = &r2buf;
     var one   = &onebuf;
     var basem = &basembuf;
     var res   = &resbuf;
-    var n0inv = _bn_mont_n0inv(load64(modulus));
-
-    # R^2 mod n  =  2^(128*limbs) mod n
-    var r2limbs = 2 * limbs + 1;
-    bn_zero(r2src, r2limbs);
-    store64(r2src + (2 * limbs) * 8, 1);
-    bn_mod(r2, r2src, r2limbs, modulus, limbs);
-
     bn_zero(one, limbs);
     store64(one, 1);
-
-    # base_m = base*R mod n ; res = 1*R mod n (Montgomery 1)
-    _bn_mont_mul(basem, base, r2, modulus, n0inv, limbs);
-    _bn_mont_mul(res, one, r2, modulus, n0inv, limbs);
+    _bn_mont_mul(basem, base, r2, m, n0inv, limbs);
+    _bn_mont_mul(res, one, r2, m, n0inv, limbs);
 
     # Locate the highest set bit of exp. hb stays -1 when exp == 0 (or
     # exp_blen == 0), leaving res = Montgomery 1 so out = 1 = base^0 —
@@ -827,27 +875,62 @@ fn bn_mont_modexp_pub(out, base, exp, exp_blen, modulus, limbs): i64 {
     if (hb >= 0) {
         # Seed with the base at the high bit, then process hb-1 .. 0.
         # `_bn_mont_mul` writes `out` only after consuming `a`/`b` (it
-        # accumulates into the banked `t`), so res-aliasing is safe.
+        # accumulates into its own `t`), so res-aliasing is safe.
         bn_copy(res, basem, limbs);
         i = hb - 1;
         while (i >= 0) {
-            _bn_mont_mul(res, res, res, modulus, n0inv, limbs);
-            if (_bn_exp_bit(exp, exp_blen, i) == 1) {
-                _bn_mont_mul(res, res, basem, modulus, n0inv, limbs);
+            _bn_mont_mul(res, res, res, m, n0inv, limbs);
+            if (_bn_exp_bit(exp, exp_blen, i) == 1) {     # public exponent bit
+                _bn_mont_mul(res, res, basem, m, n0inv, limbs);
             }
             i = i - 1;
         }
     }
 
-    # convert out of Montgomery form: out = res * 1 * R^-1 mod n
-    _bn_mont_mul(out, res, one, modulus, n0inv, limbs);
-    # Public operands throughout, so this is hygiene rather than a requirement: this call's own
-    # frame, at its declared widths. (Until 3.14.0 it went through `_bn_mont_scrub`, the secret
-    # ladder's wipe; this path's buffers are wider since it was sized for RSA-8192.)
-    _sigil_wipe64(r2src, 2064);
-    _sigil_wipe64(r2, 1024);
-    _sigil_wipe64(one, 1024);
-    _sigil_wipe64(basem, 1024);
-    _sigil_wipe64(res, 1024);
+    # convert out of Montgomery form: out = res * 1 * R^-1 mod m
+    _bn_mont_mul(out, res, one, m, n0inv, limbs);
+    _sigil_wipe64(basem, limbs * 8);
+    _sigil_wipe64(res, limbs * 8);
+    return 0;
+}
+
+# ================================================================
+# PUBLIC-exponent Montgomery modular exponentiation (3.12.2)
+# ================================================================
+# Same CIOS Montgomery core as `bn_mont_modexp`, but with `bn_modexp`'s
+# public-exponent schedule (`_bn_mont_pow_pub`): square every bit, multiply
+# ONLY where the bit is set. The control flow therefore depends on the
+# exponent — which is exactly why this must NEVER be called with a secret
+# exponent (RSA d / dp / dq). Use `bn_mont_modexp` there.
+#
+# Why it exists: RSA *verification* is a public operation on public
+# operands (s^e mod n with e = 65537), and the constant-time ladder is
+# over-provisioning that costs 2.3x. For e = 65537 handed back by
+# `rsa_pubkey_from_der` as the 3 bytes `01 00 01`:
+#
+#   bn_mont_modexp      24 bits x (square + unconditional multiply)
+#                       + 3 setup/teardown                  = 51 mont_muls
+#   bn_mont_modexp_pub  high bit at 16 -> 16 squarings + 1 multiply
+#                       + 3 setup/teardown                  = 20 mont_muls
+#
+# R^2 mod n comes from `_bn_mont_r2`, started at n's (public) top bit: for a
+# full-width modulus that is limbs + 1 doublings and six Montgomery squarings.
+# Through 3.14.0 it was a 128*limbs-step bit-serial `bn_mod`, about half of an
+# RSA-2048 verify (3.14.1 audit RSA-11).
+#
+# Modulus MUST be odd (RSA n is p.q of two odd primes; callers enforce
+# this at their trust boundary). Every buffer is a stack local of this call
+# or its callees. Sized for RSA-8192 (128 limbs) since 3.14.0.
+#
+# Issue: docs/development/issues/2026-07-30-rsa-verify-uses-secret-exponent-ladder.md
+fn bn_mont_modexp_pub(out, base, exp, exp_blen, modulus, limbs): i64 {
+    var r2buf[1024];       # BN_MAX_LIMBS limbs
+    var r2 = &r2buf;
+    var n0inv = _bn_mont_n0inv(load64(modulus));
+    var sbit = bn_bitlen(modulus, limbs) - 1;     # public modulus
+    if (sbit < 0) { sbit = 0; }
+    _bn_mont_r2(r2, modulus, n0inv, limbs, sbit);
+    _bn_mont_pow_pub(out, base, exp, exp_blen, modulus, n0inv, r2, limbs);
+    _sigil_wipe64(r2, limbs * 8);
     return 0;
 }

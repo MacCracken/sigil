@@ -287,6 +287,42 @@ fn run_aes128_tests(): i64 {
     return 0;
 }
 
+# AEAD-9 (3.14.1): the key_id bound is the info buffer's own capacity, not only the public
+# SGX_SEAL_MAX_KEY_ID. Through 3.14.0 a consumer that raised that var above 261 turned the
+# key_id copy into a stack overflow past the 296-byte info buffer (here: 739 bytes past it).
+# Raising it now changes nothing; lowering it still narrows the accepted range.
+fn run_key_id_bound_tests(): i64 {
+    test_group("key_id bound is the info buffer's capacity (SGX_SEAL_MAX_KEY_ID raised / lowered)");
+    var sealing_root = alloc(32);
+    var measurement  = alloc(32);
+    var out = alloc(32);
+    memset(sealing_root, 0x21, 32);
+    memset(measurement, 0x43, 32);
+    var kid = alloc(1000);
+    memset(kid, 0x65, 1000);
+    var saved = SGX_SEAL_MAX_KEY_ID;
+    SGX_SEAL_MAX_KEY_ID = 4096;
+    memset(out, 0xAA, 32);
+    assert_eq(sgx_derive_seal_key(sealing_root, SGX_SEAL_POLICY_MRSIGNER,
+        measurement, 0, kid, 1000, out), 0,
+      "raised to 4096: a 1000-byte key_id is still rejected");
+    assert_eq(sgx_derive_seal_key(sealing_root, SGX_SEAL_POLICY_MRSIGNER,
+        measurement, 0, kid, 257, out), 0,
+      "raised to 4096: 257 bytes rejected (capacity 256)");
+    assert_eq(sgx_derive_seal_key(sealing_root, SGX_SEAL_POLICY_MRSIGNER,
+        measurement, 0, kid, 256, out), 1,
+      "raised to 4096: 256 bytes accepted");
+    SGX_SEAL_MAX_KEY_ID = 8;
+    assert_eq(sgx_derive_seal_key(sealing_root, SGX_SEAL_POLICY_MRSIGNER,
+        measurement, 0, kid, 9, out), 0,
+      "lowered to 8: 9 bytes rejected");
+    assert_eq(sgx_derive_seal_key(sealing_root, SGX_SEAL_POLICY_MRSIGNER,
+        measurement, 0, kid, 8, out), 1,
+      "lowered to 8: 8 bytes accepted");
+    SGX_SEAL_MAX_KEY_ID = saved;
+    return 0;
+}
+
 fn main() {
     alloc_init();
     run_reference_test();
@@ -294,6 +330,7 @@ fn main() {
     run_divergence_tests();
     run_validation_tests();
     run_aes128_tests();
+    run_key_id_bound_tests();
     return assert_summary();
 }
 

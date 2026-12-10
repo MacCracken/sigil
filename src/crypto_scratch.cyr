@@ -27,7 +27,7 @@
 #     a worker always has (CLONE_SETTLS) and the MAIN thread gets from `crypto_tls_main_init` —
 #     installed lazily on first use, or eagerly by a consumer (cyrius's lib/tls.cyr calls it).
 #   - `_sigil_once_*`: race-free claim / publish for every lazily built table (3.13.6).
-#   - `_sigil_lazy_scratch` and `_sigil_wipe64`.
+#   - `_sigil_lazy_scratch`, `_sigil_wipe64` and `_sigil_stack_burn` (3.14.1).
 #
 # Requires: lib/thread_local.cyr (cyrius >= 6.4.65 for thread_local_alloc).
 
@@ -37,25 +37,42 @@ include "lib/sys.cyr"
 # Sigil's thread-local slot (cyrius thread_local_get/set namespace), claimed from the cyrius
 # allocator exactly once at runtime (>= 16, so it can never alias patra's 0-4 or any app's frozen
 # 0-15). It holds the calling thread's open handle-less Poly1305 stream (src/poly1305.cyr), or 0.
-# -1 = not claimed yet. (3.9.9 to 3.13.15 it held the thread's crypto lane; the allocator replaced
-# a hard-coded slot 8 at 3.9.9 / cyrius 6.4.65 after a patra query clobbered it.)
+# -1 = not claimed yet; -2 = the allocator had no slot left, so sigil has none (3.14.1). (3.9.9 to
+# 3.13.15 it held the thread's crypto lane; the allocator replaced a hard-coded slot 8 at 3.9.9 /
+# cyrius 6.4.65 after a patra query clobbered it.)
 var _SIGIL_TLS_SLOT = 0 - 1;
 var _sigil_slot_gate = 0;       # CAS gate: the slot is allocated exactly once
 var _crypto_tls_inited = 0;     # 0 / 1 installing / 2 main's block is installed (_sigil_once_*)
 
-# Claim sigil's one thread-local slot from the cyrius allocator, exactly once,
-# at runtime. Runtime (not a load-time initializer) so thread_local's base
-# counter is guaranteed initialized regardless of include order. A CAS gate
-# elects one allocator; any concurrent first-caller spins the few nanoseconds
-# until the winner publishes the index. The fast path (already allocated) is a
-# single compare. v6.4.65.
+# Claim sigil's one thread-local slot from the cyrius allocator, exactly once, at runtime, and
+# return it: the slot (>= 16), or -2 when the allocator's namespace is exhausted. Runtime (not a
+# load-time initializer) so thread_local's base counter is guaranteed initialized regardless of
+# include order. A CAS gate elects one allocator; any concurrent first caller spins the few
+# nanoseconds until the winner publishes the index. The fast path (already settled) is a single
+# compare. v6.4.65.
+#
+# ⛔ 3.14.1 (AEAD-8): an exhausted namespace is an answer, not a wait. thread_local_alloc returns
+# -1 when slots 16..127 are all out; the winner used to store that -1, and every caller, the
+# winner included, then spun forever on "slot < 0", where poly1305_init is documented to return
+# -1. The winner now publishes -2, the losers wait only while the slot is -1, and the slot's
+# users treat a negative slot as "none" (_sigil_slot_get answers 0, _sigil_slot_set -1).
+#
+# thread_local_alloc itself is an unlocked read-then-bump whose contract is "on the main thread,
+# before workers spawn": this gate orders sigil only against itself, not against another
+# library's lazy claim (patra's). crypto_tls_main_init claims the slot at the consumer's main-
+# thread init for that reason; closing the cross-library race needs thread_local_alloc itself to
+# be an atomic fetch-add, which is cyrius's to change.
 fn _sigil_ensure_slot(): i64 {
-    if (_SIGIL_TLS_SLOT >= 0) { return _SIGIL_TLS_SLOT; }
+    var s = _SIGIL_TLS_SLOT;
+    if (s != (0 - 1)) { return s; }
     if (atomic_cas(&_sigil_slot_gate, 0, 1) != 0) {
-        _SIGIL_TLS_SLOT = thread_local_alloc();
+        s = thread_local_alloc();
+        if (s < 0) { s = 0 - 2; }
+        atomic_store(&_SIGIL_TLS_SLOT, s);
+        return s;
     }
-    while (_SIGIL_TLS_SLOT < 0) { }   # loser waits for the winner to publish
-    return _SIGIL_TLS_SLOT;
+    while (atomic_load(&_SIGIL_TLS_SLOT) == (0 - 1)) { }   # loser waits for the winner to publish
+    return atomic_load(&_SIGIL_TLS_SLOT);
 }
 
 # x86 Linux: 1 if user code may read %fs with `rdfsbase` — the kernel set CR4.FSGSBASE, which it
@@ -127,17 +144,17 @@ fn _sigil_tp_base(): i64 {
 # lookup falls back to; Windows gives each thread a block on its first TlsGetValue; agnos and cx
 # run one thread over a process-global array. (Until 3.13.11 this said macOS keeps every slot
 # process-global, which stopped being true for its workers at cyrius 6.5.44 / 6.6.19.)
-fn _crypto_needs_block(): i64 {
+fn _crypto_needs_block(): bool {
     #ifdef CYRIUS_TARGET_LINUX
     var tp = _sigil_tp_base();
-    if (tp > 0) { return 0; }
-    if (tp == 0) { return 1; }
+    if (tp > 0) { return false; }
+    if (tp == 0) { return true; }
     # The thread pointer cannot be read here. Only the main thread can lack a block, and the main
     # thread's tid IS the pid. Two syscalls, on the slow path only (before main's block exists).
-    if (sys_gettid() == sys_getpid()) { return 1; }
-    return 0;
+    if (sys_gettid() == sys_getpid()) { return true; }
+    return false;
     #endif
-    return 1;
+    return true;
 }
 
 # Install a thread-local block on the main thread, so sigil's slot is readable there. Idempotent
@@ -157,18 +174,24 @@ fn _crypto_needs_block(): i64 {
 # Since 3.14.0 only the handle-less Poly1305 stream reads the slot, so calling this is optional:
 # the first such call on the main thread installs the block itself. cyrius's lib/tls.cyr calls it
 # once on the main thread before spawning workers, which is harmless and stays supported.
+#
+# 3.14.1 (AEAD-8): it claims sigil's slot first, whether or not this thread needs a block, so a
+# consumer that calls it on the main thread at startup settles the slot there, where
+# thread_local_alloc's contract wants it. Until then it returned before the claim whenever the
+# main thread already had a block (a program that installed its own), and the claim happened
+# lazily on whichever worker first opened a handle-less Poly1305 stream.
 fn crypto_tls_main_init(): i64 {
+    _sigil_ensure_slot();
     if (atomic_load(&_crypto_tls_inited) == 2) { return _sigil_once_acquired(); }
     if (_crypto_needs_block() == 0) { return 0; }
     if (_sigil_once_claim(&_crypto_tls_inited) == 0) { return 0; }
     thread_local_init();
-    _sigil_ensure_slot();
     _sigil_once_publish(&_crypto_tls_inited);
     return 0;
 }
 
-# The calling thread's slot word (0 = nothing stored), installing the main thread's block first if
-# this thread has none.
+# The calling thread's slot word (0 = nothing stored, or sigil has no slot), installing the main
+# thread's block first if this thread has none.
 fn _sigil_slot_get(): i64 {
     # Until the main thread's block exists (state 2), ask whether THIS thread needs one (3.13.6):
     # one thread-pointer read, which a worker always answers "has one". A plain load is enough
@@ -176,13 +199,17 @@ fn _sigil_slot_get(): i64 {
     if (_crypto_tls_inited != 2) {
         if (_sigil_tp_base() <= 0) { crypto_tls_main_init(); }
     }
-    _sigil_ensure_slot();
-    return thread_local_get(_SIGIL_TLS_SLOT);
+    var slot = _sigil_ensure_slot();
+    if (slot < 0) { return 0; }
+    return thread_local_get(slot);
 }
 
-# Store `v` in the calling thread's slot (its block exists: call _sigil_slot_get first). Returns 0.
+# Store `v` in the calling thread's slot (its block exists: call _sigil_slot_get first). Returns 0,
+# or -1 (nothing stored) when sigil has no slot (3.14.1).
 fn _sigil_slot_set(v): i64 {
-    thread_local_set(_SIGIL_TLS_SLOT, v);
+    var slot = _SIGIL_TLS_SLOT;
+    if (slot < 0) { return 0 - 1; }
+    thread_local_set(slot, v);
     return 0;
 }
 
@@ -245,12 +272,41 @@ fn _sigil_once_publish(flag): i64 {
 # first caller allocates and one CAS wins; the losers' blocks are abandoned (the bump heap has no
 # free, so a few KB, once, and only under a first-use race). Because the block is scratch — written
 # before it is read on every use — publishing the pointer is enough and there is no build to wait
-# for. The caller re-reads *slot afterwards. Returns 0. (No caller in sigil since 3.14.0 moved the
+# for. The caller re-reads *slot afterwards; it is still 0 if every allocation was refused.
+# Returns 0. (No caller in sigil since 3.14.0 moved the
 # ECDSA verify scratch onto the stack; kept for the bundles' consumers.)
 #   if (_x_scratch == 0) { _sigil_lazy_scratch(&_x_scratch, 64); }
 fn _sigil_lazy_scratch(slot, size): i64 {
     var p = alloc(size);
     atomic_cas(slot, 0, p);
+    return 0;
+}
+
+# Overwrites the 4096 bytes of stack just below the caller's frame with zeros: the call tree a
+# crypto entry point has just returned from, where scalar locals, helper frames and expression
+# temporaries left key-derived words that no explicit clear reaches (3.14.1, AEAD-1 / AEAD-4: the
+# ChaCha20-Poly1305 one-time key's r and s, and final ChaCha20 working-state words that give 64
+# key bits under a known keystream block). Measured at cyrius 6.7.18, the deepest AEAD call tree
+# reaches about 1.5 KB below the entry's frame; 4096 leaves room for growth and for aarch64's
+# larger frames, and tests/tcyr/aead_dead_stack.tcyr scans 32 KB, so a tree that outgrows the
+# burn fails there. Call it from the public entry point's own frame, as its last call. 64 B a
+# round, eight stores. The ECDH / ECDSA-sign entry points use ec_ct's _ect_burn_stack; this one
+# is here so the AEAD bundles do not pull in ec_ct. Returns 0.
+fn _sigil_stack_burn(): i64 {
+    var pad[4096];
+    var p = &pad;
+    var end = p + 4096;
+    while (p < end) {
+        store64(p, 0);
+        store64(p + 8, 0);
+        store64(p + 16, 0);
+        store64(p + 24, 0);
+        store64(p + 32, 0);
+        store64(p + 40, 0);
+        store64(p + 48, 0);
+        store64(p + 56, 0);
+        p = p + 64;
+    }
     return 0;
 }
 

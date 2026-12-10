@@ -23,9 +23,11 @@
 #   +16  actual_digest   (C-string ptr, hex, 0 = unread)
 
 # New PcrMeasurement (24 B, `fl_alloc` — release with fl_free): PCR `index`, the expected
-# hex-digest C-string ptr (stored by reference, not copied), actual digest 0 (unread).
+# hex-digest C-string ptr (stored by reference, not copied), actual digest 0 (unread). 0 when
+# the allocation is refused (3.14.1; it used to store through address 0).
 fn pcr_measurement_new(index, expected_digest): i64 {
     var m = fl_alloc(24);
+    if (m == 0) { return 0; }
     store64(m, index);
     store64(m + 8, expected_digest);
     store64(m + 16, 0);
@@ -53,11 +55,17 @@ fn pcr_set_actual(m, v): i64 { store64(m + 16, v); return m; }
 # future tpm_quote wrapper) and were never consumed.
 
 # New AttestationResult (16 B, `fl_alloc`): the `passed` flag (0 / 1) plus a fresh empty vec
-# for PcrMeasurement ptrs.
+# for PcrMeasurement ptrs. 0 when either allocation is refused (3.14.1).
 fn attestation_result_new(passed): i64 {
     var r = fl_alloc(16);
+    if (r == 0) { return 0; }
+    var v = vec_new();
+    if (v == 0) {
+        fl_free(r);
+        return 0;
+    }
     store64(r, passed);
-    store64(r + 8, vec_new());
+    store64(r + 8, v);
     return r;
 }
 
@@ -79,17 +87,20 @@ fn tpm_available(): i64 {
 #
 # tpm_seal_data(data, data_len, pcr_indices, output_dir):
 #   data/data_len:  secret bytes (≤ 2048, TPM_SEAL_MAX_BYTES)
-#   pcr_indices:    vec of i64 PCR indices (SHA-256 bank, policy-fixed)
-#   output_dir:     directory for tpm2_create outputs (sealed.ctx etc.)
+#   pcr_indices:    vec of i64 PCR indices, 0-23, at least one (SHA-256 bank, policy-fixed)
+#   output_dir:     a directory private to the caller; each seal creates its own 0700
+#                   subdirectory there (sigil-seal-<16 hex>) holding sealed.pub +
+#                   sealed.priv, and unseal needs it to stay writable (3.14.1, see tpm_seal)
 # Returns sealed-handle pointer on success, 0 on any failure.
 #
 # tpm_unseal_data(sealed, buf, buf_len):
 #   Returns bytes-written on success, 0 on failure.
 # ================================================================
 
-# Seal data[data_len] to the SHA-256 PCR bank at `pcr_indices` via tpm_seal (tpm2_create /
-# tpm2_load, files under `output_dir`). Returns the sealed-object handle ptr, or 0 when no
-# TPM is present or tpm_seal returns Err (plain value, not a Result).
+# Seal data[data_len] to the SHA-256 PCR bank at `pcr_indices` via tpm_seal (a primary, a
+# PolicyPCR digest and tpm2_create, in a new private directory under `output_dir`, which must
+# belong to the caller). Returns the sealed-object handle ptr, or 0 when no TPM is present or
+# tpm_seal returns Err (plain value, not a Result).
 fn tpm_seal_data(data, data_len, pcr_indices, output_dir): i64 {
     if (tpm_available() == 0) { return 0; }
     var res_tag, res = tpm_seal(TPM_SHA256, pcr_indices, data, data_len, output_dir);

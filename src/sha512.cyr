@@ -43,7 +43,12 @@ fn sha512_ssig1(x): i64 {
     return _sha512_rotr(x, 19) ^ _sha512_rotr(x, 61) ^ (x >> 6);
 }
 
-# Lazily allocates (bump `alloc`) and fills the 80-entry SHA-512 round-constant
+# The 80 round constants' storage: static, so there is no allocation that can be refused
+# (3.14.1, audit HASHKDF-10; see _sha256_Kt in src/sha256.cyr for why an error return was not
+# the fix).
+var _sha512_Kt[640];
+
+# Lazily fills the 80-entry SHA-512 round-constant
 # table K[0..79] (FIPS 180-4 §4.2.3). Idempotent and thread-safe
 # (3.13.1): the first caller builds the tables under an atomic 0 -> 1 CAS and publishes them
 # (state 2); racing first callers wait. The flag was a plain int, so a concurrent first call
@@ -51,8 +56,7 @@ fn sha512_ssig1(x): i64 {
 fn sha512_global_init(): i64 {
     if (atomic_load(&_sha512_inited) == 2) {
         # Acquire: the table reads that follow must not pass this flag read. x86 (TSO) never
-        # reorders loads with loads, so the fence is needed on aarch64 only — this fast path
-        # runs on every field op (fp_add / fp_sub / fp_neg call _init_ed_p each time).
+        # reorders loads with loads, so the fence is needed on aarch64 only.
         #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();
         #endif
@@ -60,7 +64,7 @@ fn sha512_global_init(): i64 {
     }
     if (atomic_cas(&_sha512_inited, 0, 1) == 1) {
 
-        _sha512_K = alloc(640);
+        _sha512_K = &_sha512_Kt;
         store64(_sha512_K + 0, 0x428a2f98d728ae22);
         store64(_sha512_K + 8, 0x7137449123ef65cd);
         store64(_sha512_K + 16, 0xb5c0fbcfec4d3b2f);
@@ -162,21 +166,23 @@ fn sha512_global_init(): i64 {
 
 # Allocates a 208-byte SHA-512 context from the freelist (`fl_alloc`) and seeds
 # it with the FIPS 180-4 §5.3.5 IV via sha512_init_into. Returns the context
-# pointer; free it with `fl_free` after sha512_finalize.
+# pointer (free it with `fl_free` after sha512_finalize), or 0 when fl_alloc
+# refused (3.14.1: the refused block used to be initialised through address 0).
 fn sha512_init(): i64 {
     var ctx = fl_alloc(208);
+    if (ctx == 0) { return 0; }
     return sha512_init_into(ctx);
 }
 
 # Alloc-free variant of sha512_init. Initialises an existing
 # 208-byte context buffer with the FIPS 180-4 §5.3.5 initial
 # hash values and zeroes the block buffer + counters. Caller
-# MUST size `ctx` to at least 208 bytes.
+# MUST size `ctx` to at least 208 bytes. Returns `ctx`.
 #
 # Used by `ed25519_verify` and other parallel-friendly callers
-# so a streaming SHA-512 hash can run without touching the
-# freelist allocator (CLAUDE.md quirk #7: `fl_alloc` is not
-# thread-safe).
+# so a streaming SHA-512 hash can run on a caller's buffer with
+# no allocator call (fl_alloc itself is thread-safe since cyrius
+# 6.5.19, CLAUDE.md quirk #7).
 fn sha512_init_into(ctx): i64 {
     sha512_global_init();
     store64(ctx, 0x6a09e667f3bcc908);
@@ -334,11 +340,14 @@ fn sha512_transform(ctx): i64 {
 # Feeds `len` bytes at `data` into the streaming context `ctx`, buffering any
 # partial trailing block and compressing each full 128-byte block as it fills.
 # May be called repeatedly. Returns 0.
+#
+# A `len` <= 0 is ignored (3.14.1, as blake2b_update always has). Through
+# 3.14.0 a negative len was stored as the buffer fill, and sha512_finalize then
+# wrote 0x80 and a zero run below the context.
 fn sha512_update(ctx, data, len): i64 {
+    if (len <= 0) { return 0; }
+    store64(ctx + 200, load64(ctx + 200) + len);
     var buf_len = load64(ctx + 192);
-    var total = load64(ctx + 200);
-    total = total + len;
-    store64(ctx + 200, total);
 
     var pos = 0;
 

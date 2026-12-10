@@ -52,8 +52,9 @@
 #       — convenience wrapper. Bump-allocates a der_pool sized to
 #         `pem_len` (a strict upper bound on the decoded DER) and
 #         delegates. Lifetime is the process; suitable for one-
-#         shot verify paths. See the LOW audit note in
-#         `docs/audit/2026-05-XX-audit.md`.
+#         shot verify paths. See LOW-1 in
+#         `docs/audit/2026-05-22-3.4.0-audit.md` (the caller-pool
+#         `_into` path above closed it at 3.7.3).
 #   fn pem_decode_certs_lenient_into(pem, pem_len, out_chain,
 #        max_certs, der_pool, der_pool_size, out_skipped): i64
 #       — 3.13.7, for TRUST BUNDLES: the same layout and pool, but
@@ -65,6 +66,17 @@
 #   fn pem_count_cert_blocks(pem, pem_len): i64
 #       — 3.13.7: the BEGIN-marker count the lenient walk visits
 #         (decoded + skipped), for sizing `out_chain`.
+#
+# All four return -1 when the decoder's tables cannot be allocated
+# (3.14.1; through 3.14.0 the first call stored through address 0).
+#
+# Certificates are public, so their bodies decode through a 256-entry
+# lookup table. A PRIVATE key's body must not: indexing a table with
+# each key character leaks the character's class through the cache
+# (the Util::Lookup class, Sieck et al., USENIX Security 2021).
+# `pem_decode_privkey` (src/privkey.cyr) therefore decodes with
+# `_pem_b64_decode_ct` below, which maps each byte with masks and no
+# table (3.14.1).
 #
 # The strict pair above is all-or-nothing and stays the decode for
 # attestation chains and for any caller that wants a SPECIFIC
@@ -78,8 +90,8 @@
 # Format constants
 # ================================================================
 
-var PEM_BEGIN_CERT_LEN = 27;
-var PEM_END_CERT_LEN   = 25;
+const PEM_BEGIN_CERT_LEN = 27;
+const PEM_END_CERT_LEN = 25;
 
 # Base64 lookup table: 256 entries
 #   0..63  → base64 digit
@@ -91,12 +103,21 @@ var _pem_begin     = 0;
 var _pem_end       = 0;
 var _pem_inited    = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
+# Builds the table and the two markers once. Returns 0, or -1 when their
+# block cannot be allocated: the allocation comes BEFORE the claim, so a
+# refusal leaves the flag at 0 and a later call builds them (a return
+# between the claim and the publish would leave every later caller spinning
+# in _sigil_once_claim). A caller that loses the claim to another thread
+# abandons its block (308 bytes of bump heap, once). Through 3.14.0 the
+# three allocations were made after the claim and stored through unchecked.
 fn _pem_init(): i64 {
     if (atomic_load(&_pem_inited) == 2) { return _sigil_once_acquired(); }
+    var blk = alloc(256 + PEM_BEGIN_CERT_LEN + PEM_END_CERT_LEN);
+    if (blk == 0) { return 0 - 1; }
     if (_sigil_once_claim(&_pem_inited) == 0) { return 0; }
 
     # Build the lookup table.
-    _pem_b64_table = alloc(256);
+    _pem_b64_table = blk;
     var i = 0;
     while (i < 256) {
         store8(_pem_b64_table + i, 66);   # default: invalid
@@ -133,14 +154,14 @@ fn _pem_init(): i64 {
 
     # Marker strings (use raw bytes, not C-strings — we compare
     # byte-by-byte over a known length).
-    _pem_begin = alloc(PEM_BEGIN_CERT_LEN);
+    _pem_begin = blk + 256;
     var b = "-----BEGIN CERTIFICATE-----";
     i = 0;
     while (i < PEM_BEGIN_CERT_LEN) {
         store8(_pem_begin + i, load8(b + i) & 0xFF);
         i = i + 1;
     }
-    _pem_end = alloc(PEM_END_CERT_LEN);
+    _pem_end = blk + 256 + PEM_BEGIN_CERT_LEN;
     var e = "-----END CERTIFICATE-----";
     i = 0;
     while (i < PEM_END_CERT_LEN) {
@@ -288,13 +309,121 @@ fn _pem_b64_decode(pem, body_start, body_end, out, out_max): i64 {
 }
 
 # ================================================================
+# Constant-time decode, for secret bodies (3.14.1)
+# ================================================================
+#
+# The table walk above indexes `_pem_b64_table` with each body byte. For a
+# private key that byte is secret, and the table spans several cache lines
+# ('+', '/' and the digits in one, the letters in others), so a co-resident
+# cache observer learns each character's class during the key load: the
+# Util::Lookup leak (Sieck et al., USENIX Security 2021), which recovered RSA
+# keys from PEM decoding. The two functions below decode with no table and
+# no branch on a character's value, and are what pem_decode_privkey uses.
+# Certificates keep the table walk.
+
+# Constant-time class and value of one byte c (0..255): returns v | (cls << 8),
+# where cls is 0 for an alphabet character (v its 6-bit value), 1 for '=',
+# 2 for whitespace (LF, CR, space, tab) and 3 for anything else, and v is 0
+# whenever cls is not 0. Every test is arithmetic on c whose bit 63 carries
+# the answer, and `>>` is a logical shift, so `x >> 63` is that bit as 0 / 1:
+#   lo <= c <= hi  iff (lo - 1 - c) and (c - hi - 1) are both negative, so
+#                  ((lo - 1 - c) & (c - hi - 1)) >> 63 is 1 exactly then;
+#   c == k         iff (c ^ k) - 1 is negative (c ^ k is 0..255), so
+#                  ((c ^ k) - 1) >> 63 is 1 exactly then.
+# No table, no comparison, no branch: the instructions run and the memory
+# touched are the same for every c.
+fn _pem_b64_ct_sextet(c): i64 {
+    var up = ((64 - c) & (c - 91)) >> 63;     # 'A'..'Z'
+    var lo = ((96 - c) & (c - 123)) >> 63;    # 'a'..'z'
+    var dg = ((47 - c) & (c - 58)) >> 63;     # '0'..'9'
+    var pl = ((c ^ 43) - 1) >> 63;            # '+'
+    var sl = ((c ^ 47) - 1) >> 63;            # '/'
+    var pd = ((c ^ 61) - 1) >> 63;            # '='
+    var ws = (((8 - c) & (c - 11)) >> 63) | (((c ^ 13) - 1) >> 63) | (((c ^ 32) - 1) >> 63);   # TAB LF, CR, SP
+    var v = ((0 - up) & (c - 65)) | ((0 - lo) & (c - 71)) | ((0 - dg) & (c + 4))
+    | ((0 - pl) & 62) | ((0 - sl) & 63);
+    var bad = (up | lo | dg | pl | sl | pd | ws) ^ 1;
+    return v | ((pd | (ws << 1) | bad | (bad << 1)) << 8);
+}
+
+# _pem_b64_decode's contract, for a SECRET body: decodes pem[body_start ..
+# body_end) into out and returns the byte count (> 0), or -1 for malformed
+# input (as _pem_b64_decode refuses it) or for output past out_max. It
+# accepts and refuses exactly what the table walk does, and writes the same
+# bytes (tests/tcyr/pem_b64_ct.tcyr pins the two together).
+#
+# Constant-time in the body's characters: each byte goes through
+# _pem_b64_ct_sextet, and the walk branches only on its class, which is 0
+# for every alphabet character whatever its value, and on counters the
+# class sequence fixes (whitespace and '=' are layout, not key). The sextets
+# collect in one accumulator, emitted every four. Every exit clears the
+# accumulator and the last sextet, and runs _pem_b64_ct_sextet once more on
+# a public byte so that its dead frame no longer holds a key character.
+fn _pem_b64_decode_ct(pem, body_start, body_end, out, out_max): i64 {
+    var i = body_start;
+    var op = 0;
+    var acc = 0;
+    var x = 0;
+    var cls = 0;
+    var quad_n = 0;
+    var pads = 0;
+    var rc = 0;
+    while (i < body_end) {
+        x = _pem_b64_ct_sextet(load8(pem + i) & 0xFF);
+        i = i + 1;
+        cls = x >> 8;
+        if (cls == 3) { rc = 0 - 1; break; }       # not base64
+        if (cls != 2) {                            # whitespace is skipped
+            if (cls == 1) {
+                # '=' only in the last quad, after at least two characters of it.
+                if (pads == 0) { if (quad_n < 2) { rc = 0 - 1; break; } }
+                pads = pads + 1;
+            } else {
+                if (pads != 0) { rc = 0 - 1; break; }   # a character after '='
+            }
+            acc = (acc << 6) | (x & 63);           # '=' adds six zero bits
+            quad_n = quad_n + 1;
+            if (quad_n == 4) {
+                var out_n = 3 - pads;
+                if (op + out_n > out_max) { rc = 0 - 1; break; }
+                store8(out + op, (acc >> 16) & 0xFF);
+                if (out_n >= 2) { store8(out + op + 1, (acc >> 8) & 0xFF); }
+                if (out_n >= 3) { store8(out + op + 2, acc & 0xFF); }
+                op = op + out_n;
+                acc = 0;
+                quad_n = 0;
+                # After the padded quad only whitespace may follow.
+                if (pads != 0) {
+                    while (i < body_end) {
+                        if ((_pem_b64_ct_sextet(load8(pem + i) & 0xFF) >> 8) != 2) {
+                            rc = 0 - 1;
+                            i = body_end;
+                        } else {
+                            i = i + 1;
+                        }
+                    }
+                    if (rc != 0) { break; }
+                }
+            }
+        }
+    }
+    acc = 0;
+    x = 0;
+    _pem_b64_ct_sextet(0);
+    if (rc != 0) { return 0 - 1; }
+    if (quad_n != 0) { return 0 - 1; }   # a partial final quad
+    if (op == 0) { return 0 - 1; }       # an empty body
+    return op;
+}
+
+# ================================================================
 # Public surface
 # ================================================================
 
 # _into variant — caller-provided DER scratch pool.
 fn pem_decode_certs_into(pem, pem_len, out_chain, max_certs,
   der_pool, der_pool_size): i64 {
-    _pem_init();
+    if (_pem_init() != 0) { return 0 - 1; }
 
     if (pem_len < 0) { return 0 - 1; }
     if (max_certs <= 0) { return 0 - 1; }
@@ -400,9 +529,10 @@ fn pem_decode_certs(pem, pem_len, out_chain, max_certs): i64 {
 # the blocks pem_decode_certs_lenient_into walks: every non-negative return of it has
 # decoded + skipped == this count, so a caller sizes out_chain from it (max_certs = this
 # count never runs out of entries). Returns the count (>= 0; 0 for an empty input or no
-# marker), or -1 for pem_len < 0, or a null pem with pem_len > 0.
+# marker), or -1 for pem_len < 0, a null pem with pem_len > 0, or when the decoder's tables
+# cannot be allocated.
 fn pem_count_cert_blocks(pem, pem_len): i64 {
-    _pem_init();
+    if (_pem_init() != 0) { return 0 - 1; }
     if (pem_len < 0) { return 0 - 1; }
     if (pem_len == 0) { return 0; }
     if (pem == 0) { return 0 - 1; }
@@ -423,9 +553,10 @@ fn pem_count_cert_blocks(pem, pem_len): i64 {
 # BEGIN marker, or every block skipped) and writes the number skipped through out_skipped
 # (not written when out_skipped is 0): decoded + skipped == pem_count_cert_blocks.
 # Returns -1, with out_skipped 0, for a bad argument (pem_len < 0, max_certs <= 0,
-# der_pool_size < 0, a null pem / out_chain / der_pool with a non-zero length) or when a
-# WELL-FORMED block finds no room: out_chain already holds max_certs entries, or its DER
-# does not fit the rest of der_pool. A skipped block takes no entry and no pool space,
+# der_pool_size < 0, a null pem / out_chain / der_pool with a non-zero length), when the
+# decoder's tables cannot be allocated, or when a WELL-FORMED block finds no room:
+# out_chain already holds max_certs entries, or its DER does not fit the rest of
+# der_pool. A skipped block takes no entry and no pool space,
 # whatever its size. Room never runs out with max_certs >= pem_count_cert_blocks(pem,
 # pem_len) and der_pool_size >= pem_len. Entries past the returned count are untouched;
 # pool bytes outside the returned entries are scratch. For trust bundles only — where a
@@ -433,8 +564,8 @@ fn pem_count_cert_blocks(pem, pem_len): i64 {
 # pem_decode_certs_into, which fails instead of handing back the next block.
 fn pem_decode_certs_lenient_into(pem, pem_len, out_chain, max_certs,
   der_pool, der_pool_size, out_skipped): i64 {
-    _pem_init();
     if (out_skipped != 0) { store64(out_skipped, 0); }
+    if (_pem_init() != 0) { return 0 - 1; }
     if (pem_len < 0) { return 0 - 1; }
     if (pem == 0) { if (pem_len > 0) { return 0 - 1; } }
     if (out_chain == 0) { return 0 - 1; }

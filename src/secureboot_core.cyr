@@ -4,11 +4,13 @@
 # Reads EFI variables from /sys/firmware/efi/efivars/ to detect
 # secure boot state. Falls back to mokutil subprocess.
 #
-# Every external tool (mokutil, kmodsign, modinfo, ls) is exec'd by an
+# Every external tool (mokutil, kmodsign, sign-file, ls) is exec'd by an
 # ABSOLUTE path resolved from a fixed trusted-directory list by
 # `_sb_tool_path` — never by bare name, never via $PATH (audit M5, 3.13.0).
+# modinfo is no longer run at all (3.14.1): secureboot_verify_module reads the
+# module file's own signature trailer.
 #
-# Requires: src/error.cyr, lib/syscalls.cyr, lib/io.cyr, lib/process.cyr
+# Requires: src/error.cyr, lib/syscalls.cyr, lib/io.cyr, lib/process.cyr, lib/freelist.cyr
 
 # ================================================================
 # Secure Boot state constants
@@ -28,16 +30,27 @@ enum SecureBootState {
 # The SecureBoot variable GUID
 # Full path: /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 
+# An efivarfs file is the variable's 4-byte attribute word followed by its payload.
+# SB_EFIVAR_MAX bounds a whole-variable read (efivarfs hands back the whole variable; dbx,
+# db and MokListRT are kilobytes, never near a MiB). SB_EFI_VARIABLE_NON_VOLATILE is the
+# attribute bit the kernel's EFI stub tests on MokSBStateRT (see secureboot_detect_state).
+enum SbEfiVar { SB_EFIVAR_MAX = 1048576; SB_EFI_VARIABLE_NON_VOLATILE = 1; }
+
 # ================================================================
 # EFI variable reading
 # ================================================================
 
-# Read a raw EFI variable from sysfs.
-# path: full path to the EFI variable file.
-# Returns Result: Ok(data_ptr) where data_ptr points to { value_byte, size }.
-# EFI variables have a 4-byte attributes header followed by the payload.
+# Read a whole EFI variable file (`path`, e.g. /sys/firmware/efi/efivars/dbx-<guid>).
+# Returns Result: Ok(data) or Err. `data` is a 16-byte record { +0 pointer to the raw bytes
+# (4-byte attribute word, then the payload), +8 total bytes read, header included }; read it
+# with secureboot_efi_var_size / secureboot_efi_var_payload_byte and release it with
+# secureboot_efi_var_free (both blocks are `fl_alloc`). Err when the file cannot be opened or
+# read, is shorter than 5 bytes, or is larger than SB_EFIVAR_MAX (1 MiB).
 #
-# Layout of returned struct: { attrs (4 bytes at +0), payload_byte at +4, total_size at +8 }
+# 3.14.1 (audit OSI-13): this made ONE 256-byte read and returned Ok with the count, so any
+# variable past 252 payload bytes — PK, KEK, db, dbx, MokList — came back silently cut at 256
+# bytes (this host's 10,620-byte dbx read as 256), and a revocation check over it missed every
+# later entry. It now reads to end-of-file, and a variable over the cap is an Err, not a prefix.
 fn secureboot_read_efi_variable(path): i64 {
     if (path == 0) {
         return sigil_err_invalid_argument("efi variable path is null");
@@ -57,39 +70,148 @@ fn secureboot_read_efi_variable(path): i64 {
         return sigil_err_io(0 - fd, "failed to open efi variable");
     }
 
-    # Read up to 256 bytes (EFI variables are typically small)
-    var buf = alloc(256);
-    memset(buf, 0, 256);
-    var nread = file_read(fd, buf, 256);
-    # 3.13.0: closed here, once, for every exit below. This was a
-    # `defer { file_close(fd); }`, which cyrius 6.6.0-6.6.6 skips when the fn returns
-    # a value-form Result — so every read, successful or not, leaked the fd.
+    # 3.13.0: every exit below closes `fd` itself. This was a `defer { file_close(fd); }`,
+    # which cyrius 6.6.0-6.6.6 skips when the fn returns a value-form Result.
+    # 64 KiB first: every efivarfs read(2) fetches the whole variable from firmware, so a
+    # buffer that holds any real variable keeps the read to two calls (data, then EOF).
+    var cap = 65536;
+    var buf = fl_alloc(cap);
+    if (buf == 0) {
+        file_close(fd);
+        return sigil_err_io(ENOMEM, "efi variable buffer");
+    }
+    var total = 0;
+    var reading = 1;
+    while (reading == 1) {
+        if (total == cap) {
+            if (cap >= SB_EFIVAR_MAX) {
+                # Full at the cap: one more byte tells a variable of exactly the cap (EOF)
+                # from a larger one.
+                var probe[8];
+                var pn = file_read(fd, &probe, 1);
+                if (pn != 0) {
+                    fl_free(buf);
+                    file_close(fd);
+                    if (pn < 0) { return sigil_err_io(0 - pn, "failed to read efi variable"); }
+                    return sigil_err_invalid_argument("efi variable larger than 1 MiB");
+                }
+                reading = 0;
+            } else {
+                var ncap = cap * 2;
+                if (ncap > SB_EFIVAR_MAX) { ncap = SB_EFIVAR_MAX; }
+                var nbuf = fl_alloc(ncap);
+                if (nbuf == 0) {
+                    fl_free(buf);
+                    file_close(fd);
+                    return sigil_err_io(ENOMEM, "efi variable buffer");
+                }
+                memcpy(nbuf, buf, total);
+                fl_free(buf);
+                buf = nbuf;
+                cap = ncap;
+            }
+        }
+        if (reading == 1) {
+            var n = file_read(fd, buf + total, cap - total);
+            if (n < 0) {
+                fl_free(buf);
+                file_close(fd);
+                return sigil_err_io(0 - n, "failed to read efi variable");
+            }
+            if (n == 0) { reading = 0; } else { total = total + n; }
+        }
+    }
     file_close(fd);
 
-    if (nread < 0) {
-        return sigil_err_io(0 - nread, "failed to read efi variable");
-    }
-
-    if (nread < 5) {
+    if (total < 5) {
+        fl_free(buf);
         return sigil_err_invalid_argument("efi variable too short (need 4-byte header + payload)");
     }
 
-    # Return the buffer with read count in a result struct
-    var result = alloc(16);
-    store64(result, buf);      # pointer to data
-    store64(result + 8, nread); # bytes read
+    var result = fl_alloc(16);
+    if (result == 0) {
+        fl_free(buf);
+        return sigil_err_io(ENOMEM, "efi variable record");
+    }
+    store64(result, buf);        # pointer to the raw bytes
+    store64(result + 8, total);  # bytes read, the 4-byte header included
     return Ok(result);
 }
 
-# Get the payload byte at index (after the 4-byte attributes header).
+# Payload byte `index` (counted after the 4-byte attribute word) of a variable read by
+# secureboot_read_efi_variable, or -1 when `index` is negative or past the payload (3.14.1:
+# the read buffer is now exactly the variable's size, so an unchecked index would read past it).
 fn secureboot_efi_var_payload_byte(data, index): i64 {
+    if (index < 0) { return 0 - 1; }
+    if (index >= load64(data + 8) - 4) { return 0 - 1; }   # no `4 + index` to overflow
     var buf = load64(data);
     return load8(buf + 4 + index);
 }
 
-# Get total bytes read.
+# Total bytes of a variable read by secureboot_read_efi_variable, the 4-byte attribute word
+# included.
 fn secureboot_efi_var_size(data): i64 {
     return load64(data + 8);
+}
+
+# Release a record returned by secureboot_read_efi_variable (its byte buffer and the record
+# itself). A null `data` is ignored. Returns 0.
+fn secureboot_efi_var_free(data): i64 {
+    if (data == 0) { return 0; }
+    fl_free(load64(data));
+    fl_free(data);
+    return 0;
+}
+
+# Read the first `want` bytes of the efivarfs file `path` into the caller's `out` (at least
+# `want` bytes), stopping early only at end-of-file. Returns the count, or a negative errno.
+# Allocates nothing: the Secure Boot state queries poll through this (audit OSI-14 — each poll
+# used to leave 272+ bytes of bump heap behind). Every efivarfs read(2) is a firmware
+# GetVariable call, so it does not read on to confirm end-of-file once it has `want` bytes.
+fn _sb_efivar_head(path, out, want): i64 {
+    var fd = xopen(path, O_RDONLY);
+    if (fd < 0) { return fd; }
+    var total = 0;
+    while (total < want) {
+        var n = file_read(fd, out + total, want - total);
+        if (n < 0) {
+            file_close(fd);
+            return n;
+        }
+        if (n == 0) { break; }
+        total = total + n;
+    }
+    file_close(fd);
+    return total;
+}
+
+# Total size in bytes of the efivarfs file `path` (attribute word included), read to
+# end-of-file through one transient 64 KiB `fl_alloc` buffer (each efivarfs read(2) fetches the
+# whole variable from firmware, so large reads keep that to two for any real variable); a
+# negative errno when it cannot be read or passes SB_EFIVAR_MAX.
+fn _sb_efivar_size(path): i64 {
+    var fd = xopen(path, O_RDONLY);
+    if (fd < 0) { return fd; }
+    var rb = fl_alloc(65536);
+    if (rb == 0) {
+        file_close(fd);
+        return 0 - ENOMEM;
+    }
+    var total = 0;
+    var err = 0;
+    while (err == 0) {
+        var n = file_read(fd, rb, 65536);
+        if (n < 0) { err = n; }
+        elif (n == 0) { break; }
+        else {
+            total = total + n;
+            if (total > SB_EFIVAR_MAX) { err = 0 - 27; }   # -EFBIG
+        }
+    }
+    fl_free(rb);
+    file_close(fd);
+    if (err != 0) { return err; }
+    return total;
 }
 
 # ================================================================
@@ -105,25 +227,27 @@ fn secureboot_efi_var_size(data): i64 {
 # (/usr/sbin/cryptsetup) and tpm_core.cyr (/usr/bin/tpm2_*) already use — and
 # a tool found in none of them FAILS CLOSED. The cwd and $PATH are never used.
 
-# `dir` + `name` if that file exists and is executable, else 0. Always 0 on Windows, where
-# "/usr/bin/" is a drive-relative directory another local user can plant
-# (agnosys_rooted_paths_untrusted). CHANGELOG [3.13.9].
-fn _sb_tool_in(dir, name): i64 {
+# Write `dir` + `name` (NUL-terminated) into `out` (`cap` bytes) and return 1 if that file
+# exists and is executable, else 0. Always 0 on Windows, where "/usr/bin/" is a
+# drive-relative directory another local user can plant (agnosys_rooted_paths_untrusted).
+# CHANGELOG [3.13.9]. 3.14.1 (audit OSI-14): the candidate is built in the caller's buffer;
+# the per-directory alloc this used was never freed, a miss included.
+fn _sb_tool_in(dir, name, out, cap): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) { return 0; }
     var dl = strlen(dir);
     var nl = strlen(name);
-    var p = alloc(dl + nl + 1);
-    memcpy(p, dir, dl);
-    memcpy(p + dl, name, nl);
-    store8(p + dl + nl, 0);
-    if (sys_access(p, 1) == 0) { return p; }   # 1 = X_OK
+    if (dl + nl + 1 > cap) { return 0; }
+    memcpy(out, dir, dl);
+    memcpy(out + dl, name, nl);
+    store8(out + dl + nl, 0);
+    if (sys_access(out, 1) == 0) { return 1; }   # 1 = X_OK
     return 0;
 }
 
-# Absolute path of tool `name` from the trusted dirs (/usr/bin, /usr/sbin, /bin,
-# /sbin, in that order), or 0 if it is in none of them. A null or empty name, or
-# one containing '/', is rejected (0): only a plain name is resolved.
-fn _sb_tool_path(name): i64 {
+# Resolve tool `name` from the trusted dirs (/usr/bin, /usr/sbin, /bin, /sbin, in that
+# order) into the caller's `out` (`cap` bytes). Returns 1 when found, else 0. A null or empty
+# name, or one containing '/', is rejected (0): only a plain name is resolved.
+fn _sb_tool_path_into(name, out, cap): i64 {
     if (name == 0) { return 0; }
     var nl = strlen(name);
     if (nl == 0) { return 0; }
@@ -132,10 +256,38 @@ fn _sb_tool_path(name): i64 {
         if (load8(name + i) == 47) { return 0; }   # '/'
         i = i + 1;
     }
-    var p = _sb_tool_in("/usr/bin/", name);
-    if (p == 0) { p = _sb_tool_in("/usr/sbin/", name); }
-    if (p == 0) { p = _sb_tool_in("/bin/", name); }
-    if (p == 0) { p = _sb_tool_in("/sbin/", name); }
+    if (_sb_tool_in("/usr/bin/", name, out, cap) == 1) { return 1; }
+    if (_sb_tool_in("/usr/sbin/", name, out, cap) == 1) { return 1; }
+    if (_sb_tool_in("/bin/", name, out, cap) == 1) { return 1; }
+    if (_sb_tool_in("/sbin/", name, out, cap) == 1) { return 1; }
+    return 0;
+}
+
+# Absolute path of tool `name` from the trusted dirs (see _sb_tool_path_into) as a fresh
+# C string (bump `alloc`, only when found), or 0 if it is in none of them.
+fn _sb_tool_path(name): i64 {
+    var cand[256];
+    if (_sb_tool_path_into(name, &cand, 256) == 0) { return 0; }
+    var cl = strlen(&cand);
+    var p = alloc(cl + 1);
+    if (p == 0) { return 0; }
+    memcpy(p, &cand, cl + 1);
+    return p;
+}
+
+# `path` as a tool operand that cannot be read as an option (audit SWEEP-10): a path that
+# starts with '-' comes back as "./" + path (a fresh bump `alloc`), the same file; any other
+# path comes back unchanged. kmodsign and sign-file parse options with GNU getopt, which
+# permutes, so an operand named "-d" anywhere in argv switched sign-file to a detached
+# signature. Returns 0 only if the copy cannot be allocated.
+fn _sb_operand(path): i64 {
+    if (load8(path) != 45) { return path; }   # '-'
+    var pl = strlen(path);
+    var p = alloc(pl + 3);
+    if (p == 0) { return 0; }
+    store8(p, 46);       # '.'
+    store8(p + 1, 47);   # '/'
+    memcpy(p + 2, path, pl + 1);
     return p;
 }
 
@@ -143,36 +295,100 @@ fn _sb_tool_path(name): i64 {
 # Secure Boot state detection
 # ================================================================
 
-# SB_* state from `mokutil --sb-state` (the fallback when the SecureBoot EFI
-# variable is unreadable). SB_NOT_SUPPORTED when mokutil is not in the trusted
-# dirs, fails, or prints nothing.
-fn _secureboot_state_from_mokutil(): i64 {
-    var mokutil = _sb_tool_path("mokutil");
-    if (mokutil == 0) { return SB_NOT_SUPPORTED; }
-    var mok_args = vec_new();
-    vec_push(mok_args, mokutil);
-    vec_push(mok_args, "--sb-state");
-    var mokbuf = alloc(4096);
-    memset(mokbuf, 0, 4096);
-    var mok_n = agnosys_capture_n(mok_args, mokbuf, 4095, 0);
-    if (mok_n <= 0) { return SB_NOT_SUPPORTED; }
-    # Substring search for known patterns using memeq
-    var output = mokbuf;
-    var outlen = strlen(output);
-    var i = 0;
-    while (i < outlen) {
-        if (i + 7 <= outlen && memeq(output + i, "enabled", 7) == 1) {
-            return SB_ENABLED;
-        }
-        if (i + 8 <= outlen && memeq(output + i, "disabled", 8) == 1) {
+# SB_* state from the leading bytes of three efivarfs files — SecureBoot, SetupMode and
+# shim's MokSBStateRT — each as read (4-byte attribute word, then the payload) with its byte
+# count; a count under 5 means "absent or unreadable". Returns 0 when SecureBoot itself is
+# unusable (the caller falls back to mokutil). Pure: no I/O, so the decision is testable.
+#
+# 3.14.1 (audit OSI-3): SB_ENABLED now also requires that shim's validation is on. After
+# `mokutil --disable-validation` shim sets the VOLATILE variable MokSBStateRT to 1 and boots
+# unverified code, and the kernel's EFI stub (efi_get_secureboot) reports that boot as Secure
+# Boot DISABLED, with lockdown following it. This said ENABLED — sigil_sb_enforcing() == 1 on
+# a boot chain nothing verified. Mirrors the stub exactly: MokSBStateRT counts only when its
+# payload byte is 1 AND its attributes lack NON_VOLATILE; any other value, or no variable, is
+# no override.
+fn _sb_state_from_efivars(sb, sb_n, sm, sm_n, mok, mok_n): i64 {
+    if (sb_n < 5) { return 0; }
+    if (load8(sb + 4) != 1) { return SB_DISABLED; }
+    if (sm_n >= 5) {
+        if (load8(sm + 4) == 1) { return SB_SETUP_MODE; }
+    }
+    if (mok_n >= 5) {
+        var attrs = load32(mok) & 0xFFFFFFFF;
+        if (load8(mok + 4) == 1 && (attrs & SB_EFI_VARIABLE_NON_VOLATILE) == 0) {
             return SB_DISABLED;
         }
-        if (i + 5 <= outlen && memeq(output + i, "setup", 5) == 1) {
-            return SB_SETUP_MODE;
-        }
+    }
+    return SB_ENABLED;
+}
+
+# 1 if the `n` bytes at `p` contain `needle` (a C string), else 0.
+fn _sb_span_has(p, n, needle): i64 {
+    var nl = strlen(needle);
+    var i = 0;
+    while (i + nl <= n) {
+        if (memeq(p + i, needle, nl) == 1) { return 1; }
         i = i + 1;
     }
+    return 0;
+}
+
+# SB_* state from `mokutil --sb-state` output (`n` bytes at `buf`), read line by line. Pure.
+#
+# mokutil prints "SecureBoot enabled" and, when shim's validation is off, a second line
+# "SecureBoot validation is disabled in shim"; or "SecureBoot disabled", plus "Platform is in
+# Setup Mode" in setup mode. 3.14.1 (audit OSI-3): this scanned the whole output byte by byte
+# and returned at the first "enabled", which comes before "validation is disabled" — so the
+# shim-disabled boot read as SB_ENABLED. Precedence now: any "validation is disabled" line ->
+# SB_DISABLED; any "Setup Mode" line -> SB_SETUP_MODE (the old lowercase "setup" never matched
+# mokutil's capitalised line); a "SecureBoot disabled" line -> SB_DISABLED; and only then a
+# line that is exactly "SecureBoot enabled" -> SB_ENABLED. Anything else -> SB_DISABLED.
+fn _sb_state_from_mokutil_text(buf, n): i64 {
+    var shim_off = 0;
+    var setup = 0;
+    var dis = 0;
+    var en = 0;
+    var pos = 0;
+    while (pos < n) {
+        var ls = pos;
+        while (pos < n && load8(buf + pos) != 10) { pos = pos + 1; }
+        var le = pos;
+        if (pos < n) { pos = pos + 1; }
+        while (le > ls && (load8(buf + le - 1) == 13 || load8(buf + le - 1) == 32)) { le = le - 1; }
+        var ll = le - ls;
+        if (_sb_span_has(buf + ls, ll, "validation is disabled") == 1) { shim_off = 1; }
+        if (_sb_span_has(buf + ls, ll, "Setup Mode") == 1) { setup = 1; }
+        if (ll == 19 && memeq(buf + ls, "SecureBoot disabled", 19) == 1) { dis = 1; }
+        if (ll == 18 && memeq(buf + ls, "SecureBoot enabled", 18) == 1) { en = 1; }
+    }
+    if (shim_off == 1) { return SB_DISABLED; }
+    if (setup == 1) { return SB_SETUP_MODE; }
+    if (dis == 1) { return SB_DISABLED; }
+    if (en == 1) { return SB_ENABLED; }
     return SB_DISABLED;
+}
+
+# SB_* state from `mokutil --sb-state` (the fallback when the SecureBoot EFI
+# variable is unreadable). SB_NOT_SUPPORTED when mokutil is not in the trusted
+# dirs, fails, or prints nothing. 3.14.1 (audit OSI-14): the tool path, the argv and
+# the output buffer are per-call stack storage; each poll used to leave about 4.3 KB of
+# bump heap behind.
+fn _secureboot_state_from_mokutil(): i64 {
+    var mokutil[256];
+    if (_sb_tool_path_into("mokutil", &mokutil, 256) == 0) { return SB_NOT_SUPPORTED; }
+    # A two-element argv in vec.cyr's documented { data, len, cap } header layout (the
+    # capture helper only calls vec_len / vec_get on it), so no vec is allocated.
+    var argd[16];
+    store64(&argd, &mokutil);
+    store64(&argd + 8, "--sb-state");
+    var argv[24];
+    store64(&argv, &argd);
+    store64(&argv + 8, 2);
+    store64(&argv + 16, 2);
+    var mokbuf[4096];
+    var mok_n = agnosys_capture_n(&argv, &mokbuf, 4095, 0);
+    if (mok_n <= 0) { return SB_NOT_SUPPORTED; }
+    return _sb_state_from_mokutil_text(&mokbuf, mok_n);
 }
 
 # Detect the current Secure Boot state.
@@ -180,6 +396,10 @@ fn _secureboot_state_from_mokutil(): i64 {
 # anything: "/sys/firmware/efi/..." is drive-relative there (agnosys_rooted_paths_untrusted).
 # Through 3.13.8 the only thing between a planted C:\sys\firmware\efi and this function's
 # answer was `file_exists` failing on a directory there. CHANGELOG [3.13.9].
+#
+# SB_ENABLED means: SecureBoot = 1, SetupMode != 1, and shim's validation is not switched
+# off (MokSBStateRT, see _sb_state_from_efivars) — the same answer the kernel's EFI stub
+# gives. Since 3.14.1 the efivarfs path allocates nothing (audit OSI-14).
 fn secureboot_detect_state(): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) { return Ok(SB_NOT_SUPPORTED); }
     # Check if EFI is available. `file_exists` (io.cyr) rather than a raw
@@ -191,35 +411,24 @@ fn secureboot_detect_state(): i64 {
         return Ok(SB_NOT_SUPPORTED);
     }
 
-    # Try reading SecureBoot EFI variable
-    var sb_path = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
-    var res_tag, res = secureboot_read_efi_variable(sb_path);
-    if (is_ok(res_tag) == 1) {
-        var data = res;
-        var size = secureboot_efi_var_size(data);
-        if (size >= 5) {
-            var value = secureboot_efi_var_payload_byte(data, 0);
-            if (value == 1) {
-                # Check SetupMode
-                var sp = "/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c";
-                var setup_res_tag, setup_res = secureboot_read_efi_variable(sp);
-                if (is_ok(setup_res_tag) == 1) {
-                    var setup_data = setup_res;
-                    var setup_size = secureboot_efi_var_size(setup_data);
-                    if (setup_size >= 5) {
-                        var setup_val = secureboot_efi_var_payload_byte(setup_data, 0);
-                        if (setup_val == 1) {
-                            return Ok(SB_SETUP_MODE);
-                        }
-                    }
-                }
-                return Ok(SB_ENABLED);
-            }
-            else {
-                return Ok(SB_DISABLED);
-            }
+    var sb[8];
+    var sm[8];
+    var mok[8];
+    var sb_n = _sb_efivar_head(
+      "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", &sb, 5);
+    var sm_n = 0;
+    var mok_n = 0;
+    if (sb_n >= 5) {
+        if (load8(&sb + 4) == 1) {
+            sm_n = _sb_efivar_head(
+              "/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c", &sm, 5);
+            mok_n = _sb_efivar_head(
+              "/sys/firmware/efi/efivars/MokSBStateRT-605dab50-e046-4300-abb6-3dd810dd8b23",
+              &mok, 5);
         }
     }
+    var st = _sb_state_from_efivars(&sb, sb_n, &sm, sm_n, &mok, mok_n);
+    if (st != 0) { return Ok(st); }
 
     # Fallback: mokutil --sb-state (SB_NOT_SUPPORTED when mokutil is absent from
     # the trusted dirs or fails — cannot determine).
@@ -231,7 +440,7 @@ fn secureboot_detect_state(): i64 {
 # ================================================================
 
 # 1 if a SB_* state means Secure Boot is actively enforcing (SB_ENABLED), else 0.
-fn secureboot_is_enforcing(state): i64 {
+fn secureboot_is_enforcing(state): bool {
     return state == SB_ENABLED;
 }
 
@@ -255,8 +464,10 @@ struct secureboot_key { subject; issuer; fingerprint; not_before; not_after; }
 
 # Allocate a 40-byte EnrolledKey (`secureboot_key_*` accessors) holding the given C-string
 # pointers as-is (no copy). Bump `alloc`, never freed.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn secureboot_enrolled_key_new(subject, issuer, fingerprint, not_before, not_after): i64 {
     var k = alloc(40);
+    if (k == 0) { return 0; }
     secureboot_key_set_subject(k, subject);
     secureboot_key_set_issuer(k, issuer);
     secureboot_key_set_fingerprint(k, fingerprint);
@@ -302,9 +513,11 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
         if (trimlen >= 5 && memeq(output + lp, "[key ", 5) == 1) {
             # Save previous key if any
             if (in_key == 1 && strlen(cur_fingerprint) > 0) {
-                vec_push(keys, secureboot_enrolled_key_new(
-                    cur_subject, cur_issuer, cur_fingerprint,
-                    cur_not_before, cur_not_after));
+                var k = secureboot_enrolled_key_new(
+                  cur_subject, cur_issuer, cur_fingerprint,
+                  cur_not_before, cur_not_after);
+                if (k == 0) { return 0; }
+                vec_push(keys, k);
             }
             cur_subject = "";
             cur_issuer = "";
@@ -326,6 +539,7 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
             }
             var fp_len = lend - fp_start;
             var fp = alloc(fp_len + 1);
+            if (fp == 0) { return 0; }
             var fi = 0;
             var fo = 0;
             while (fi < fp_len) {
@@ -347,6 +561,7 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
             }
             var s_len = lend - s_start;
             cur_subject = alloc(s_len + 1);
+            if (cur_subject == 0) { return 0; }
             memcpy(cur_subject, output + s_start, s_len);
             store8(cur_subject + s_len, 0);
         }
@@ -357,6 +572,7 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
             }
             var i_len = lend - i_start;
             cur_issuer = alloc(i_len + 1);
+            if (cur_issuer == 0) { return 0; }
             memcpy(cur_issuer, output + i_start, i_len);
             store8(cur_issuer + i_len, 0);
         }
@@ -367,6 +583,7 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
             }
             var vf_len = lend - vf_start;
             cur_not_before = alloc(vf_len + 1);
+            if (cur_not_before == 0) { return 0; }
             memcpy(cur_not_before, output + vf_start, vf_len);
             store8(cur_not_before + vf_len, 0);
         }
@@ -377,6 +594,7 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
             }
             var vu_len = lend - vu_start;
             cur_not_after = alloc(vu_len + 1);
+            if (cur_not_after == 0) { return 0; }
             memcpy(cur_not_after, output + vu_start, vu_len);
             store8(cur_not_after + vu_len, 0);
         }
@@ -384,13 +602,19 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
 
     # Save last key
     if (in_key == 1 && strlen(cur_fingerprint) > 0) {
-        vec_push(keys, secureboot_enrolled_key_new(
-            cur_subject, cur_issuer, cur_fingerprint,
-            cur_not_before, cur_not_after));
+        var k = secureboot_enrolled_key_new(
+          cur_subject, cur_issuer, cur_fingerprint,
+          cur_not_before, cur_not_after);
+        if (k == 0) { return 0; }
+        vec_push(keys, k);
     }
 
     return keys;
 }
+
+# Capture buffer for the two tool listings below (mokutil --list-enrolled, ls of efivars):
+# 256 KiB, freed after each call. The capture refuses output past it rather than cut it.
+const _SB_LIST_CAP = 262144;
 
 # List enrolled MOK (Machine Owner Key) certificates.
 # Returns Result: Ok(vec_of_keys) or Err.
@@ -403,14 +627,21 @@ fn secureboot_list_enrolled_keys(): i64 {
     vec_push(args, mokutil);
     vec_push(args, "--list-enrolled");
 
-    var outbuf = alloc(8192);
-    var n = agnosys_capture_n(args, outbuf, 8191, 0);
+    # mokutil prints each certificate in full (a few KB apiece), and the capture fails closed
+    # on output past its buffer (3.14.1, audit POLSYS-5), so the buffer is sized for many keys
+    # and freed after the parse (which copies every field out).
+    var outbuf = fl_alloc(_SB_LIST_CAP + 1);
+    if (outbuf == 0) { return sigil_err_io(ENOMEM, "mokutil output buffer"); }
+    var n = agnosys_capture_n(args, outbuf, _SB_LIST_CAP, 0);
     if (n < 0) {
+        fl_free(outbuf);
         return sigil_err_io(0 - n, "mokutil --list-enrolled failed");
     }
     store8(outbuf + n, 0);
 
     var keys = secureboot_parse_mokutil_list(outbuf, n);
+    fl_free(outbuf);
+    if (keys == 0) { return sigil_err_io(ENOMEM, "enrolled key list"); }
     return Ok(keys);
 }
 
@@ -441,10 +672,14 @@ fn secureboot_enroll_key(der_path): i64 {
     if (mokutil == 0) {
         return sigil_err_io(ENOENT, "mokutil not found in trusted system dirs");
     }
+    var der_op = _sb_operand(der_path);
+    if (der_op == 0) {
+        return sigil_err_io(ENOMEM, "certificate path operand");
+    }
     var args = vec_new();
     vec_push(args, mokutil);
     vec_push(args, "--import");
-    vec_push(args, der_path);
+    vec_push(args, der_op);
 
     var outbuf[1024];
     var n = agnosys_capture_n(args, &outbuf, 1023, 0);
@@ -485,6 +720,16 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
         return sigil_err_invalid_argument("certificate file not found");
     }
 
+    # Every path operand goes to the tools as _sb_operand gives it (audit SWEEP-10): GNU
+    # getopt permutes, so a relative name such as "-d" anywhere in argv was an OPTION —
+    # sign-file -d writes a detached signature instead of signing the module.
+    var mod_op = _sb_operand(module_path);
+    var key_op = _sb_operand(private_key);
+    var crt_op = _sb_operand(certificate);
+    if (mod_op == 0 || key_op == 0 || crt_op == 0) {
+        return sigil_err_io(ENOMEM, "module signing operands");
+    }
+
     # Try kmodsign first — only from the trusted dirs; absent, fall through to
     # sign-file exactly as a failed kmodsign run does.
     var outbuf[1024];
@@ -494,9 +739,9 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
         var args = vec_new();
         vec_push(args, kmodsign);
         vec_push(args, "sha256");
-        vec_push(args, private_key);
-        vec_push(args, certificate);
-        vec_push(args, module_path);
+        vec_push(args, key_op);
+        vec_push(args, crt_op);
+        vec_push(args, mod_op);
         n = agnosys_capture_n(args, &outbuf, 1023, 0);
         if (n >= 0) { return Ok(0); }
     }
@@ -525,6 +770,7 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     var p1_suf_len = strlen(p1_suf);
     var p1_total = p1_pre_len + rlen + p1_suf_len + 1;
     var p1 = alloc(p1_total);
+    if (p1 == 0) { return sigil_err_io(ENOMEM, "sign-file path"); }
     memcpy(p1, p1_pre, p1_pre_len);
     memcpy(p1 + p1_pre_len, release, rlen);
     memcpy(p1 + p1_pre_len + rlen, p1_suf, p1_suf_len);
@@ -543,9 +789,9 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     var args2 = vec_new();
     vec_push(args2, sign_file);
     vec_push(args2, "sha256");
-    vec_push(args2, private_key);
-    vec_push(args2, certificate);
-    vec_push(args2, module_path);
+    vec_push(args2, key_op);
+    vec_push(args2, crt_op);
+    vec_push(args2, mod_op);
 
     n = agnosys_capture_n(args2, &outbuf, 1023, 0);
     if (n < 0) {
@@ -556,7 +802,7 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
 }
 
 # ================================================================
-# Module signature verification
+# Module signature inspection (NOT verification)
 # ================================================================
 
 # ModuleSignatureInfo struct — 4 fields * 8 = 32 bytes.
@@ -569,8 +815,10 @@ struct secureboot_sig { module; has_sig; signer; algorithm; }
 
 # Allocate a 32-byte module-signature record (`secureboot_sig_*` accessors): module path,
 # has_sig flag, signer and algorithm, stored as given (no copy). Bump `alloc`, never freed.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn secureboot_sig_info_new(module_path, has_sig, signer, algo): i64 {
     var s = alloc(32);
+    if (s == 0) { return 0; }
     secureboot_sig_set_module(s, module_path);
     secureboot_sig_set_has_sig(s, has_sig);
     secureboot_sig_set_signer(s, signer);
@@ -578,67 +826,359 @@ fn secureboot_sig_info_new(module_path, has_sig, signer, algo): i64 {
     return s;
 }
 
-# Verify a kernel module's signature using modinfo.
-# Returns Result: Ok(sig_info) or Err.
+# The appended-signature trailer the kernel's module loader reads (kernel/module/signing.c,
+# kernel/module_signature.c): <module> <PKCS#7 SignedData, sig_len bytes> <struct
+# module_signature, 12 bytes: algo, hash, id_type, signer_len, key_id_len, pad[3], sig_len as
+# a big-endian u32> <the 28-byte magic "~Module signature appended~\n">.
+# SB_MODSIG_CLAIMS_MAX bounds the PKCS#7 read for the claim fields (a module signature is a
+# few hundred bytes to a few KiB).
+enum SbModSig {
+    SB_MODSIG_MAGIC_LEN = 28;
+    SB_MODSIG_INFO_LEN = 12;
+    SB_MODSIG_TAIL_LEN = 40;
+    SB_PKEY_ID_PKCS7 = 2;
+    SB_MODSIG_CLAIMS_MAX = 65536;
+    SB_MODSIG_SIGNER_MAX = 255;
+}
+
+# sig_len when the last 40 bytes of a `size`-byte file (`tail`) are a trailer the kernel's
+# mod_check_sig accepts — the magic, id_type PKEY_ID_PKCS7, algo / hash / signer_len /
+# key_id_len / pad all 0, and 0 < sig_len < (size - 28) - 12, so the signature fits in the
+# file with at least one byte of module before it — else 0. Pure: no I/O.
+fn _sb_modsig_check(tail, size): i64 {
+    if (size < SB_MODSIG_TAIL_LEN + 2) { return 0; }
+    if (memeq(tail + SB_MODSIG_INFO_LEN, "~Module signature appended~", 27) == 0) { return 0; }
+    if (load8(tail + SB_MODSIG_TAIL_LEN - 1) != 10) { return 0; }
+    if (load8(tail + 2) != SB_PKEY_ID_PKCS7) { return 0; }
+    var z = load8(tail) | load8(tail + 1) | load8(tail + 3) | load8(tail + 4);
+    z = z | load8(tail + 5) | load8(tail + 6) | load8(tail + 7);
+    if (z != 0) { return 0; }
+    var sig_len = (load8(tail + 8) << 24) | (load8(tail + 9) << 16);
+    sig_len = sig_len | (load8(tail + 10) << 8) | load8(tail + 11);
+    if (sig_len == 0) { return 0; }
+    var modlen = size - SB_MODSIG_MAGIC_LEN;
+    if (sig_len >= modlen - SB_MODSIG_INFO_LEN) { return 0; }
+    return sig_len;
+}
+
+# One DER element at `off` within [off, end) of `p`: writes { tag, content offset, content
+# length } into `h` (24 bytes) and returns the offset just past the element, or -1 when it is
+# not a definite-length element that fits before `end`. Multi-byte tags, the indefinite
+# length and long-form lengths over 3 bytes are refused.
+fn _sb_der_next(p, off, end, h): i64 {
+    if (off < 0 || off + 2 > end) { return 0 - 1; }
+    var tag = load8(p + off);
+    if ((tag & 31) == 31) { return 0 - 1; }
+    var lb = load8(p + off + 1);
+    var pos = off + 2;
+    var len = lb;
+    if (lb >= 128) {
+        var nb = lb & 127;
+        if (nb == 0 || nb > 3) { return 0 - 1; }
+        if (pos + nb > end) { return 0 - 1; }
+        len = 0;
+        var i = 0;
+        while (i < nb) {
+            len = (len << 8) | load8(p + pos + i);
+            i = i + 1;
+        }
+        pos = pos + nb;
+    }
+    if (len > end - pos) { return 0 - 1; }
+    store64(h, tag);
+    store64(h + 8, pos);
+    store64(h + 16, len);
+    return pos + len;
+}
+
+# Value of one lowercase hex digit (or uppercase), -1 for any other byte.
+fn _sb_hexval(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+# 1 if the `n` bytes at `p` equal the bytes the hex string `hex` spells, else 0. For
+# comparing an OID's content octets with a constant; public data, so it may stop early.
+fn _sb_eq_hex(p, n, hex): i64 {
+    if (strlen(hex) != n * 2) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var b = (_sb_hexval(load8(hex + i * 2)) << 4) | _sb_hexval(load8(hex + i * 2 + 1));
+        if (load8(p + i) != b) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Name of the digest algorithm whose OID content octets are the `n` bytes at `p`, as kmod's
+# modinfo prints it ("sha256", ...), or "" for one it does not know.
+fn _sb_digest_name(p, n): i64 {
+    if (_sb_eq_hex(p, n, "608648016503040201") == 1) { return "sha256"; }
+    if (_sb_eq_hex(p, n, "608648016503040202") == 1) { return "sha384"; }
+    if (_sb_eq_hex(p, n, "608648016503040203") == 1) { return "sha512"; }
+    if (_sb_eq_hex(p, n, "608648016503040204") == 1) { return "sha224"; }
+    if (_sb_eq_hex(p, n, "608648016503040208") == 1) { return "sha3-256"; }
+    if (_sb_eq_hex(p, n, "608648016503040209") == 1) { return "sha3-384"; }
+    if (_sb_eq_hex(p, n, "60864801650304020a") == 1) { return "sha3-512"; }
+    if (_sb_eq_hex(p, n, "2b0e03021a") == 1) { return "sha1"; }
+    return "";
+}
+
+# The issuer name's claimed signer, as kmod's modinfo picks it: the first commonName in the
+# Name whose content is [nm, nm_end) of `p`, else the last attribute value in it. A fresh
+# C string (bump `alloc`), at most SB_MODSIG_SIGNER_MAX bytes, with every control byte
+# replaced by '?' so the claim cannot inject lines into a log; "" when the Name holds none.
+fn _sb_name_signer(p, nm, nm_end): i64 {
+    var h[24];
+    var cn_off = 0 - 1;
+    var cn_len = 0;
+    var last_off = 0 - 1;
+    var last_len = 0;
+    var q = nm;
+    while (q < nm_end) {
+        var nq = _sb_der_next(p, q, nm_end, &h);
+        if (nq < 0 || load64(&h) != 0x31) { return ""; }
+        var rs = load64(&h + 8);
+        var re = rs + load64(&h + 16);
+        while (rs < re) {
+            var nr = _sb_der_next(p, rs, re, &h);
+            if (nr < 0 || load64(&h) != 0x30) { return ""; }
+            var av = load64(&h + 8);
+            var av_end = av + load64(&h + 16);
+            var nv = _sb_der_next(p, av, av_end, &h);
+            if (nv < 0 || load64(&h) != 6) { return ""; }
+            var is_cn = _sb_eq_hex(p + load64(&h + 8), load64(&h + 16), "550403");
+            if (_sb_der_next(p, nv, av_end, &h) < 0) { return ""; }
+            if ((load64(&h) & 0x20) == 0) {
+                last_off = load64(&h + 8);
+                last_len = load64(&h + 16);
+                if (is_cn == 1 && cn_off < 0) {
+                    cn_off = last_off;
+                    cn_len = last_len;
+                }
+            }
+            rs = nr;
+        }
+        q = nq;
+    }
+    var so = cn_off;
+    var sl = cn_len;
+    if (so < 0) {
+        so = last_off;
+        sl = last_len;
+    }
+    if (so < 0) { return ""; }
+    if (sl > SB_MODSIG_SIGNER_MAX) { sl = SB_MODSIG_SIGNER_MAX; }
+    var s = alloc(sl + 1);
+    if (s == 0) { return ""; }
+    var i = 0;
+    while (i < sl) {
+        var c = load8(p + so + i);
+        if (c < 32 || c == 127) { c = 63; }   # '?'
+        store8(s + i, c);
+        i = i + 1;
+    }
+    store8(s + sl, 0);
+    return s;
+}
+
+# Claimed signer and digest algorithm of a PKCS#7 SignedData (`n` bytes at `p`), read from
+# its first SignerInfo: the issuer of issuerAndSerialNumber (see _sb_name_signer; "" for a
+# subjectKeyIdentifier signer) and digestAlgorithm. Writes the two C strings to out+0 / out+8
+# ("" for whatever cannot be read) and returns 1 when the structure parsed down to the
+# digestAlgorithm, else 0. Reads only within [p, p+n). NOTHING HERE IS AUTHENTICATED: the
+# signature is never checked, and anyone can write any issuer into one that does not verify.
+fn _sb_pkcs7_claims(p, n, out): i64 {
+    store64(out, "");
+    store64(out + 8, "");
+    var h[24];
+    if (_sb_der_next(p, 0, n, &h) < 0 || load64(&h) != 0x30) { return 0; }
+    var ci = load64(&h + 8);
+    var ci_end = ci + load64(&h + 16);
+    var q = _sb_der_next(p, ci, ci_end, &h);
+    if (q < 0 || load64(&h) != 6) { return 0; }
+    if (_sb_eq_hex(p + load64(&h + 8), load64(&h + 16), "2a864886f70d010702") == 0) { return 0; }
+    if (_sb_der_next(p, q, ci_end, &h) < 0 || load64(&h) != 0xA0) { return 0; }
+    var a0 = load64(&h + 8);
+    var a0_end = a0 + load64(&h + 16);
+    if (_sb_der_next(p, a0, a0_end, &h) < 0 || load64(&h) != 0x30) { return 0; }
+    var sd = load64(&h + 8);
+    var sd_end = sd + load64(&h + 16);
+    q = _sb_der_next(p, sd, sd_end, &h);                 # version
+    if (q < 0 || load64(&h) != 2) { return 0; }
+    q = _sb_der_next(p, q, sd_end, &h);                  # digestAlgorithms
+    if (q < 0 || load64(&h) != 0x31) { return 0; }
+    q = _sb_der_next(p, q, sd_end, &h);                  # encapContentInfo
+    if (q < 0 || load64(&h) != 0x30) { return 0; }
+    q = _sb_der_next(p, q, sd_end, &h);
+    if (q >= 0 && load64(&h) == 0xA0) { q = _sb_der_next(p, q, sd_end, &h); }   # certificates
+    if (q >= 0 && load64(&h) == 0xA1) { q = _sb_der_next(p, q, sd_end, &h); }   # crls
+    if (q < 0 || load64(&h) != 0x31) { return 0; }       # signerInfos
+    var ss = load64(&h + 8);
+    var ss_end = ss + load64(&h + 16);
+    if (_sb_der_next(p, ss, ss_end, &h) < 0 || load64(&h) != 0x30) { return 0; }
+    var si = load64(&h + 8);
+    var si_end = si + load64(&h + 16);
+    q = _sb_der_next(p, si, si_end, &h);                 # version
+    if (q < 0 || load64(&h) != 2) { return 0; }
+    var sid = q;
+    q = _sb_der_next(p, sid, si_end, &h);                # sid
+    if (q < 0) { return 0; }
+    var signer = "";
+    if (load64(&h) == 0x30) {
+        var ias = load64(&h + 8);
+        var ias_end = ias + load64(&h + 16);
+        if (_sb_der_next(p, ias, ias_end, &h) < 0 || load64(&h) != 0x30) { return 0; }
+        signer = _sb_name_signer(p, load64(&h + 8), load64(&h + 8) + load64(&h + 16));
+    } elif (load64(&h) != 0x80) {
+        return 0;
+    }
+    if (_sb_der_next(p, q, si_end, &h) < 0 || load64(&h) != 0x30) { return 0; }
+    var da = load64(&h + 8);
+    var da_end = da + load64(&h + 16);
+    if (_sb_der_next(p, da, da_end, &h) < 0 || load64(&h) != 6) { return 0; }
+    store64(out, signer);
+    store64(out + 8, _sb_digest_name(p + load64(&h + 8), load64(&h + 16)));
+    return 1;
+}
+
+# Open `path` read-only without blocking on a FIFO (a reader of a FIFO with no writer would
+# otherwise wait in open(2) for ever). Windows and agnos declare no O_NONBLOCK.
+fn _sb_open_ro_nb(path): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return file_open(path, O_RDONLY, 0);
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return file_open(path, O_RDONLY, 0);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    return file_open(path, O_RDONLY | O_NONBLOCK, 0);
+    #endif
+    #endif
+}
+
+# Read exactly `n` bytes at offset `off` of `fd` into `buf`. Returns 0, or a negative errno
+# (-EIO, -5, when the file ends first).
+fn _sb_read_at(fd, off, buf, n): i64 {
+    var sk = xlseek(fd, off, 0);   # SEEK_SET
+    if (sk < 0) { return sk; }
+    if (sk != off) { return 0 - 5; }
+    var got = 0;
+    while (got < n) {
+        var r = file_read(fd, buf + got, n - got);
+        if (r < 0) { return r; }
+        if (r == 0) { return 0 - 5; }
+        got = got + r;
+    }
+    return 0;
+}
+
+# The compression of a module file from its first `n` bytes at `head` (n <= 6 is enough):
+# "zstd" (a frame, 28 B5 2F FD, or a skippable frame, 5? 2A 4D 18), "xz" (FD 37 7A 58 5A 00),
+# "gzip" (1F 8B) — the three formats the kernel build compresses modules with
+# (scripts/Makefile.modinst) and its in-kernel decompressor reads — or 0 for none. Pure.
+fn _sb_module_compression(head, n): i64 {
+    if (n >= 2 && load8(head) == 0x1F && load8(head + 1) == 0x8B) { return "gzip"; }
+    if (n >= 4 && load8(head + 1) == 0xB5 && load8(head + 2) == 0x2F && load8(head + 3) == 0xFD) {
+        if (load8(head) == 0x28) { return "zstd"; }
+    }
+    if (n >= 4 && (load8(head) & 0xF0) == 0x50 && load8(head + 1) == 0x2A) {
+        if (load8(head + 2) == 0x4D && load8(head + 3) == 0x18) { return "zstd"; }
+    }
+    if (n >= 6 && load8(head) == 0xFD && memeq(head + 1, "7zXZ", 4) == 1) {
+        if (load8(head + 5) == 0) { return "xz"; }
+    }
+    return 0;
+}
+
+# Report what a kernel module FILE claims about its signature. An unauthenticated
+# presence/claim report: it does NOT verify the signature, and a module that passes it may
+# carry a forged or garbage signature. The kernel's own module.sig_enforce / lockdown check
+# at load time is what enforces signing; never gate loading, trust or attestation on this.
+# Returns Result: Ok(sig_info) (`secureboot_sig_*` accessors) or Err when the path is
+# empty, cannot be opened, or is not a seekable file — and Err(not_supported) for a
+# COMPRESSED module (.ko.zst / .ko.xz / .ko.gz, recognised by its magic, not its name): the
+# kernel build signs a module before compressing it, so the signature is inside the
+# compressed stream, and sigil has no decompressor. That is never reported as has_sig = 0.
+#   - has_sig: 1 when the file itself ends in a structurally well-formed appended signature
+#     (the trailer magic and a struct module_signature the kernel's mod_check_sig accepts:
+#     PKCS#7, sig_len within the file — see _sb_modsig_check), else 0.
+#   - signer / algorithm: the CLAIMS inside that PKCS#7 — the issuer commonName and digest
+#     algorithm of its first SignerInfo, chosen as kmod's modinfo chooses them — or "" when
+#     there is no signature or they cannot be read. Attacker-chosen in a forged signature.
+#
+# 3.14.1 (audits OSI-4 / POLSYS-1): this ran modinfo and searched its whole output for
+# "sig_id:", "signer:" and "sig_hashalgo:". modinfo prints every key=value string in the
+# module's own .modinfo section, so an UNSIGNED module built with MODULE_INFO(signer,
+# "Trusted Vendor") — or a description containing "signer: ..." — was reported has_sig = 1,
+# signed by whatever it named (proven with an objcopy'd ELF). Nothing is taken from modinfo
+# now; the facts come from the module file's trailer. A path that names no file (modinfo
+# looked a bare word up as an installed module) is now an Err. modinfo decompressed a
+# .ko.zst / .ko.xz / .ko.gz before reading it; this does not, and says so with an Err.
 fn secureboot_verify_module(module_path): i64 {
     if (module_path == 0 || strlen(module_path) == 0) {
         return sigil_err_invalid_argument("module path is empty");
     }
-    if (sys_access(module_path, 0) != 0) {
-        return sigil_err_invalid_argument("module file not found");
+    var fd = _sb_open_ro_nb(module_path);
+    if (fd < 0) {
+        if (fd == 0 - ENOENT) { return sigil_err_invalid_argument("module file not found"); }
+        return sigil_err_io(0 - fd, "failed to open module file");
     }
-
-    var modinfo = _sb_tool_path("modinfo");
-    if (modinfo == 0) {
-        return sigil_err_io(ENOENT, "modinfo not found in trusted system dirs");
+    var size = xlseek(fd, 0, 2);   # SEEK_END
+    if (size < 0) {
+        file_close(fd);
+        return sigil_err_io(0 - size, "module file is not seekable");
     }
-    var args = vec_new();
-    vec_push(args, modinfo);
-    vec_push(args, module_path);
-
-    var outbuf = alloc(4096);
-    var n = agnosys_capture_n(args, outbuf, 4095, 0);
-    if (n < 0) {
-        return sigil_err_io(0, "modinfo failed");
+    if (size >= 2) {
+        var head[8];
+        var hn = 6;
+        if (size < hn) { hn = size; }
+        var hr = _sb_read_at(fd, 0, &head, hn);
+        if (hr < 0) {
+            file_close(fd);
+            return sigil_err_io(0 - hr, "failed to read module file");
+        }
+        if (_sb_module_compression(&head, hn) != 0) {
+            file_close(fd);
+            return sigil_err_not_supported(
+              "compressed module: its signature is inside the compressed stream");
+        }
     }
-    store8(outbuf + n, 0);
-
     var has_sig = 0;
     var signer = "";
     var algo = "";
-
-    # Check for sig_id: or signature:
-    if (strstr(outbuf, "sig_id:") >= 0 || strstr(outbuf, "signature:") >= 0) {
-        has_sig = 1;
+    if (size >= SB_MODSIG_TAIL_LEN + 2) {
+        var tail[40];
+        var tr = _sb_read_at(fd, size - SB_MODSIG_TAIL_LEN, &tail, SB_MODSIG_TAIL_LEN);
+        if (tr < 0) {
+            file_close(fd);
+            return sigil_err_io(0 - tr, "failed to read module file");
+        }
+        var sig_len = _sb_modsig_check(&tail, size);
+        if (sig_len > 0) {
+            has_sig = 1;
+            if (sig_len <= SB_MODSIG_CLAIMS_MAX) {
+                var sb = fl_alloc(sig_len);
+                if (sb != 0) {
+                    var off = size - SB_MODSIG_TAIL_LEN - sig_len;
+                    if (_sb_read_at(fd, off, sb, sig_len) == 0) {
+                        var cl[16];
+                        _sb_pkcs7_claims(sb, sig_len, &cl);
+                        signer = load64(&cl);
+                        algo = load64(&cl + 8);
+                    }
+                    fl_free(sb);
+                }
+            }
+        }
     }
-
-    # Extract signer
-    var si = strstr(outbuf, "signer:");
-    if (si >= 0) {
-        var sp = si + 7;
-        while (sp < n && load8(outbuf + sp) == 32) { sp = sp + 1; }
-        var ss = sp;
-        while (sp < n && load8(outbuf + sp) != 10) { sp = sp + 1; }
-        var slen = sp - ss;
-        signer = alloc(slen + 1);
-        memcpy(signer, outbuf + ss, slen);
-        store8(signer + slen, 0);
-    }
-
-    # Extract hash algorithm
-    var ai = strstr(outbuf, "sig_hashalgo:");
-    if (ai >= 0) {
-        var ap = ai + 13;
-        while (ap < n && load8(outbuf + ap) == 32) { ap = ap + 1; }
-        var as = ap;
-        while (ap < n && load8(outbuf + ap) != 10) { ap = ap + 1; }
-        var alen = ap - as;
-        algo = alloc(alen + 1);
-        memcpy(algo, outbuf + as, alen);
-        store8(algo + alen, 0);
-    }
-
-    return Ok(secureboot_sig_info_new(module_path, has_sig, signer, algo));
+    file_close(fd);
+    var info = secureboot_sig_info_new(module_path, has_sig, signer, algo);
+    if (info == 0) { return sigil_err_io(ENOMEM, "module signature info"); }
+    return Ok(info);
 }
 
 # ================================================================
@@ -654,8 +1194,10 @@ struct secureboot_efi_var { name; data_size; }
 
 # Allocate a 16-byte EFI-variable record (`secureboot_efi_var_*` accessors): name pointer
 # (stored, not copied) and data size in bytes. Bump `alloc`, never freed.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn secureboot_efi_var_new(name, size): i64 {
     var v = alloc(16);
+    if (v == 0) { return 0; }
     secureboot_efi_var_set_name(v, name);
     secureboot_efi_var_set_data_size(v, size);
     return v;
@@ -682,9 +1224,13 @@ fn secureboot_list_efi_variables(): i64 {
     vec_push(args, ls);
     vec_push(args, efivars_dir);
 
-    var outbuf = alloc(16384);
-    var n = agnosys_capture_n(args, outbuf, 16383, 0);
+    # The capture fails closed on output past its buffer (3.14.1, audit POLSYS-5), and a host
+    # can hold hundreds of variables, so the listing gets the same generous, freed buffer.
+    var outbuf = fl_alloc(_SB_LIST_CAP + 1);
+    if (outbuf == 0) { return sigil_err_io(ENOMEM, "EFI variable listing buffer"); }
+    var n = agnosys_capture_n(args, outbuf, _SB_LIST_CAP, 0);
     if (n < 0) {
+        fl_free(outbuf);
         return sigil_err_io(0 - n, "failed to list EFI variables");
     }
     store8(outbuf + n, 0);
@@ -712,24 +1258,30 @@ fn secureboot_list_efi_variables(): i64 {
 
         if (relevant == 1) {
             var name = alloc(linelen + 1);
+            if (name == 0) { fl_free(outbuf); return sigil_err_io(ENOMEM, "EFI variable name"); }
             memcpy(name, outbuf + linestart, linelen);
             store8(name + linelen, 0);
 
-            # Get file size via reading the variable
+            # The variable's whole size, read to end-of-file (3.14.1, audit OSI-13: a single
+            # 256-byte read reported every larger variable — dbx, db, KEK — as 256 bytes).
             var full_path = alloc(strlen(efivars_dir) + 1 + linelen + 1);
+            if (full_path == 0) {
+                fl_free(outbuf);
+                return sigil_err_io(ENOMEM, "EFI variable path");
+            }
             memcpy(full_path, efivars_dir, strlen(efivars_dir));
             store8(full_path + strlen(efivars_dir), 47);  # '/'
             memcpy(full_path + strlen(efivars_dir) + 1, name, linelen + 1);
 
-            var vres_tag, vres = secureboot_read_efi_variable(full_path);
-            var size = 0;
-            if (is_ok(vres_tag) == 1) {
-                size = secureboot_efi_var_size(vres);
-            }
+            var size = _sb_efivar_size(full_path);
+            if (size < 0) { size = 0; }
 
-            vec_push(vars, secureboot_efi_var_new(name, size));
+            var ev = secureboot_efi_var_new(name, size);
+            if (ev == 0) { fl_free(outbuf); return sigil_err_io(ENOMEM, "EFI variable"); }
+            vec_push(vars, ev);
         }
     }
 
+    fl_free(outbuf);
     return Ok(vars);
 }

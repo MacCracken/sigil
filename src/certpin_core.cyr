@@ -1,10 +1,14 @@
-# certpin.cyr — TLS certificate pinning (SPKI SHA-256)
+# certpin_core.cyr — TLS certificate pinning (SPKI SHA-256, RFC 7469)
 # Ported from rust-old/src/certpin.rs
 #
-# Pin computation uses `openssl` subprocess. Pin format is base64-encoded
-# SHA-256 of SPKI (Subject Public Key Info), compatible with HPKP (RFC 7469).
+# A pin is the base64 (RFC 4648 §4, '=' padded: 44 characters) of the SHA-256 of a
+# certificate's DER SubjectPublicKeyInfo — the HPKP pin of RFC 7469. certpin_compute_spki_pin
+# derives it in-process, with its own DER walk and strict base64, so this core needs no X.509 /
+# PEM module and runs no subprocess (until 3.13.1 it piped the certificate through `openssl`).
+# Hosts match as DNS names: ASCII case-insensitive, one trailing '.' ignored (3.14.1).
 #
-# Requires: src/error.cyr, lib/process.cyr, lib/syscalls.cyr
+# Requires: src/sys_error.cyr (sigil_err_*), src/sys_util.cyr, src/sha256.cyr, lib/io.cyr,
+# lib/tagged.cyr, lib/slice.cyr, lib/ct.cyr
 
 # ================================================================
 # Pin verification result constants
@@ -34,8 +38,10 @@ enum CertPinResult {
 struct certpin_entry { host; pins_arr; pin_count; backups_arr; backup_count; expires; }
 
 # New cert-pin entry for a host, with an expiry timestamp.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn certpin_entry_new(host, expires): i64 {
     var e = alloc(48);
+    if (e == 0) { return 0; }
     certpin_entry_set_host(e, host);
     certpin_entry_set_pins_arr(e, 0);
     certpin_entry_set_pin_count(e, 0);
@@ -70,9 +76,14 @@ fn certpin_entry_set_backups(e, backups_ptr, count): i64 {
 #derive(accessors)
 struct certpin_set { entries_arr; count; enforce; }
 
-# New cert-pin set; enforce=1 fails closed on a pin mismatch.
+# New cert-pin set (alloc'd, no entries) carrying the `enforce` flag for the caller. Sigil does
+# not read the flag: certpin_verify_pin returns the same CERTPIN_* result either way, and a
+# caller that offers a report-only mode reads it back with certpin_set_enforce. (3.14.1,
+# DOCS-1: this said enforce=1 fails closed on a mismatch, which nothing in sigil ever did.)
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn certpin_set_new(enforce): i64 {
     var s = alloc(24);
+    if (s == 0) { return 0; }
     certpin_set_set_entries_arr(s, 0);
     certpin_set_set_count(s, 0);
     certpin_set_set_enforce(s, enforce);
@@ -92,28 +103,20 @@ fn certpin_set_set_entries(s, entries_ptr, count): i64 {
 # Pin format validation
 # ================================================================
 
-# Validate a base64-encoded SHA-256 pin string.
-# A valid pin is 44 characters of base64 (32 bytes -> 44 chars with padding).
-# Returns 1 if valid, 0 if invalid.
+# Returns 1 if `pin` is the canonical base64 of exactly 32 bytes — the form a SHA-256 SPKI pin
+# takes (RFC 7469): 44 characters, the last one '=' — else 0 (a null pointer included). 3.14.1
+# (DOCS-1): any 44 characters of the alphabet passed, '=' anywhere included, though such a pin
+# can never equal a computed one, so a mistyped pin locked its host out.
 fn certpin_validate_pin_format(pin): i64 {
-    var len = strlen(pin);
-    # SHA-256 base64: ceil(32/3)*4 = 44 chars
-    if (len != 44) { return 0; }
-
-    var i = 0;
-    while (i < len) {
-        var c = load8(pin + i);
-        # A-Z: 65-90, a-z: 97-122, 0-9: 48-57, +: 43, /: 47, =: 61
-        var valid = 0;
-        if (c >= 65) { if (c <= 90) { valid = 1; } }
-        if (c >= 97) { if (c <= 122) { valid = 1; } }
-        if (c >= 48) { if (c <= 57) { valid = 1; } }
-        if (c == 43) { valid = 1; }  # +
-        if (c == 47) { valid = 1; }  # /
-        if (c == 61) { valid = 1; }  # =
-        if (valid == 0) { return 0; }
-        i = i + 1;
+    if (pin == 0) { return 0; }
+    var len = 0;
+    while (len <= 44) {
+        if ((load8(pin + len) & 0xFF) == 0) { break; }
+        len = len + 1;
     }
+    if (len != 44) { return 0; }
+    var raw[40];
+    if (_cp_base64_decode(pin, 44, &raw) != 32) { return 0; }
     return 1;
 }
 
@@ -132,8 +135,42 @@ fn certpin_ct_streq(a, b): i64 {
     return ct_eq_bytes_lens(a, strlen(a), b, strlen(b));
 }
 
-# Find the pin entry for a given host in the pin set.
-# Returns entry pointer or 0 if not found.
+# Internal: the length of host `h` without one trailing '.' (the DNS root label).
+fn _cp_host_len(h): i64 {
+    var n = strlen(h);
+    if (n > 0) {
+        if ((load8(h + n - 1) & 0xFF) == 46) { n = n - 1; }
+    }
+    return n;
+}
+
+# Internal: 1 if `a` and `b` name the same DNS host, else 0: equal once one trailing '.' is
+# dropped from each, ASCII letters compared case-insensitively (RFC 4343) — the rule x509's
+# dNSName matching took at 3.13.14. A null or empty host (or the bare root ".") matches nothing.
+fn _cp_host_eq(a, b): bool {
+    if (a == 0) { return false; }
+    if (b == 0) { return false; }
+    var al = _cp_host_len(a);
+    var bl = _cp_host_len(b);
+    if (al == 0) { return false; }
+    if (al != bl) { return false; }
+    var i = 0;
+    while (i < al) {
+        var ca = load8(a + i) & 0xFF;
+        var cb = load8(b + i) & 0xFF;
+        if (ca >= 65) { if (ca <= 90) { ca = ca + 32; } }
+        if (cb >= 65) { if (cb <= 90) { cb = cb + 32; } }
+        if (ca != cb) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# Find the pin entry for a given host in the pin set: the first entry whose host names the same
+# DNS host (_cp_host_eq — "Example.COM" and "example.com." find the "example.com" entry).
+# Returns entry pointer or 0 if not found. 3.14.1 (CERTPIN-1): hosts matched byte for byte, so a
+# case or trailing-dot variant of a pinned host read as CERTPIN_NO_PIN_CONFIGURED, and a caller
+# with a first-use-trust policy skipped the pin.
 fn certpin_find_entry(pin_set, host): i64 {
     var entries = certpin_set_entries(pin_set);
     var count = certpin_set_count(pin_set);
@@ -141,7 +178,7 @@ fn certpin_find_entry(pin_set, host): i64 {
     while (i < count) {
         var entry = load64(entries + i * 8);
         var entry_host = certpin_entry_host(entry);
-        if (streq(entry_host, host) == 1) {
+        if (_cp_host_eq(entry_host, host) == 1) {
             return entry;
         }
         i = i + 1;
@@ -150,6 +187,7 @@ fn certpin_find_entry(pin_set, host): i64 {
 }
 
 # Verify a certificate pin against a pin set.
+# host: the server's DNS name, matched case-insensitively with one trailing '.' ignored.
 # actual_pin: the base64-encoded SPKI SHA-256 hash from the presented cert.
 # current_time: unix timestamp (0 to skip expiry check).
 # Returns a CertPinResult constant.
@@ -253,8 +291,10 @@ fn _cp_der_skip(buf, pos, end, tag): i64 {
 }
 
 # Internal: the first "-----BEGIN CERTIFICATE-----" block of the `n`-byte PEM text at `pem`,
-# base64-decoded. Stores the DER length in *der_len and returns the buffer, or 0 if there is
-# no complete block or its body is not base64.
+# base64-decoded. Stores the DER length in *der_len and returns the buffer — fl_alloc'd: the
+# caller fl_frees it — or 0 if there is no complete block, its body is not base64, or memory
+# runs out. The whitespace-stripped body is a per-call fl_alloc buffer freed before returning
+# (3.14.1, DOCS-1: both were bump allocations, never reclaimed).
 fn _cp_pem_first_cert(pem, n, der_len): i64 {
     var begin = "-----BEGIN CERTIFICATE-----";
     var endm = "-----END CERTIFICATE-----";
@@ -275,7 +315,8 @@ fn _cp_pem_first_cert(pem, n, der_len): i64 {
     }
     if (e < 0) { return 0; }
     # The body without its line breaks, then decoded.
-    var body = alloc(e - s + 1);
+    var body = fl_alloc(e - s + 1);
+    if (body == 0) { return 0; }
     var bn = 0;
     i = s;
     while (i < e) {
@@ -288,11 +329,12 @@ fn _cp_pem_first_cert(pem, n, der_len): i64 {
         if (ws == 0) { store8(body + bn, c); bn = bn + 1; }
         i = i + 1;
     }
-    if (bn == 0) { return 0; }
-    var der = alloc((bn / 4) * 3 + 1);
-    if (der == 0) { return 0; }
+    if (bn == 0) { fl_free(body); return 0; }
+    var der = fl_alloc((bn / 4) * 3 + 1);
+    if (der == 0) { fl_free(body); return 0; }
     var dl = _cp_base64_decode(body, bn, der);
-    if (dl < 0) { return 0; }
+    fl_free(body);
+    if (dl < 0) { fl_free(der); return 0; }
     store64(der_len, dl);
     return der;
 }
@@ -373,10 +415,123 @@ fn _cp_base64_encode(buf, len): i64 {
     return out;
 }
 
+# Largest certificate file certpin_compute_spki_pin reads; a larger one is an error.
+enum CpLimits { CP_MAX_PEM_BYTES = 67108864; }   # 64 MiB, policy.cyr's RJ_MAX_FILE_BYTES
+
+# Internal: 1 if the open `fd` is a regular file, else 0 — the check trust.cyr's
+# _trust_fd_is_regular makes (see it for the per-target notes). This file is included ahead of
+# trust.cyr, and by tests without it, so it keeps its own copy.
+fn _cp_fd_is_regular(fd): bool {
+    if (fd < 0) { return false; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    var kind = sys_fd_kind(fd);
+    if (kind >= 1) {
+        if (kind != FDK_FILE) { return false; }
+    }
+    return true;
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    return true;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    var st[256];
+    if (sys_fstat(fd, &st) != 0) { return false; }
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x8000) { return false; }   # S_IFMT != S_IFREG
+    return true;
+    #endif
+    #endif
+}
+
+# Internal: the whole regular file at `path` (at most CP_MAX_PEM_BYTES) in a fresh fl_alloc
+# buffer the caller fl_frees, NUL-terminated, its length in *out_len; or 0 if it cannot be
+# opened or read, is not a regular file, is larger, or memory runs out. Opened O_RDONLY |
+# O_NONBLOCK | O_CLOEXEC on Linux and macOS (O_RDONLY on agnos and Windows), so a FIFO at the
+# path is refused without blocking and a device is never read (3.14.1, SWEEP-9: a FIFO blocked
+# the open forever, and a link to /dev/zero was read into an unbounded bump buffer).
+fn _cp_read_file(path, out_len): i64 {
+    store64(out_len, 0);
+    var flags = O_RDONLY;
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+    #endif
+    #endif
+    var fd = file_open(path, flags, 0);
+    if (fd < 0) { return 0; }
+    if (_cp_fd_is_regular(fd) == 0) { file_close(fd); return 0; }
+    var cap = 4096;
+    var buf = fl_alloc(cap + 1);
+    if (buf == 0) { file_close(fd); return 0; }
+    var total = 0;
+    while (1 == 1) {
+        if (total == cap) {
+            if (cap > CP_MAX_PEM_BYTES) { fl_free(buf); file_close(fd); return 0; }
+            var ncap = cap + cap;
+            if (ncap > CP_MAX_PEM_BYTES) { ncap = CP_MAX_PEM_BYTES + 1; }
+            var nb = fl_alloc(ncap + 1);
+            if (nb == 0) { fl_free(buf); file_close(fd); return 0; }
+            memcpy(nb, buf, total);
+            fl_free(buf);
+            buf = nb;
+            cap = ncap;
+        }
+        var n = file_read(fd, buf + total, cap - total);
+        if (n < 0) { fl_free(buf); file_close(fd); return 0; }
+        if (n == 0) { break; }
+        total = total + n;
+    }
+    file_close(fd);
+    if (total > CP_MAX_PEM_BYTES) { fl_free(buf); return 0; }
+    store8(buf + total, 0);
+    store64(out_len, total);
+    return buf;
+}
+
+# Internal: SHA-256 of the DER SubjectPublicKeyInfo of the `dl`-byte DER certificate at `der`,
+# written to `out` (32 bytes). Returns 0, or a static message naming what is malformed.
+fn _cp_spki_digest(der, dl, out): i64 {
+    # Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    # TBSCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer,
+    #                               validity, subject, subjectPublicKeyInfo, ... }
+    if (dl < 2) { return "certificate DER is truncated"; }
+    var ds: [u8] = 0;                      # 6.7.18's D1: this fn's own reads, inside der[0 .. dl)
+    slice_set(&ds, der, dl);
+    if (ds[0] != 0x30) { return "certificate is not a SEQUENCE"; }
+    var cc = 0;
+    var cl = _cp_der_tlv(der, 0, dl, &cc);
+    if (cl < 0) { return "certificate DER is truncated"; }
+    # An EMPTY Certificate SEQUENCE (`30 00`) leaves cc at the end: the TBS tag read below read one
+    # byte past the DER until 3.13.14 (the shape of cyrius's 2026-10-22 audit Finding 20).
+    if (cl < 2) { return "TBSCertificate missing"; }
+    if (ds[cc] != 0x30) { return "TBSCertificate missing"; }
+    var tc = 0;
+    var tl = _cp_der_tlv(der, cc, cc + cl, &tc);
+    if (tl < 0) { return "TBSCertificate is truncated"; }
+    var tend = tc + tl;
+    var p = tc;
+    if (p < tend) {
+        if (ds[p] == 0xA0) { p = _cp_der_skip(der, p, tend, 0xA0); }   # version
+    }
+    p = _cp_der_skip(der, p, tend, 0x02);   # serialNumber
+    p = _cp_der_skip(der, p, tend, 0x30);   # signature
+    p = _cp_der_skip(der, p, tend, 0x30);   # issuer
+    p = _cp_der_skip(der, p, tend, 0x30);   # validity
+    p = _cp_der_skip(der, p, tend, 0x30);   # subject
+    if (p < 0) { return "TBSCertificate is malformed"; }
+    var spki_end = _cp_der_skip(der, p, tend, 0x30);   # subjectPublicKeyInfo
+    if (spki_end < 0) { return "SubjectPublicKeyInfo missing"; }
+    sha256(der + p, spki_end - p, out);
+    return 0;
+}
+
 # Compute the SPKI SHA-256 pin (RFC 7469: base64 of SHA-256 over the DER
 # SubjectPublicKeyInfo) of the first certificate in a PEM file on disk.
-# cert_path: path to a PEM-encoded certificate file.
-# Returns Result: Ok(pin C-string, 44 chars) or Err.
+# cert_path: path to a PEM-encoded certificate file (a regular file: a FIFO or device is refused
+# without blocking or reading it; 3.14.1).
+# Returns Result: Ok(pin C-string, 44 chars, alloc'd) or Err. The file, the PEM body and the DER
+# are per-call fl_alloc buffers freed before returning (3.14.1, DOCS-1: all three stayed on the
+# never-freed bump heap).
 #
 # 3.13.1: computed in-process. It used to run `sh -c "openssl x509 | openssl pkey |
 # openssl dgst | openssl enc"` through run_capture, which discards the exit status, and
@@ -390,60 +545,37 @@ fn certpin_compute_spki_pin(cert_path): i64 {
         return sigil_err_invalid_argument("cert_path is empty");
     }
     var n = 0;
-    var pem = file_read_whole(cert_path, &n);
+    var pem = _cp_read_file(cert_path, &n);
     if (pem == 0) { return sigil_err_unknown("certificate file cannot be read"); }
     var dl = 0;
     var der = _cp_pem_first_cert(pem, n, &dl);
+    fl_free(pem);
     if (der == 0) { return sigil_err_invalid_argument("no PEM certificate in the file"); }
-
-    # Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
-    # TBSCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer,
-    #                               validity, subject, subjectPublicKeyInfo, ... }
-    if (dl < 2) { return sigil_err_invalid_argument("certificate DER is truncated"); }
-    var ds: [u8] = 0;                      # 6.7.18's D1: this fn's own reads, inside der[0 .. dl)
-    slice_set(&ds, der, dl);
-    if (ds[0] != 0x30) { return sigil_err_invalid_argument("certificate is not a SEQUENCE"); }
-    var cc = 0;
-    var cl = _cp_der_tlv(der, 0, dl, &cc);
-    if (cl < 0) { return sigil_err_invalid_argument("certificate DER is truncated"); }
-    # An EMPTY Certificate SEQUENCE (`30 00`) leaves cc at the end: the TBS tag read below read one
-    # byte past the DER until 3.13.14 (the shape of cyrius's 2026-10-22 audit Finding 20).
-    if (cl < 2) { return sigil_err_invalid_argument("TBSCertificate missing"); }
-    if (ds[cc] != 0x30) { return sigil_err_invalid_argument("TBSCertificate missing"); }
-    var tc = 0;
-    var tl = _cp_der_tlv(der, cc, cc + cl, &tc);
-    if (tl < 0) { return sigil_err_invalid_argument("TBSCertificate is truncated"); }
-    var tend = tc + tl;
-    var p = tc;
-    if (p < tend) {
-        if (ds[p] == 0xA0) { p = _cp_der_skip(der, p, tend, 0xA0); }   # version
-    }
-    p = _cp_der_skip(der, p, tend, 0x02);   # serialNumber
-    p = _cp_der_skip(der, p, tend, 0x30);   # signature
-    p = _cp_der_skip(der, p, tend, 0x30);   # issuer
-    p = _cp_der_skip(der, p, tend, 0x30);   # validity
-    p = _cp_der_skip(der, p, tend, 0x30);   # subject
-    if (p < 0) { return sigil_err_invalid_argument("TBSCertificate is malformed"); }
-    var spki_end = _cp_der_skip(der, p, tend, 0x30);   # subjectPublicKeyInfo
-    if (spki_end < 0) { return sigil_err_invalid_argument("SubjectPublicKeyInfo missing"); }
     var digest[32];
-    sha256(der + p, spki_end - p, &digest);
-    return Ok(_cp_base64_encode(&digest, 32));
+    var why = _cp_spki_digest(der, dl, &digest);
+    fl_free(der);
+    if (why != 0) { return sigil_err_invalid_argument(why); }
+    var pin = _cp_base64_encode(&digest, 32);
+    if (pin == 0) { return sigil_err_unknown("out of memory"); }
+    return Ok(pin);
 }
 
 # ================================================================
-# Fetch server certificate info via openssl s_client
+# Certificate info record
 # ================================================================
 
-# CertInfo — 7 string pointers, 56 bytes total. Per-field accessors
-# auto-generated; identical names + arities to the 1.0 surface.
+# CertInfo — 7 string pointers, 56 bytes total: certificate metadata a caller records (sigil
+# fills none of it; the 1.0 surface fetched it with `openssl s_client`, which no longer
+# exists). Per-field accessors auto-generated; identical names + arities to the 1.0 surface.
 
 #derive(accessors)
 struct certpin_info { subject; issuer; serial; not_before; not_after; sha256_fp; spki_sha256; }
 
 # New empty cert-pin info record (parsed-certificate metadata).
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn certpin_info_new(): i64 {
     var c = alloc(56);
+    if (c == 0) { return 0; }
     memset(c, 0, 56);
     return c;
 }

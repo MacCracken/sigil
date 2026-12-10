@@ -3,15 +3,12 @@
 # Sigil 3.2.3 — bite 3 of the TEE attestation arc (origin:
 # `docs/development/3.2-tee-arc.md`).
 #
-# Scope (per the 3.2.3 user choice — "parser only, defer end-to-end
-# verify"): structural walk of a DCAP v3 ECDSA-P256 quote into an
-# offsets-into-buffer SgxQuote struct. The verify entry point
-# (`sgx_quote_verify_with_pck`) composes the existing primitives
-# (`sha256`, `ecdsa_p256_verify`) into the three-step internal
-# attestation check; the X.509 chain walk that ties the PCK public
-# key to Intel's SGX Root CA is the caller's responsibility for
-# 3.2.3 — PEM decoding of the in-quote `qe_cert_data` is its own
-# future patch.
+# Scope: structural walk of a DCAP v3 ECDSA-P256 quote into an
+# offsets-into-buffer SgxQuote struct, the three internal signature
+# checks (`sgx_quote_verify_with_pck`), and since 3.5 the end-to-end
+# `sgx_quote_verify_full(_into)`, which decodes the in-quote PEM PCK
+# chain, walks it to the caller's Intel SGX Root CA and, since 3.14.1,
+# requires Intel's quoting-enclave identity in the QE report.
 #
 # Surface:
 #   fn sgx_quote_parse(buf, buf_len, out): i64
@@ -26,7 +23,13 @@
 #              == SHA-256(AK_qx || AK_qy || qe_auth_data).
 #           3. AK signs the quote body (ecdsa_signature over
 #              header || enclave_report under AK).
-#         Returns 1 only if all three pass.
+#         Returns 1 only if all three pass. It does NOT check which
+#         enclave the QE report belongs to: see
+#         `sgx_quote_qe_identity_is_intel`.
+#   fn sgx_quote_verify_full(_into)(quote, root_ca_der, ...): i64
+#       — PCK chain to the caller's root, Intel QE identity, then the
+#         three checks above. TCB Info, the PCK CRL and the enclave
+#         policy stay the caller's job (see the function's comment).
 #
 # Layout reference — Intel SGX TEE Quote Reference Spec (DCAP v3):
 #   QuoteHeader (48 B):
@@ -40,9 +43,9 @@
 #
 #   EnclaveReport (384 B):
 #     cpu_svn (16 B)
-#     misc_select (u32 LE)
+#     misc_select (u32 LE)        offset 16
 #     reserved_1 (28 B)
-#     attributes (16 B)
+#     attributes (16 B)           offset 48 — byte 0: bit 1 DEBUG, bit 4 PROVISIONKEY
 #     mr_enclave (32 B)           offset 64
 #     reserved_2 (32 B)
 #     mr_signer (32 B)            offset 128
@@ -74,26 +77,46 @@
 # Format constants
 # ================================================================
 
-var SGX_QUOTE_HEADER_SIZE     = 48;
-var SGX_REPORT_BODY_SIZE      = 384;
-var SGX_AK_SIZE               = 64;
-var SGX_ECDSA_SIG_SIZE        = 64;
+const SGX_QUOTE_HEADER_SIZE = 48;
+const SGX_REPORT_BODY_SIZE = 384;
+const SGX_AK_SIZE = 64;
+const SGX_ECDSA_SIG_SIZE = 64;
 var SGX_MIN_QUOTE_SIZE        = 48 + 384 + 4 + 64 + 64 + 384 + 64 + 2 + 2 + 4;
 
-var SGX_QUOTE_VERSION_V3      = 3;
-var SGX_ATT_KEY_TYPE_ECDSA_P256 = 2;
+const SGX_QUOTE_VERSION_V3 = 3;
+const SGX_ATT_KEY_TYPE_ECDSA_P256 = 2;
 
 # qe_cert_data_type values per Intel spec. 5 = PCK Cert Chain (PEM).
 # Other values exist (1=PPID, 7=manifest) but we expose the type
 # byte and let the caller decide.
-var SGX_CERT_TYPE_PCK_PEM     = 5;
+const SGX_CERT_TYPE_PCK_PEM = 5;
 
 # Field offsets inside an EnclaveReport (used by accessors).
-var SGX_REPORT_OFF_MR_ENCLAVE   = 64;
-var SGX_REPORT_OFF_MR_SIGNER    = 128;
-var SGX_REPORT_OFF_ISV_PROD_ID  = 256;
-var SGX_REPORT_OFF_ISV_SVN      = 258;
-var SGX_REPORT_OFF_REPORT_DATA  = 320;
+const SGX_REPORT_OFF_MISC_SELECT = 16;
+const SGX_REPORT_OFF_ATTRS = 48;
+const SGX_REPORT_OFF_MR_ENCLAVE = 64;
+const SGX_REPORT_OFF_MR_SIGNER = 128;
+const SGX_REPORT_OFF_ISV_PROD_ID = 256;
+const SGX_REPORT_OFF_ISV_SVN = 258;
+const SGX_REPORT_OFF_REPORT_DATA = 320;
+
+# Header offset of the 16-byte qe_vendor_id.
+const SGX_HEADER_OFF_QE_VENDOR_ID = 12;
+
+# Intel's quoting enclave (QE3) identity, which `sgx_quote_verify_full` requires of the QE
+# report (TEE-1, 3.14.1). Intel's PCE certifies the report of ANY enclave launched with the
+# PROVISIONKEY attribute, so a genuine PCK signature alone does not make the report a QE's.
+#   MRSIGNER and ISVPRODID: Intel PCS QE Identity, GET
+#     https://api.trustedservices.intel.com/sgx/certification/v4/qe/identity (id "QE", read
+#     2026-12-10) — "mrsigner":"8C4F5775D796503E96137F77C68A829A0056AC8DED70140B081B094490C57BFF",
+#     "isvprodid":1. Intel signs other enclaves with the same key (the QvE is ISVPRODID 2), so
+#     both fields are checked.
+#   qe_vendor_id: Intel DCAP (SGXDataCenterAttestationPrimitives) DCAP_1.16,
+#     QuoteVerification/QVL/Src/AttestationLibrary/src/QuoteVerification/QuoteConstants.h,
+#     INTEL_QE_VENDOR_ID = 93 9A 72 33 F7 9C 4C A9 94 0A 0D B3 95 7F 06 07.
+const SGX_INTEL_QE_MRSIGNER_HEX = "8c4f5775d796503e96137f77c68a829a0056ac8ded70140b081b094490c57bff";
+const SGX_INTEL_QE_ISVPRODID = 1;
+const SGX_INTEL_QE_VENDOR_ID_HEX = "939a7233f79c4ca9940a0db3957f0607";
 
 # ================================================================
 # SgxQuote struct — 256 bytes. All offsets are relative to the
@@ -139,6 +162,29 @@ fn _sgx_load_u32(buf, off): i64 {
     | ((load8(buf + off + 1) & 0xFF) << 8)
     | ((load8(buf + off + 2) & 0xFF) << 16)
     | ((load8(buf + off + 3) & 0xFF) << 24);
+}
+
+# Value of one lowercase hex digit, or -1.
+fn _sgx_hex_nibble(c): i64 {
+    if (c >= 48) { if (c <= 57) { return c - 48; } }    # '0'..'9'
+    if (c >= 97) { if (c <= 102) { return c - 87; } }   # 'a'..'f'
+    return 0 - 1;
+}
+
+# 1 if the `n` bytes at `p` equal the 2n lowercase hex digits at `hex`, else 0. Every byte is
+# compared (OR-accumulated, no early exit); a non-hex digit never matches.
+fn _sgx_eq_hex(p, hex, n): i64 {
+    var diff = 0;
+    var i = 0;
+    while (i < n) {
+        var hi = _sgx_hex_nibble(load8(hex + 2 * i) & 0xFF);
+        var lo = _sgx_hex_nibble(load8(hex + 2 * i + 1) & 0xFF);
+        diff = diff | (hi & 0x100) | (lo & 0x100);   # -1 sets bit 8: a non-hex digit
+        diff = diff | ((load8(p + i) & 0xFF) ^ (((hi & 0xF) << 4) | (lo & 0xF)));
+        i = i + 1;
+    }
+    if (diff == 0) { return 1; }
+    return 0;
 }
 
 # ================================================================
@@ -209,6 +255,63 @@ fn sgx_quote_cert_data_ptr(q): i64    { return load64(q + 0) + load64(q + 112); 
 # Accessor: qe_cert_data length in bytes (u32 from the quote).
 fn sgx_quote_cert_data_len(q): i64    { return load64(q + 120); }
 
+# Accessor: pointer to the 16-byte ATTRIBUTES of the ISV enclave report (+48). Byte 0 bit 1 is
+# DEBUG; `sgx_quote_is_debug` reads it.
+fn sgx_quote_attributes_ptr(q): i64 {
+    return sgx_quote_report_body_ptr(q) + SGX_REPORT_OFF_ATTRS;
+}
+
+# 1 if the ISV enclave report's ATTRIBUTES.DEBUG bit (byte 0, bit 1) is set, else 0. A debug
+# enclave's memory is readable by the host, so a relying party normally refuses it.
+fn sgx_quote_is_debug(q): i64 {
+    return ((load8(sgx_quote_attributes_ptr(q)) & 0xFF) >> 1) & 1;
+}
+
+# Accessor: pointer to the header's 16-byte qe_vendor_id (quote +12). Intel's QE has
+# 939A7233F79C4CA9940A0DB3957F0607.
+fn sgx_quote_qe_vendor_id_ptr(q): i64 { return load64(q + 0) + SGX_HEADER_OFF_QE_VENDOR_ID; }
+
+# Accessor: pointer to the 32-byte MRSIGNER of the QE report (+128). Intel's QE3 has
+# 8C4F5775D796503E96137F77C68A829A0056AC8DED70140B081B094490C57BFF.
+fn sgx_quote_qe_mr_signer_ptr(q): i64 {
+    return sgx_quote_qe_report_ptr(q) + SGX_REPORT_OFF_MR_SIGNER;
+}
+
+# Accessor: ISVPRODID of the QE report (u16 at QE report +256); Intel's QE3 is 1.
+fn sgx_quote_qe_isv_prod_id(q): i64 {
+    return _sgx_load_u16(sgx_quote_qe_report_ptr(q), SGX_REPORT_OFF_ISV_PROD_ID);
+}
+
+# Accessor: ISVSVN of the QE report (u16 at QE report +258) — the QE's TCB level, which Intel's
+# QE Identity collateral grades (UpToDate / OutOfDate / Revoked).
+fn sgx_quote_qe_isv_svn(q): i64 {
+    return _sgx_load_u16(sgx_quote_qe_report_ptr(q), SGX_REPORT_OFF_ISV_SVN);
+}
+
+# Accessor: pointer to the 16-byte ATTRIBUTES of the QE report (+48); compare under the mask
+# from Intel's QE Identity collateral.
+fn sgx_quote_qe_attributes_ptr(q): i64 {
+    return sgx_quote_qe_report_ptr(q) + SGX_REPORT_OFF_ATTRS;
+}
+
+# Accessor: MISCSELECT of the QE report (u32 at QE report +16); compare under the mask from
+# Intel's QE Identity collateral.
+fn sgx_quote_qe_misc_select(q): i64 {
+    return _sgx_load_u32(sgx_quote_qe_report_ptr(q), SGX_REPORT_OFF_MISC_SELECT);
+}
+
+# 1 if a parsed quote's QE is Intel's QE3: header qe_vendor_id 939A7233F79C4CA9940A0DB3957F0607,
+# QE report MRSIGNER 8C4F5775D796503E96137F77C68A829A0056AC8DED70140B081B094490C57BFF and
+# ISVPRODID 1; else 0 (also for a struct `sgx_quote_parse` did not fill). Reads the fields
+# only: the QE report is authenticated by `sgx_quote_verify_with_pck`'s PCK check.
+fn sgx_quote_qe_identity_is_intel(q): i64 {
+    if (sgx_quote_buf(q) == 0) { return 0; }
+    var ok = _sgx_eq_hex(sgx_quote_qe_vendor_id_ptr(q), SGX_INTEL_QE_VENDOR_ID_HEX, 16);
+    ok = ok & _sgx_eq_hex(sgx_quote_qe_mr_signer_ptr(q), SGX_INTEL_QE_MRSIGNER_HEX, 32);
+    if (sgx_quote_qe_isv_prod_id(q) != SGX_INTEL_QE_ISVPRODID) { ok = 0; }
+    return ok;
+}
+
 # ================================================================
 # sgx_quote_parse — single-pass linear walk.
 #
@@ -218,7 +321,8 @@ fn sgx_quote_cert_data_len(q): i64    { return load64(q + 120); }
 # Parse a DCAP v3 quote (`buf_len` bytes at `buf`) into the 256-byte SgxQuote at `out`.
 # Returns 1 on success; 0 if malformed or unsupported (version != 3, att_key_type != 2, or
 # bad lengths). Byte fields are not copied: accessors point into `buf`, which must outlive
-# `out`. On 0, `out` may be partly filled and must not be used.
+# `out`. On 0, `out` is left all zero, which every verify entry point refuses (3.14.1: it
+# used to be left partly filled, and `sgx_quote_verify_with_pck` accepted it).
 fn sgx_quote_parse(buf, buf_len, out): i64 {
     memset(out, 0, 256);
 
@@ -233,12 +337,7 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
     if (version != SGX_QUOTE_VERSION_V3) { return 0; }
     if (att_key_type != SGX_ATT_KEY_TYPE_ECDSA_P256) { return 0; }
 
-    store64(out + 0, buf);
-    store64(out + 8, buf_len);
-    store64(out + 16, version);
-    store64(out + 24, att_key_type);
-    store64(out + 32, 0);    # header_off
-    store64(out + 40, SGX_QUOTE_HEADER_SIZE);  # report_body_off
+    # Nothing is stored into `out` until every check has passed (bottom of the function).
 
     # signature_data_len field
     var sig_len_off = SGX_QUOTE_HEADER_SIZE + SGX_REPORT_BODY_SIZE;
@@ -257,23 +356,21 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
     + 2 + 2 + 4;
     if (sig_data_len < sig_min_fixed) { return 0; }
 
-    store64(out + 48, sig_data_len);
-
     # Walk the signature section, recording offsets.
     var cur = sig_data_off;
     var sig_section_end = sig_data_off + sig_data_len;
 
     # ecdsa_signature (64 B)
-    store64(out + 56, cur);
+    var ecdsa_sig_off = cur;
     cur = cur + SGX_ECDSA_SIG_SIZE;
     # attestation_key (64 B)
-    store64(out + 64, cur);
+    var ak_off = cur;
     cur = cur + SGX_AK_SIZE;
     # qe_report (384 B)
-    store64(out + 72, cur);
+    var qe_report_off = cur;
     cur = cur + SGX_REPORT_BODY_SIZE;
     # qe_report_signature (64 B)
-    store64(out + 80, cur);
+    var qe_report_sig_off = cur;
     cur = cur + SGX_ECDSA_SIG_SIZE;
 
     # qe_auth_data: u16 size + bytes
@@ -281,8 +378,7 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
     var auth_len = _sgx_load_u16(buf, cur);
     if (auth_len < 0) { return 0; }
     if (cur + 2 + auth_len > sig_section_end) { return 0; }
-    store64(out + 88, cur + 2);
-    store64(out + 96, auth_len);
+    var auth_off = cur + 2;
     cur = cur + 2 + auth_len;
 
     # qe_cert_data: u16 type + u32 size + bytes
@@ -293,6 +389,21 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
     if (cur + 6 + cert_len > sig_section_end) { return 0; }
     # Allow exact match (no trailing bytes inside the signature section)
     if (cur + 6 + cert_len != sig_section_end) { return 0; }
+
+    # Every check passed: fill the struct.
+    store64(out + 0, buf);
+    store64(out + 8, buf_len);
+    store64(out + 16, version);
+    store64(out + 24, att_key_type);
+    store64(out + 32, 0);    # header_off
+    store64(out + 40, SGX_QUOTE_HEADER_SIZE);  # report_body_off
+    store64(out + 48, sig_data_len);
+    store64(out + 56, ecdsa_sig_off);
+    store64(out + 64, ak_off);
+    store64(out + 72, qe_report_off);
+    store64(out + 80, qe_report_sig_off);
+    store64(out + 88, auth_off);
+    store64(out + 96, auth_len);
     store64(out + 104, cert_type);
     store64(out + 112, cur + 6);
     store64(out + 120, cert_len);
@@ -306,10 +417,9 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
 # All three checks must pass.
 #
 # `pck_pk` is a 64-byte Qx||Qy raw P-256 public key, already
-# validated as on-curve and trusted by the caller (the X.509 chain
-# walk from the PCK leaf up to Intel SGX Root is the caller's
-# responsibility for 3.2.3 — PEM decoding inside the quote will
-# land in 3.2.3+).
+# validated as on-curve and trusted by the caller. A caller with the
+# in-quote PEM chain and Intel's root uses `sgx_quote_verify_full`
+# instead, which walks the chain and checks the QE identity itself.
 # ================================================================
 
 # Concurrency (audit H2): this path keeps NO module-level mutable state.
@@ -323,9 +433,10 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
 # Verify a successfully parsed quote against a caller-trusted PCK key (`pck_pk`: 64-byte BE
 # P-256 Qx||Qy): PCK sig over the QE report, QE report_data == SHA-256(AK || qe_auth_data)
 # followed by 32 zero bytes, then AK sig over header || enclave report (432 B). Returns 1
-# iff all three pass, else 0. Thread-safe: all scratch is per-call stack, provided the
-# SHA-256 and ECDSA P-256 tables are warmed on the main thread before fan-out (e.g. one
-# serial verify; ADR 0007).
+# iff all three pass, else 0. It does not check the QE's identity — the PCK certifies any
+# enclave with PROVISIONKEY — so a caller of this function also requires
+# `sgx_quote_qe_identity_is_intel(quote) == 1` (`sgx_quote_verify_full` does). Thread-safe:
+# all scratch is per-call stack and the lazy SHA-256 / ECDSA tables are once-guarded.
 fn sgx_quote_verify_with_pck(quote, pck_pk): i64 {
     # A struct that sgx_quote_parse never filled has no buffer: every accessor below would
     # dereference an address near 0 (3.13.1).
@@ -396,12 +507,25 @@ fn sgx_quote_verify_with_pck(quote, pck_pk): i64 {
 # sgx_quote_verify_full — end-to-end verify (3.5).
 #
 # Composes:
+#   0. QE identity: the QE report must be Intel's QE3 (3.14.1, TEE-1)
 #   1. cert_data_type check (must be PCK PEM, type 5)
 #   2. pem_decode_certs on the embedded qe_cert_data
 #   3. x509_parse on each cert + on caller-provided root CA
 #   4. x509_verify_chain anchored at caller's root
 #   5. extract leaf (PCK) pubkey
 #   6. sgx_quote_verify_with_pck against that key
+#
+# What this does NOT decide, and stays the caller's job (Intel's
+# collateral, fetched from Intel PCS):
+#   • TCB Info: the TCB level of the PCK certificate (its SGX
+#     extensions' CPUSVN / PCESVN) — an OutOfDate or Revoked
+#     platform, including one whose keys leaked, verifies here.
+#   • QE Identity TCB: the QE report's ISVSVN, and its MISCSELECT /
+#     ATTRIBUTES under Intel's masks (`sgx_quote_qe_*` accessors).
+#   • Revocation: the PCK CRL and the Root CA CRL.
+#   • Enclave policy: MRENCLAVE / MRSIGNER / ISVPRODID / ISVSVN /
+#     REPORTDATA of the ISV enclave, and refusing DEBUG
+#     (`sgx_quote_is_debug`).
 #
 # Intel's PCK cert chain order in qe_cert_data (DCAP v3):
 #   PCK leaf (cert[0])
@@ -438,29 +562,39 @@ fn sgx_quote_verify_with_pck(quote, pck_pk): i64 {
 # Max in-quote PCK certs we'll accept. Intel's PCK chain ships as
 # leaf + 1 intermediate + root = 3 certs. Allow 4 for defence in
 # depth against future spec deltas.
-var SGX_VERIFY_FULL_MAX_CERTS = 4;
+const SGX_VERIFY_FULL_MAX_CERTS = 4;
 
-fn _sgx_cert_is_self_issued(c): i64 {
+fn _sgx_cert_is_self_issued(c): bool {
     var buf = load64(c + 0);
     var iss_off = load64(c + 48); var iss_len = load64(c + 56);
     var sub_off = load64(c + 64); var sub_len = load64(c + 72);
     return _x509_dn_eq(buf, iss_off, iss_len, buf, sub_off, sub_len);
 }
 
-# sgx_quote_verify_full — one-shot wrapper (global bump scratch). NOT thread-safe.
+# sgx_quote_verify_full_into with `arena` 0: per-call scratch comes from the global bump heap
+# and stays there (~5-8 KB a call), so a loop uses the `_into` form. Thread-safe (the bump
+# allocator is locked). Returns 1 iff the quote verifies, as `sgx_quote_verify_full_into`.
 fn sgx_quote_verify_full(quote, root_ca_der, root_ca_der_len, now_unix): i64 {
     return sgx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, 0);
 }
 
-# sgx_quote_verify_full_into — drift-free variant: all per-call scratch
-# (the PEM DER pool + the parsed cert structs + their signature side
-# blocks) is drawn from the caller's `arena` (stdlib arena_new handle;
-# `arena_reset` between verifications). `arena == 0` ⇒ global bump heap.
-# Returns 1 only if every step succeeds, 0 otherwise (incl. arena
-# exhaustion). 3.7.3. Safe to call from several threads, each with its own arena, once one
-# call has run on the main thread (the lazy PEM / SHA / ECDSA tables); the chain
-# check's digest is per-call since 3.13.1.
+# Verify a parsed DCAP v3 quote end to end: the in-quote PCK chain (cert_data type 5, PEM) must
+# chain to the caller's Intel SGX Root CA (`root_ca_der`), the QE report must be Intel's QE3
+# (`sgx_quote_qe_identity_is_intel`: qe_vendor_id, MRSIGNER, ISVPRODID 1), and the three
+# `sgx_quote_verify_with_pck` checks must pass under the PCK leaf's key. Returns 1 iff all pass,
+# else 0 (incl. `arena` exhaustion). `now_unix` 0 skips the certificates' validity windows.
+# NOT checked — the caller's job: TCB Info for the PCK certificate, the QE's ISVSVN TCB level,
+# the PCK and Root CA CRLs, and the enclave policy (MRENCLAVE / MRSIGNER / DEBUG). Scratch comes
+# from `arena` (`arena_reset` between calls; 0 = global bump heap). Thread-safe with one arena
+# per thread.
 fn sgx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, arena): i64 {
+    # A struct sgx_quote_parse never filled, or refused, has no buffer.
+    if (sgx_quote_buf(quote) == 0) { return 0; }
+    # Step 0 — the QE report must be Intel's quoting enclave. The PCK signs the report of any
+    # enclave with PROVISIONKEY, so without this a host-launched enclave could vouch for an AK
+    # of its choosing (TEE-1, 3.14.1). Order does not matter for safety — every step must pass.
+    if (sgx_quote_qe_identity_is_intel(quote) != 1) { return 0; }
+
     # Step 1 — cert_data_type must be PEM PCK chain.
     if (sgx_quote_cert_data_type(quote) != SGX_CERT_TYPE_PCK_PEM) { return 0; }
 

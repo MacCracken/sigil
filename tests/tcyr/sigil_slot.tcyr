@@ -1,0 +1,97 @@
+# sigil_slot.tcyr — sigil's one thread-local slot: claimed at a defined point, and an exhausted
+# slot namespace fails closed (3.14.1, AEAD-8)
+#
+#   1. crypto_tls_main_init claims the slot even when the main thread already has a
+#      thread-local block. Through 3.14.0 it returned early in that case, so the claim happened
+#      lazily on whichever worker first opened a handle-less Poly1305 stream, racing any other
+#      library's lazy thread_local_alloc (an unlocked read-then-bump) for the same index.
+#   2. When thread_local_alloc has no slot left (it returns -1), poly1305_init returns -1 as its
+#      contract says, on a worker and on the main thread. Through 3.14.0 the winner stored the
+#      -1 and every caller, the winner included, spun forever waiting for a slot >= 0. A
+#      watchdog turns that hang into a failure.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/poly1305.cyr"
+
+var _key[32];
+var _w_rc = 99;
+var _w_frc = 99;
+var _w_done = 0;
+var _m_done = 0;
+
+fn _worker(arg): i64 {
+    var tag[16];
+    _w_rc = poly1305_init(&_key);
+    _w_frc = poly1305_finalize(&tag);
+    atomic_store(&_w_done, 1);
+    return 0;
+}
+
+# Fails the test (exit 3) if the main thread has not finished within 15 s.
+fn _watchdog(arg): i64 {
+    var waited = 0;
+    while (waited < 15000) {
+        if (atomic_load(&_m_done) == 1) { return 0; }
+        sleep_ms(20);
+        waited = waited + 20;
+    }
+    sys_write(1, "  FAIL: hung: an exhausted slot namespace spins forever\n", 56);
+    sys_exit_group(3);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    memset(&_key, 0x42, 32);
+    var wd = thread_create(&_watchdog, 0);
+
+    test_group("crypto_tls_main_init claims the slot when main already has a block");
+    thread_local_init();                       # the program installed main's block itself
+    crypto_tls_main_init();
+    assert_eq(_SIGIL_TLS_SLOT >= 16, 1, "slot claimed at the consumer's main-thread init");
+    var tag[16];
+    assert_eq(poly1305_init(&_key), 0, "a handle-less stream opens");
+    assert_eq(poly1305_finalize(&tag), 0, "and finishes");
+
+    test_group("an exhausted slot namespace: poly1305_init returns -1, no hang");
+    # Re-arm sigil's claim (test-only) and use up every allocator slot.
+    _SIGIL_TLS_SLOT = 0 - 1;
+    _sigil_slot_gate = 0;
+    _tlocal_next_slot = TLOCAL_MAX_SLOTS;
+    var t = thread_create(&_worker, 0);
+    var waited = 0;
+    while (atomic_load(&_w_done) == 0) {
+        if (waited > 10000) { break; }
+        sleep_ms(10);
+        waited = waited + 10;
+    }
+    assert_eq(atomic_load(&_w_done), 1, "worker: poly1305_init returned");
+    if (atomic_load(&_w_done) == 1) { thread_join(t); }
+    assert_eq(_w_rc, 0 - 1, "worker: poly1305_init returns -1");
+    assert_eq(_w_frc, 0 - 1, "worker: poly1305_finalize returns -1");
+    assert_eq(poly1305_init(&_key), 0 - 1, "main: poly1305_init returns -1");
+    assert_eq(poly1305_update(&_key, 32), 0 - 1, "main: poly1305_update returns -1");
+    assert_eq(poly1305_finalize(&tag), 0 - 1, "main: poly1305_finalize returns -1");
+    assert_eq(crypto_tls_main_init(), 0, "crypto_tls_main_init returns");
+    atomic_store(&_m_done, 1);
+    thread_join(wd);
+    return assert_summary();
+}
+var exit_code = main(); sys_exit_group(exit_code);

@@ -15,7 +15,8 @@
 # memory cleanly. Verified against FIPS 197 §C.3 in
 # tests/tcyr/aes_ni.tcyr.
 #
-# The module exposes three entry points:
+# The module exposes three entry points (and `_aes_ni_cpuid_probe`, which
+# aes_gcm.cyr's PCLMULQDQ GHASH probe reads too, 3.14.1):
 #   - aes_ni_available()        — runtime CPUID probe, cached
 #   - aes256_encrypt_block_ni(round_keys, in, out)
 #                               — 14-round AES-256 block encrypt
@@ -44,14 +45,17 @@
 # 0 and sigil silently falls through to the software path. The probe
 # is a serializing instruction so we want to pay it exactly once.
 var _aes_ni_cache = 2;
-var _aes_ni_probe_out = 0;      # 8-byte scratch for the probe's *out param
 var _aes_ni_probe_lock = 0;     # CAS guard: serializes the one-time self-test (3.9.6)
 
-# Self-test scratch — module-level so `var rk[240]` lands on a
-# 16-byte boundary (CLAUDE.md quirk #6). Required because the
-# `pxor xmm0, [rdi]` / `aesenc xmm0, [rdi+disp]` opcodes in
-# aes256_encrypt_block_ni take m128 operands and #GP on unaligned
-# addresses. Local-stack `var rk[240]` carries no alignment guarantee.
+# Self-test scratch, module-level. The `pxor xmm0, [rdi]` / `aesenc xmm0, [rdi+disp]` opcodes
+# in aes256_encrypt_block_ni take m128 operands and #GP on an address that is not 16-byte
+# aligned. Array globals are 16-byte aligned since cyrius 5.5.21 (CLAUDE.md quirk #6), and since
+# 6.3.15 so is every function-scope array local: aes_gcm.cyr's per-call `var rkbuf[240]`
+# schedules rely on that, and aes_gcm.tcyr / ghash_ct.tcyr run the AES-NI path over them (a
+# probe under 6.7.18 found no misaligned `var rk[240]` local across frame shapes and recursion
+# depths). These buffers could be locals too; they stay module-level because the probe that
+# uses them runs once, under the CAS latch below, never concurrently. (Until 3.14.1 this said a
+# local `var rk[240]` had no alignment guarantee, which stopped being true at 6.3.15.)
 # Declared in bytes (3.14.0): a bare top-level `var g[N]` is N i64 SLOTS, so these
 # reserved 2,432 B for the 304 they use (architecture note 003). A top-level `u8[N]`
 # array is 16-byte aligned like any other (probed under cyrius 6.7.18).
@@ -78,10 +82,10 @@ fn aes_ni_available(): i64 {
         while (_aes_ni_cache == 2) { }
         return _aes_ni_cache;
     }
-    if (_aes_ni_probe_out == 0) { _aes_ni_probe_out = alloc(8); }
-    store64(_aes_ni_probe_out, 0);
-    _aes_ni_cpuid_probe(_aes_ni_probe_out);
-    var ecx = load64(_aes_ni_probe_out);
+    var probe_out[16];              # the probe's *out param; a stack local (3.14.1)
+    store64(&probe_out, 0);
+    _aes_ni_cpuid_probe(&probe_out);
+    var ecx = load64(&probe_out);
     # ECX bit 25 = AES-NI (Intel SDM Vol 2A §3.2 CPUID leaf 1).
     if ((ecx & (1 << 25)) == 0) {
         _aes_ni_cache = 0;

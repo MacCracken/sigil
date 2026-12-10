@@ -1,0 +1,74 @@
+# ed25519_alloc_fail_early.tcyr — the first allocation of the Ed25519 / field constants refused
+# (3.14.1, EDX-7; the companion of ed25519_alloc_fail.tcyr, which refuses the last one).
+#
+# With ALLOC_MAX at 16 bytes even _init_ed_p's 32-byte constant p is refused: _sg_u256_from /
+# _sg_u256_from_hex / _sg_u256_clone return 0 instead of storing through it, _init_ed_p returns
+# -1 and sticks, and ed25519_init fails at its first step. The field arithmetic itself needs no
+# allocation (p is spelled as literals since 3.14.1), so X25519 still works.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/x25519.cyr"
+
+fn main() {
+    alloc_init();
+    var pk = hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", 64);
+    var sig = hex_decode("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", 128);
+    var k1 = hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", 64);
+    var u1 = hex_decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", 64);
+    var xo = alloc(32);
+    var one = alloc(32);
+    memset(one, 0, 32);
+    store64(one, 1);
+
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 16;
+    var rc_from = _sg_u256_from(5);
+    var rc_hex = _sg_u256_from_hex("05");
+    var rc_clone = _sg_u256_clone(one);
+    var rc_p = _init_ed_p();
+    var rc_init = ed25519_init();
+    var rc_verify = ed25519_verify(pk, 0, 0, sig);
+    var rc_x = x25519(k1, u1, xo);
+    ALLOC_MAX = saved;
+
+    test_group("allocation refused from the first byte");
+    assert_eq(rc_from, 0, "_sg_u256_from returns 0");
+    assert_eq(rc_hex, 0, "_sg_u256_from_hex returns 0");
+    assert_eq(rc_clone, 0, "_sg_u256_clone returns 0");
+    assert_eq(rc_p, 0 - 1, "_init_ed_p returns -1");
+    assert_eq(_init_ed_p(), 0 - 1, "and keeps returning -1 with the heap back");
+    assert_eq(rc_init, 0 - 1, "ed25519_init returns -1");
+    assert_eq(rc_verify, 0, "ed25519_verify returns 0");
+    assert_eq(rc_x, 0, "x25519 returns 0");
+    assert_streq(hex_encode(xo, 32), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", "x25519 RFC 7748 5.2 vector 1 still right");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

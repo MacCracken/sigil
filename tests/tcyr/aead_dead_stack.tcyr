@@ -1,0 +1,286 @@
+# aead_dead_stack.tcyr — what the AEADs leave in dead stack (3.14.1: AEAD-1, AEAD-3, AEAD-4)
+#
+# Each group fills 48 KB of stack below the caller with 0x5a, makes one API call from a fixed
+# frame, and counts how many 8-byte words of the 32 KB of dead stack below that frame equal a
+# secret word. Every count must be 0.
+#
+#   - ChaCha20-Poly1305: the Poly1305 one-time key (clamped r limbs, 5r, the s words and the raw
+#     key words) and the final ChaCha20 working-state words x4..x11 of each block. With a known
+#     keystream block, final x_i gives key word i-4 as out[i] - x_i (AEAD-4); r plus the public
+#     tag gives s, the whole one-time key (AEAD-1). Through 3.14.0 encrypt left 11 r/5r/s words
+#     (3 of them s words), decrypt 4, and chacha20_xor(128 B) 2 final working-state words.
+#   - the raw streaming Poly1305 API (poly1305_init_into / _update_into / _finalize_into, and
+#     the handle-less trio): 17 r/5r/s words through 3.14.0.
+#   - AES-GCM on the software AES path (every aarch64 host, x86 without AES-NI): half of
+#     E_K(J0), the tag mask, after encrypt, and half of the last keystream block after decrypt
+#     (AEAD-3), from _aes_encrypt_block_sw's unwiped state.
+#
+# A register still holding one of these words is caught too: each group calls regdump_spill()
+# (tests/regdump.cyr) right after the API call, which stores the vector and scratch registers
+# inside the scanned region.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/aes_gcm.cyr"
+include "src/poly1305.cyr"
+include "src/chacha20.cyr"
+include "src/chacha20poly1305.cyr"
+include "tests/regdump.cyr"
+
+var DS_SCAN = 32768;
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion). Returns 0.
+fn _wipe(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _wipe(lv - 1); }
+    return 0;
+}
+
+# The secret words a group looks for: _sw[0.._nsw-1].
+var _sw = 0;
+var _nsw = 0;
+
+fn _sw_add(v): i64 {
+    store64(_sw + _nsw * 8, v);
+    _nsw = _nsw + 1;
+    return 0;
+}
+
+fn _u32le(p): i64 {
+    return (load8(p) & 0xFF) | ((load8(p + 1) & 0xFF) << 8)
+    | ((load8(p + 2) & 0xFF) << 16) | ((load8(p + 3) & 0xFF) << 24);
+}
+
+fn _be64(p): i64 {
+    var v = 0;
+    var i = 0;
+    while (i < 8) { v = (v << 8) | (load8(p + i) & 0xFF); i = i + 1; }
+    return v;
+}
+
+# Adds the Poly1305 one-time key's words: clamped r limbs, 5r, s words, raw key qwords.
+fn _sw_add_otk(otk): i64 {
+    var t0 = _u32le(otk); var t1 = _u32le(otk + 4);
+    var t2 = _u32le(otk + 8); var t3 = _u32le(otk + 12);
+    var r1 = ((t0 >> 26) | (t1 << 6)) & 0x3ffff03;
+    var r2 = ((t1 >> 20) | (t2 << 12)) & 0x3ffc0ff;
+    var r3 = ((t2 >> 14) | (t3 << 18)) & 0x3f03fff;
+    var r4 = (t3 >> 8) & 0x00fffff;
+    _sw_add(t0 & 0x3ffffff);
+    _sw_add(r1); _sw_add(r2); _sw_add(r3); _sw_add(r4);
+    _sw_add(r1 * 5); _sw_add(r2 * 5); _sw_add(r3 * 5); _sw_add(r4 * 5);
+    _sw_add(_u32le(otk + 16)); _sw_add(_u32le(otk + 20));
+    _sw_add(_u32le(otk + 24)); _sw_add(_u32le(otk + 28));
+    _sw_add(load64(otk)); _sw_add(load64(otk + 8));
+    _sw_add(load64(otk + 16)); _sw_add(load64(otk + 24));
+    return 0;
+}
+
+# Adds the final working-state words x4..x11 of the ChaCha20 block (key, nonce, ctr):
+# out[i] - key[i-4] mod 2^32.
+fn _sw_add_ws(key, nonce, ctr): i64 {
+    var blk[64];
+    chacha20_block(key, nonce, ctr, &blk);
+    var i = 0;
+    while (i < 8) {
+        _sw_add((_u32le(&blk + (4 + i) * 4) - _u32le(key + i * 4)) & 0xffffffff);
+        i = i + 1;
+    }
+    memset(&blk, 0, 64);
+    return 0;
+}
+
+var g_key = 0; var g_nonce = 0; var g_pt = 0; var g_ct = 0; var g_tag = 0; var g_out = 0;
+var g_otk = 0; var g_st = 0; var g_iv = 0;
+
+# ---- one API call, then the scan, both from this frame ----
+# The scan is inline (no call between the API call and the read, so no frame of the scanner's
+# own overwrites what the API call left). It runs twice: once over the memory the call left,
+# then again after regdump_spill() has stored the registers inside the scanned region. Returns
+# the larger count.
+fn _scan(op): i64 {
+    var c1 = 0;
+    var c2 = 0;
+    var i = 0;
+    var j = 0;
+    var v = 0;
+    var rc = 0;
+    var base = 0;
+    var bad[16];
+    var mark[8];
+    if (op == 1) { chacha20poly1305_encrypt(g_key, g_nonce, 0, 0, g_pt, 128, g_ct, g_tag); }
+    if (op == 2) { chacha20poly1305_decrypt(g_key, g_nonce, 0, 0, g_ct, 128, g_tag, g_out); }
+    if (op == 3) {
+        memcpy(&bad, g_tag, 16);
+        store8(&bad, (load8(&bad) ^ 1) & 0xFF);
+        rc = chacha20poly1305_decrypt(g_key, g_nonce, 0, 0, g_ct, 128, &bad, g_out);
+        if (rc != SIGIL_ERR_INTEGRITY_MISMATCH) { return 1000; }
+    }
+    if (op == 4) { chacha20_xor(g_key, g_nonce, 1, g_pt, 128, g_ct); }
+    if (op == 5) { chacha20_block(g_key, g_nonce, 2, g_out); }
+    if (op == 6) {
+        poly1305_init_into(g_st, g_otk);
+        poly1305_update_into(g_st, g_pt, 100);
+        poly1305_finalize_into(g_st, g_tag);
+    }
+    if (op == 7) {
+        poly1305_init(g_otk);
+        poly1305_update(g_pt, 100);
+        poly1305_finalize(g_tag);
+    }
+    if (op == 8) { poly1305_mac(g_otk, g_pt, 100, g_tag); }
+    if (op == 9) { aes_gcm_encrypt(g_key, g_iv, 0, 0, g_pt, 64, g_ct, g_tag); }
+    if (op == 10) { aes_gcm_decrypt(g_key, g_iv, 0, 0, g_ct, 64, g_tag, g_out); }
+    base = &mark - DS_SCAN;
+    i = 0;
+    while (i < DS_SCAN) {
+        v = load64(base + i);
+        j = 0;
+        while (j < _nsw) {
+            if (load64(_sw + j * 8) == v) { c1 = c1 + 1; }
+            j = j + 1;
+        }
+        i = i + 8;
+    }
+    regdump_spill();
+    i = 0;
+    while (i < DS_SCAN) {
+        v = load64(base + i);
+        j = 0;
+        while (j < _nsw) {
+            if (load64(_sw + j * 8) == v) { c2 = c2 + 1; }
+            j = j + 1;
+        }
+        i = i + 8;
+    }
+    if (c2 > c1) { return c2; }
+    return c1;
+}
+
+fn _report(label, n): i64 {
+    fmt_int(n); sys_write(1, " secret words in dead stack: ", 29);
+    sys_write(1, label, strlen(label)); sys_write(1, "\n", 1);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    aes_gcm_global_init();
+    g_key = alloc(32); g_nonce = alloc(12); g_pt = alloc(128); g_ct = alloc(128);
+    g_tag = alloc(16); g_out = alloc(128); g_otk = alloc(64); g_st = alloc(168); g_iv = alloc(16);
+    _sw = alloc(64 * 8);
+    var i = 0;
+    while (i < 32) { store8(g_key + i, (i * 37 + 11) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < 12) { store8(g_nonce + i, (i * 5 + 3) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < 12) { store8(g_iv + i, (i * 13 + 1) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < 128) { store8(g_pt + i, i & 0xFF); i = i + 1; }
+    chacha20_block(g_key, g_nonce, 0, g_otk);   # the AEAD's one-time key (first 32 bytes)
+
+    # ============================================================
+    # ChaCha20-Poly1305 (AEAD-1 / AEAD-4)
+    # ============================================================
+    test_group("ChaCha20-Poly1305: no one-time-key or final-state word in dead stack");
+    _nsw = 0;
+    _sw_add_otk(g_otk);
+    _sw_add_ws(g_key, g_nonce, 0);
+    _sw_add_ws(g_key, g_nonce, 1);
+    _sw_add_ws(g_key, g_nonce, 2);
+    _wipe(3);
+    var e = _scan(1);
+    _wipe(3);
+    var d = _scan(2);
+    _wipe(3);
+    var df = _scan(3);
+    _report("chacha20poly1305_encrypt", e);
+    _report("chacha20poly1305_decrypt", d);
+    _report("chacha20poly1305_decrypt (forged tag)", df);
+    assert_eq(e, 0, "encrypt leaves no r / 5r / s / key-recovering state word");
+    assert_eq(d, 0, "decrypt leaves no r / 5r / s / key-recovering state word");
+    assert_eq(df, 0, "decrypt with a forged tag leaves none either");
+
+    test_group("ChaCha20: no final working-state word in dead stack");
+    _nsw = 0;
+    _sw_add_ws(g_key, g_nonce, 1);
+    _sw_add_ws(g_key, g_nonce, 2);
+    i = 0;
+    while (i < 8) { _sw_add(_u32le(g_key + i * 4)); i = i + 1; }
+    _wipe(3);
+    var x = _scan(4);
+    _wipe(3);
+    var b = _scan(5);
+    _report("chacha20_xor (128 B)", x);
+    _report("chacha20_block", b);
+    assert_eq(x, 0, "chacha20_xor leaves no key word and no final x4..x11");
+    assert_eq(b, 0, "chacha20_block leaves no key word and no final x4..x11");
+
+    test_group("Poly1305 streaming: no one-time-key word in dead stack");
+    _nsw = 0;
+    _sw_add_otk(g_otk);
+    _wipe(3);
+    var s1 = _scan(6);
+    _wipe(3);
+    var s2 = _scan(7);
+    _wipe(3);
+    var s3 = _scan(8);
+    _report("poly1305_init_into / _update_into / _finalize_into", s1);
+    _report("poly1305_init / _update / _finalize", s2);
+    _report("poly1305_mac", s3);
+    assert_eq(s1, 0, "the *_into trio leaves no r / 5r / s word");
+    assert_eq(s2, 0, "the handle-less trio leaves no r / 5r / s word");
+    assert_eq(s3, 0, "poly1305_mac leaves no r / 5r / s word");
+
+    # ============================================================
+    # AES-GCM, software AES block (AEAD-3)
+    # ============================================================
+    test_group("AES-GCM (software AES): no tag-mask or keystream word in dead stack");
+    var saved_ni = aes_ni_available();
+    _aes_ni_cache = 0;   # the software AES path, as on aarch64 / x86 without AES-NI
+    var rk = fl_alloc(240);
+    aes256_key_expand(g_key, rk);
+    var j0[16];
+    memcpy(&j0, g_iv, 12);
+    store8(&j0 + 12, 0); store8(&j0 + 13, 0); store8(&j0 + 14, 0); store8(&j0 + 15, 1);
+    var s[16];
+    aes256_encrypt_block(rk, &j0, &s);         # E_K(J0), the tag mask
+    var lastc[16];
+    memcpy(&lastc, &j0, 16);
+    store8(&lastc + 15, 5);                    # 64 B from inc32(J0): counters 2..5
+    var ks[16];
+    aes256_encrypt_block(rk, &lastc, &ks);     # the last keystream block
+    memset(rk, 0, 240);
+    _nsw = 0;
+    _sw_add(load64(&s)); _sw_add(load64(&s + 8));
+    _sw_add(load64(&ks)); _sw_add(load64(&ks + 8));
+    _wipe(3);
+    var ge = _scan(9);
+    _wipe(3);
+    var gd = _scan(10);
+    _report("aes_gcm_encrypt (software AES)", ge);
+    _report("aes_gcm_decrypt (software AES)", gd);
+    assert_eq(ge, 0, "encrypt leaves no E_K(J0) / keystream word");
+    assert_eq(gd, 0, "decrypt leaves no E_K(J0) / keystream word");
+    _aes_ni_cache = saved_ni;
+    memset(&s, 0, 16);
+    memset(&ks, 0, 16);
+    return assert_summary();
+}
+var exit_code = main(); sys_exit(exit_code);

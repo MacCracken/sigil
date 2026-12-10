@@ -1,34 +1,28 @@
-# rsa.cyr -- RSA signature VERIFICATION, PKCS#1 v1.5 (RFC 8017 §8.2.2 /
-# §9.2), SHA-256 and SHA-384.
+# rsa.cyr -- RSA signatures (RFC 8017): PKCS#1 v1.5 (§8.2 / §9.2) and PSS
+# (§8.1 / §9.1), verification and signing, SHA-256 / SHA-384 (plus SHA-512
+# v1.5 verify for X.509 links), and RSA public / private key DER parsing.
 #
-# SCOPE: verification only. RSA verify recovers `m = s^e mod n` from the
-# signature `s` using the PUBLIC key (n, e) and checks the PKCS#1 v1.5
-# encoding. Every operand is public, so:
-#   * no constant-time requirement (no secret to leak; the bignum
-#     engine's data-dependent reduction is fine here);
-#   * not on the parallel batch-verify path. The static scratch below
-#     was plain single-threaded; 3.9.7 banked it across `cbank()` lanes
-#     (see src/bignum.cyr header / src/crypto_scratch.cyr) so concurrent
-#     RSA callers can't race it — verify banks are PUBLIC (no wipe); the
-#     sign / blind / CRT banks carry the secret-exponent residue and are
-#     per-CALL wiped on the sign return (`_rsa_sign_scrub`, quirk #9). [3.12.9]
-# RSA *signing* (private exponent) shipped in 3.6.4 — it adds blinding +
-# a constant-time ladder (`bn_mont_modexp` + CRT); it does NOT reuse the
-# non-CT `bn_modexp`.
-# 3.12.2: every PUBLIC-exponent modexp on both paths (verify's `s^e`,
-# sign's blinding `r^e` and its verify-after-sign `s^e`) moved to
-# `bn_mont_modexp_pub` — same Montgomery core, public schedule. The
-# secret exponents (d / dp / dq) keep the constant-time ladder.
+# VERIFY recovers `m = s^e mod n` from the signature with the PUBLIC key (n, e)
+# and checks the encoding. Every operand is public, so it runs on the bignum
+# engine's variable-time helpers (data-dependent reduction is fine there).
+# 3.12.2: the public-exponent modexp is `bn_mont_modexp_pub` (same Montgomery
+# core, public schedule).
 #
-# Interop note: TLS 1.3 / X.509 RSA certs are overwhelmingly
-# `rsaEncryption` PKCS#1 v1.5 (and PSS); this lands the v1.5 verify
-# path first (the load-bearing one), per the roadmap. PSS is a
-# follow-on bite. Built on src/bignum.cyr (modexp) + sha256/sha384.
+# SIGN (3.6.4; PSS 3.6.5) computes s = m^d mod n under the private key with
+# base blinding (fresh random r per signature), the CRT (Garner), and a
+# verify-after-sign (Bellcore) guard. Since 3.14.1 everything under
+# `_rsa_raw_sign` is constant-time in the key and the blinding factor (the W2
+# item; 3.14.1 audit RSA-1 / RSA-2 / RSA-4 / RSA-5): Montgomery products for
+# every reduction by p, q or n, R^2 mod p / q computed without a division,
+# Garner independent of the primes' order, and the blinding factor inverted
+# only through a second blinding factor. The sign entry points then burn the
+# stack the call tree used (RSA-8). See "PKCS#1 v1.5 signing" below.
+#
+# Built on src/bignum.cyr (Montgomery engine) + sha256/sha384/sha512.
 
 # DigestInfo working scratch + the RSA bignum buffers. VERIFY takes n_len <= RSA_VERIFY_MAX_N
 # (1,024 bytes, RSA-8192, since 3.14.0 — agnosai's 2026-11-05 issue; 512 / RSA-4096 before);
-# SIGNING stays at n_len <= 512 (the RSAK key struct and the secret-exponent ladder are sized for
-# RSA-4096). limbs = ceil(n_len/8).
+# SIGNING stays at n_len <= 512 (the RSAK key struct is sized for RSA-4096). limbs = ceil(n_len/8).
 #
 # ⚠ THE PKCS#1 v1.5 VERIFY PATH NO LONGER USES SHARED SCRATCH (3.12.3), AND
 # THAT IS A SECURITY FIX. DO NOT RE-BANK IT.
@@ -100,17 +94,17 @@
 # the same defect as the v1.5 verify bypass above, and it would have waved
 # through the faulty signature the guard exists to catch.
 #
-# Now function-scope, adding to the list above:
-#   `_rsa_raw_sign`        10 buffers  5,632 B   (4.6% of budget)
-#   `_rsa_crt_modexp`      11 buffers  3,328 B   (2.7%)
-#   `_rsa_gen_blind`       rand          512 B   (0.4%)
+# Now function-scope, adding to the list above (sizes as of 3.14.1):
+#   `_rsa_raw_sign`        10 buffers  5,120 B   (4.2% of budget)
+#   `_rsa_crt_modexp`      12 buffers  3,584 B   (2.9%)
+#   `_rsa_gen_blind`        6 buffers  3,072 B   (2.5%)
 #   `_rsa_pkcs1v15_sign`   em            512 B   (0.4%)
 #
-# Secret residue is still zeroized, per CALL rather than per lane
-# (`_rsa_sign_scrub` / `_rsa_crt_scrub`; bignum's `bn_modinv` and
-# `bn_mont_modexp` wipe their own). Covered by the sign half of
-# `tests/tcyr/rsa_lane_race.tcyr`, which is mutation-proven: re-banking
-# `sm`/`schk` yields 1 corrupted signature of 80 and 79/80 KAT matches.
+# Secret residue is zeroized per CALL rather than per lane (`_rsa_sign_scrub` /
+# `_rsa_crt_scrub` / `_rsa_blind_scrub`; bignum's orchestrators wipe their own),
+# and the sign entry points burn the stack the call tree used (3.14.1). Covered
+# by the sign half of `tests/tcyr/rsa_lane_race.tcyr`, which is mutation-proven:
+# re-banking `sm`/`schk` yields 1 corrupted signature of 80 and 79/80 KAT matches.
 # DO NOT RE-BANK ANY OF IT.
 
 # PKCS#1 v1.5 DigestInfo prefixes (RFC 8017 §9.2 note 1): the DER
@@ -170,7 +164,7 @@ fn _rsa_emsa_encode(out, k, prefix, prefix_len, hash, hash_len): i64 {
 
 # The largest modulus, in bytes, a verify takes (RSA-8192), and the largest `rsa_pubkey_from_der`
 # returns, so a key that cannot verify is refused when it is loaded (3.14.0).
-var RSA_VERIFY_MAX_N = 1024;
+const RSA_VERIFY_MAX_N = 1024;
 
 # RSAVP1 + I2OSP: recover the k-byte encoded message EM = (s^e mod n)
 # from a signature using the public key (n_be, e_be). Writes n_len bytes
@@ -290,7 +284,7 @@ fn _rsa_pkcs1v15_verify_sha512(n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_
 
 # rsaEncryption OID content (1.2.840.113549.1.1.1), i.e. the 9 bytes
 # after the `06 09` tag/length.
-fn _rsa_oid_is_rsaencryption(buf, off, len): i64 {
+fn _rsa_oid_is_rsaencryption(buf, off, len): bool {
     var ref[9];
     store8(&ref + 0, 0x2a); store8(&ref + 1, 0x86); store8(&ref + 2, 0x48);
     store8(&ref + 3, 0x86); store8(&ref + 4, 0xf7); store8(&ref + 5, 0x0d);
@@ -410,36 +404,113 @@ fn rsa_pubkey_from_der(der, der_len, n_out, n_max, e_out, e_max, e_len_out): i64
 # for RSA-4096), each with a length field. The struct holds SECRET
 # material (d, p, q, dp, dq, qinv) — the caller MUST zeroize it after
 # use (e.g. wrap in `secret var` or memset before free).
-var RSAK_N    = 0;       # 512 bytes (modulus)
-var RSAK_E    = 512;     # 16  (public exponent)
-var RSAK_D    = 528;     # 512 (private exponent)        [secret]
-var RSAK_P    = 1040;    # 256 (prime1)                  [secret]
-var RSAK_Q    = 1296;    # 256 (prime2)                  [secret]
-var RSAK_DP   = 1552;    # 256 (d mod p-1)               [secret]
-var RSAK_DQ   = 1808;    # 256 (d mod q-1)               [secret]
-var RSAK_QINV = 2064;    # 256 (q^-1 mod p)              [secret]
-var RSAK_NLEN = 2320;
-var RSAK_ELEN = 2328;
-var RSAK_DLEN = 2336;
-var RSAK_PLEN = 2344;
-var RSAK_QLEN = 2352;
-var RSAK_DPLEN = 2360;
-var RSAK_DQLEN = 2368;
-var RSAK_QINVLEN = 2376;
-var RSAK_SIZE = 2384;
+const RSAK_N = 0;       # 512 bytes (modulus)
+const RSAK_E = 512;     # 16  (public exponent)
+const RSAK_D = 528;     # 512 (private exponent)        [secret]
+const RSAK_P = 1040;    # 256 (prime1)                  [secret]
+const RSAK_Q = 1296;    # 256 (prime2)                  [secret]
+const RSAK_DP = 1552;    # 256 (d mod p-1)               [secret]
+const RSAK_DQ = 1808;    # 256 (d mod q-1)               [secret]
+const RSAK_QINV = 2064;    # 256 (q^-1 mod p)              [secret]
+const RSAK_NLEN = 2320;
+const RSAK_ELEN = 2328;
+const RSAK_DLEN = 2336;
+const RSAK_PLEN = 2344;
+const RSAK_QLEN = 2352;
+const RSAK_DPLEN = 2360;
+const RSAK_DQLEN = 2368;
+const RSAK_QINVLEN = 2376;
+const RSAK_SIZE = 2384;
 
-# Walk the next DER INTEGER at *pos_ptr, store its magnitude (leading
-# 0x00 stripped) into key+slot_off (cap slot_max), record the length at
-# key+len_off, and advance *pos_ptr past it. Returns 0 / -1.
-fn _rsa_take_int(der, der_len, pos_ptr, key, slot_off, slot_max, len_off): i64 {
+# Walk the next DER INTEGER at *pos_ptr, which must lie inside der[0 .. lim) — `lim` is the
+# end of the enclosing RSAPrivateKey SEQUENCE, not the whole buffer (3.14.1 audit RSA-9, the
+# private-key twin of rsa_pubkey_from_der's 3.13.14 fix). Store its magnitude (leading 0x00
+# stripped) into key+slot_off (cap slot_max), record the length at key+len_off, and advance
+# *pos_ptr past it. Returns 0 / -1.
+fn _rsa_take_int(der, lim, pos_ptr, key, slot_off, slot_max, len_off): i64 {
     var c = 0;
     var nx = 0;
-    var L = der_walk(der, der_len, load64(pos_ptr), DER_TAG_INTEGER, &c, &nx);
+    var L = der_walk(der, lim, load64(pos_ptr), DER_TAG_INTEGER, &c, &nx);
     if (L < 0) { return 0 - 1; }
-    var mag = _rsa_int_magnitude(der, der_len, c, L, key + slot_off, slot_max);
+    var mag = _rsa_int_magnitude(der, lim, c, L, key + slot_off, slot_max);
     if (mag < 0) { return 0 - 1; }
     store64(key + len_off, mag);
     store64(pos_ptr, nx);
+    return 0;
+}
+
+# The parse behind rsa_privkey_from_der, which wipes `key` when this fails. Every element is
+# walked inside its PARENT (3.14.1 audit RSA-9): the version and the AlgorithmIdentifier
+# inside the outer SEQUENCE, the OID inside the AlgorithmIdentifier, the OCTET STRING inside
+# the outer SEQUENCE, the RSAPrivateKey inside (and filling) the OCTET STRING, and the nine
+# INTEGERs inside the RSAPrivateKey. After qInv the RSAPrivateKey must end, unless it is
+# version 1 (multi-prime, RFC 8017 §A.1.2), where exactly one otherPrimeInfos SEQUENCE may
+# close it. Through 3.14.0 each walk was bounded by der_len alone.
+fn _rsa_privkey_parse(der, der_len, key): i64 {
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    var s: [u8] = 0;
+    slice_set(&s, der, der_len);
+
+    # First element is the version INTEGER. The element AFTER it
+    # discriminates: INTEGER (modulus) => bare PKCS#1; SEQUENCE
+    # (AlgorithmIdentifier) => PKCS#8.
+    var vc = 0;
+    var vn = 0;
+    if (der_walk(der, sn, sc, DER_TAG_INTEGER, &vc, &vn) < 0) { return 0 - 1; }
+
+    var body = 0 - 1;       # offset of the RSAPrivateKey's version INTEGER
+    var body_end = sn;      # end of the RSAPrivateKey's contents
+    var tc = 0;
+    var tn = 0;
+    if (der_walk(der, sn, vn, DER_TAG_INTEGER, &tc, &tn) >= 0) {
+        body = sc;          # bare PKCS#1: RSAPrivateKey starts at the outer version
+    } else {
+        var ac = 0;
+        var an = 0;
+        if (der_walk(der, sn, vn, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
+        var oc = 0;
+        var on = 0;
+        var oidlen = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &oc, &on);
+        if (oidlen < 0) { return 0 - 1; }
+        if (_rsa_oid_is_rsaencryption(der, oc, oidlen) != 1) { return 0 - 1; }
+        var kc = 0;
+        var kn = 0;
+        if (der_walk(der, sn, an, DER_TAG_OCTET_STRING, &kc, &kn) < 0) { return 0 - 1; }
+        var ic = 0;
+        var inn = 0;
+        if (der_walk(der, kn, kc, DER_TAG_SEQUENCE, &ic, &inn) < 0) { return 0 - 1; }
+        if (inn != kn) { return 0 - 1; }   # the RSAPrivateKey fills the OCTET STRING
+        body = ic;
+        body_end = inn;
+    }
+
+    # The RSAPrivateKey version, then the 8 components in order.
+    var c = 0;
+    var nx = 0;
+    var vlen = der_walk(der, body_end, body, DER_TAG_INTEGER, &c, &nx);
+    if (vlen < 0) { return 0 - 1; }
+    var multi = 0;
+    if (vlen == 1) {
+        if (s[c] == 1) { multi = 1; }
+    }
+    var pos = nx;
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_N,    512, RSAK_NLEN)    < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_E,    16,  RSAK_ELEN)    < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_D,    512, RSAK_DLEN)    < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_P,    256, RSAK_PLEN)    < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_Q,    256, RSAK_QLEN)    < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_DP,   256, RSAK_DPLEN)   < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_DQ,   256, RSAK_DQLEN)   < 0) { return 0 - 1; }
+    if (_rsa_take_int(der, body_end, &pos, key, RSAK_QINV, 256, RSAK_QINVLEN) < 0) { return 0 - 1; }
+    if (pos != body_end) {
+        if (multi == 0) { return 0 - 1; }
+        var mc = 0;
+        var mn = 0;
+        if (der_walk(der, body_end, pos, DER_TAG_SEQUENCE, &mc, &mn) < 0) { return 0 - 1; }
+        if (mn != body_end) { return 0 - 1; }
+    }
     return 0;
 }
 
@@ -447,315 +518,345 @@ fn _rsa_take_int(der, der_len, pos_ptr, key, slot_off, slot_max, len_off): i64 {
 # Accepts a bare PKCS#1 `RSAPrivateKey` (RFC 8017 §A.1.2) or a PKCS#8
 # `PrivateKeyInfo` wrapper (rsaEncryption). Extracts the 8 CRT
 # components (n, e, d, p, q, dp, dq, qinv). Returns 0 on success, -1 on
-# any tag/length/OID mismatch. `key` holds secret material — caller
-# zeroizes.
+# any tag/length/OID mismatch or an element outside its parent. On -1 all
+# RSAK_SIZE bytes of `key` are zero (3.14.1 audit RSA-10: components are
+# stored as they parse, so a key that failed late used to leave d, p, q,
+# dP and dQ behind). After a success `key` holds secret material — the
+# caller zeroizes it.
 fn rsa_privkey_from_der(der, der_len, key): i64 {
-    var sc = 0;
-    var sn = 0;
-    if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
-
-    # First element is the version INTEGER. The element AFTER it
-    # discriminates: INTEGER (modulus) => bare PKCS#1; SEQUENCE
-    # (AlgorithmIdentifier) => PKCS#8.
-    var vc = 0;
-    var vn = 0;
-    if (der_walk(der, der_len, sc, DER_TAG_INTEGER, &vc, &vn) < 0) { return 0 - 1; }
-
-    var body = 0 - 1;       # offset of the RSAPrivateKey's version INTEGER
-    var tc = 0;
-    var tn = 0;
-    if (der_walk(der, der_len, vn, DER_TAG_INTEGER, &tc, &tn) >= 0) {
-        body = sc;          # bare PKCS#1: RSAPrivateKey starts at the outer version
-    } else {
-        var ac = 0;
-        var an = 0;
-        if (der_walk(der, der_len, vn, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
-        var oc = 0;
-        var on = 0;
-        var oidlen = der_walk(der, der_len, ac, DER_TAG_OBJECT_ID, &oc, &on);
-        if (oidlen < 0) { return 0 - 1; }
-        if (_rsa_oid_is_rsaencryption(der, oc, oidlen) != 1) { return 0 - 1; }
-        var kc = 0;
-        var kn = 0;
-        if (der_walk(der, der_len, an, DER_TAG_OCTET_STRING, &kc, &kn) < 0) { return 0 - 1; }
-        var ic = 0;
-        var inn = 0;
-        if (der_walk(der, der_len, kc, DER_TAG_SEQUENCE, &ic, &inn) < 0) { return 0 - 1; }
-        body = ic;
+    if (_rsa_privkey_parse(der, der_len, key) != 0) {
+        if (key != 0) { memset(key, 0, RSAK_SIZE); }
+        return 0 - 1;
     }
-
-    # Skip the RSAPrivateKey version, then take the 8 components in order.
-    var pos = body;
-    var c = 0;
-    var nx = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_INTEGER, &c, &nx) < 0) { return 0 - 1; }
-    pos = nx;
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_N,    512, RSAK_NLEN)    < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_E,    16,  RSAK_ELEN)    < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_D,    512, RSAK_DLEN)    < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_P,    256, RSAK_PLEN)    < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_Q,    256, RSAK_QLEN)    < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_DP,   256, RSAK_DPLEN)   < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_DQ,   256, RSAK_DQLEN)   < 0) { return 0 - 1; }
-    if (_rsa_take_int(der, der_len, &pos, key, RSAK_QINV, 256, RSAK_QINVLEN) < 0) { return 0 - 1; }
     return 0;
 }
 
 # ================================================================
-# PKCS#1 v1.5 signing (3.6.3d)
+# PKCS#1 v1.5 signing (3.6.3d; constant-time core since 3.14.1)
 # ================================================================
 # RSASSA-PKCS1-v1.5 (RFC 8017 §8.2.1), deterministic. The signature is
-# `s = m^d mod n` over the secret exponent `d`, computed with the
-# constant-time Montgomery ladder `bn_mont_modexp` (NOT the public
-# `bn_modexp`). A **verify-after-sign** step recomputes `s^e mod n`
-# (public exponent, fast) and refuses to release `s` unless it equals
-# `m` — the Bellcore fault-attack guard (a faulty modexp could
-# otherwise leak the key).
+# `s = m^d mod n`. A **verify-after-sign** step recomputes `s^e mod n`
+# (public exponent) and refuses to release `s` unless it equals `m` — the
+# Bellcore fault-attack guard (a faulty CRT result would otherwise give
+# away a prime).
 #
-# Hardened in 3.6.4: **base blinding** (`s = (m·r^e)^d·r^-1 mod n`, fresh
-# random r per signature — decorrelates the secret modexp from the key)
-# and **CRT** (sign mod p,q then recombine, ~4×; the verify-after-sign
-# guards the CRT fault surface). `_rsa_sign_*` / `_rsa_blind_*` /
-# `_rsa_crt_*` hold message/signature-derived values; the secret is `d`
-# (and p, q, dp, dq) inside `key` (caller zeroizes).
-# ⛔ 3.12.9: THE SIGN PATH HOLDS NO BANKED SCRATCH ANY MORE.
+# Hardened in 3.6.4 with **base blinding** (`s = (m·r^e)^d·r^-1 mod n`, fresh
+# random r per signature) and the **CRT** (sign mod p and q, recombine with
+# Garner, ~4×).
 #
-# The sign / blind / CRT workspace was 23 file-scope globals banked across
-# `cbank()` lanes — the last banked state in the library's asymmetric
-# stack, and the last of the wider-scope items from the 2026-08-08 forged
-# -signature issue. All 23 are now stack locals in the function that uses
-# them, so a concurrent signer shares nothing and there is no
-# 63-lifetime-thread ceiling on signing.
+# CONSTANT-TIME (3.14.1, the W2 item; audit RSA-1 / RSA-2 / RSA-4 / RSA-5).
+# Blinding randomises the BASE of the secret modexp; it does nothing for
+# code whose branches follow the key itself. Through 3.14.0 the signer ran
+# `bn_mod` with p and q as the divisor — for R^2 mod p (a trace that depends
+# on p alone and gives it back exactly) and for the reductions of the blinded
+# message and of Garner's product — the bignum carries were `if`s, and the
+# blinding factor was inverted by a binary GCD whose trace returns it. Now
+# everything under `_rsa_raw_sign` runs on bignum.cyr's constant-time layer:
+#   - n's and each prime's Montgomery constants: R^2 by `_bn_mont_r2` started
+#     at a PUBLIC bit (n's bit length; 8 * (byte length - 1) for p and q);
+#   - every reduction by p, q or n is a Montgomery product (`_bn_mont_reduce`,
+#     `_bn_mont_mul`); `bn_mod` is not called;
+#   - the secret exponents run on `_bn_mont_ladder` (square and multiply every
+#     bit, masked select);
+#   - Garner reduces s2 mod p before the subtraction, so it is correct for
+#     q > p (RFC 8017 does not order the primes; audit RSA-5), and subtracts
+#     with a masked add-back;
+#   - the blinding factor r is inverted as t = r·b for a second random b
+#     (`_rsa_gen_blind`), so the variable-time inversion sees only t.
+# The branches left are on public data: key and component byte lengths, the
+# public exponent's bits, n's parity, whether entropy was available, and the
+# verdicts of the inversion and of the Bellcore check.
 #
-# **This was not merely a DoS surface.** The Bellcore verify-after-sign
-# guard compared `_rsa_sign_chk` against `_rsa_sign_m` with BOTH operands
-# in the same shared lane — structurally the same "both operands of the
-# decision in one shared object" shape as the v1.5 verify bypass that
-# 3.12.3 fixed, where a colliding thread that left a consistent pair
-# behind made the compare succeed on bytes that were never its own. Here
-# that would wave through a faulty signature the guard exists to catch.
+# The CRT runs at a half width taken from the primes' own byte lengths, so an
+# odd-limb modulus (RSA-2112, RSA-3000) or unbalanced primes sign through it
+# (audit RSA-7: through 3.14.0 they never signed); a key whose stored CRT
+# parameters cannot be n's factors falls back to the full-width ladder.
 #
-# Secret residue is still zeroized, but per CALL: each function wipes its
-# own frame before returning (`_rsa_sign_scrub`, `_rsa_crt_scrub`, and
-# `bn_modinv` / `bn_mont_modexp`'s own scrubs in bignum.cyr). That is
-# strictly tighter than the old whole-lane memset — it clears exactly this
-# signature's data and cannot reach a sibling worker's in-flight lane,
-# which the per-lane version could when two threads aliased.
+# The secret is `d` (and p, q, dp, dq, qinv) inside `key` (caller zeroizes).
+# Each function wipes its own buffers; the public sign entry points then burn
+# the stack the call tree used (`_rsa_burn_stack`, audit RSA-8), since the
+# Montgomery products' temporaries are not wiped call by call.
 
-# Generate a fresh blinding pair (r, r^-1 mod n) with r in [1, n) and
-# invertible. Draws entropy via sigil's fail-closed CSPRNG boundary
-# (src/random.cyr → per-target getrandom/getentropy/ProcessPrng).
-# Returns 0 on success, -1 if no entropy or no invertible r within a few
-# tries (effectively never).
-fn _rsa_gen_blind(r_out, rinv_out, n_bn, nlen, limbs): i64 {
-    # 3.12.9: stack local, not a `cbank()` lane. Raw CSPRNG bytes for the
-    # blinding factor — secret-correlated, so wiped on every return path.
+# Wipe `_rsa_gen_blind`'s six working buffers (declared widths).
+fn _rsa_blind_scrub(rand, raw, bm, t1, t2, one): i64 {
+    memset(rand, 0, 512);
+    memset(raw,  0, 512);
+    memset(bm,   0, 512);
+    memset(t1,   0, 512);
+    memset(t2,   0, 512);
+    memset(one,  0, 512);
+    return 0;
+}
+
+# The blinding pair for one signature: r_out = r mod n and rinvm_out = r^-1 * R mod n
+# (r^-1 in Montgomery form, ready to unblind with one product). r and a second factor b
+# are fresh draws from sigil's fail-closed CSPRNG boundary (src/random.cyr), reduced by
+# Montgomery products. Only t = r * b mod n reaches the variable-time `bn_modinv`: its
+# trace gives back t, which is uniformly random and independent of r while b stays
+# secret, and r^-1 = t^-1 * b (BoringSSL's bn_mod_inverse_blinded; 3.14.1 audit RSA-4 —
+# through 3.14.0 r itself was inverted, and reduced with `bn_mod`). n0 / r2n are n's
+# Montgomery constants. Returns 0, or -1 if entropy fails or no invertible t turns up in
+# 16 tries (t is not invertible only if r or b shares a factor with n).
+fn _rsa_gen_blind(r_out, rinvm_out, n, n0, r2n, nlen, limbs): i64 {
     var randbuf[512];
+    var rawbuf[512];
+    var bmbuf[512];
+    var t1buf[512];
+    var t2buf[512];
+    var onebuf[512];
     var rand = &randbuf;
+    var raw  = &rawbuf;
+    var bm   = &bmbuf;
+    var t1   = &t1buf;
+    var t2   = &t2buf;
+    var one  = &onebuf;
+    bn_zero(one, limbs);
+    store64(one, 1);
     var tries = 0;
     var ok = 0;
     while (ok == 0) {
-        if (tries >= 16) { memset(rand, 0, 512); return 0 - 1; }
+        if (tries >= 16) { _rsa_blind_scrub(rand, raw, bm, t1, t2, one); return 0 - 1; }
         tries = tries + 1;
-        if (_sigil_random_fill(rand, nlen) != 0) { memset(rand, 0, 512); return 0 - 1; }
-        bn_from_be(r_out, limbs, rand, nlen);
-        bn_mod(r_out, r_out, limbs, n_bn, limbs);          # r in [0, n)
-        if (bn_is_zero(r_out, limbs) == 0) {
-            if (bn_modinv(rinv_out, r_out, n_bn, limbs) == 0) { ok = 1; }
-        }
+        # r: nlen random bytes (below R), r * R mod n, then r mod n.
+        if (_sigil_random_fill(rand, nlen) != 0) { _rsa_blind_scrub(rand, raw, bm, t1, t2, one); return 0 - 1; }
+        bn_from_be(raw, limbs, rand, nlen);
+        _bn_mont_mul(t1, raw, r2n, n, n0, limbs);
+        _bn_mont_mul(r_out, t1, one, n, n0, limbs);
+        # b: the same, kept in Montgomery form.
+        if (_sigil_random_fill(rand, nlen) != 0) { _rsa_blind_scrub(rand, raw, bm, t1, t2, one); return 0 - 1; }
+        bn_from_be(raw, limbs, rand, nlen);
+        _bn_mont_mul(bm, raw, r2n, n, n0, limbs);
+        # t = r * b mod n (r plain times b's Montgomery form), then t^-1.
+        _bn_mont_mul(t1, r_out, bm, n, n0, limbs);
+        if (bn_modinv(t2, t1, n, limbs) == 0) { ok = 1; }
     }
-    memset(rand, 0, 512);
+    # r^-1 = t^-1 * b (t^-1 plain times b's Montgomery form), then into Montgomery form.
+    _bn_mont_mul(t1, t2, bm, n, n0, limbs);
+    _bn_mont_mul(rinvm_out, t1, r2n, n, n0, limbs);
+    _rsa_blind_scrub(rand, raw, bm, t1, t2, one);
     return 0;
 }
 
-# CRT exponentiation scratch (3.6.4). Half-width (RSA-4096 prime side).
-# 3.12.9: stack locals inside `_rsa_crt_modexp`, wiped per call by
-# `_rsa_crt_scrub`. p / q / qinv are secret KEY components and
-# s1 / s2 / mp / mq / h the mod-p,q residues (mp^dp / mq^dq) — the most
-# sensitive buffers on the sign path, and previously the ones a lane
-# collision could have leaked into a sibling signature.
-
-# Wipe `_rsa_crt_modexp`'s eleven working buffers. Fixed declared widths,
-# not `hl`-derived: the half-limb count follows from the public modulus
-# size, but a fixed-width wipe keeps zeroization independent of it and
-# costs nothing against two half-width modexps.
-fn _rsa_crt_scrub(cp, cq, cqinv, cmp_, cmq, cs1, cs2, cs2f, ch, cprod, cqh): i64 {
+# Wipe `_rsa_crt_modexp`'s twelve working buffers. Fixed declared widths,
+# not `hl`-derived: the half-limb count follows from public sizes, but a
+# fixed-width wipe keeps zeroization independent of it.
+fn _rsa_crt_scrub(cp, cq, cqinv, r2p, r2q, cmp_, cmq, cs1, cs2, ch, cqh, cs2f): i64 {
     memset(cp,    0, 256);
     memset(cq,    0, 256);
     memset(cqinv, 0, 256);
+    memset(r2p,   0, 256);
+    memset(r2q,   0, 256);
     memset(cmp_,  0, 256);
     memset(cmq,   0, 256);
     memset(cs1,   0, 256);
     memset(cs2,   0, 256);
-    memset(cs2f,  0, 512);
     memset(ch,    0, 256);
-    memset(cprod, 0, 512);
     memset(cqh,   0, 512);
+    memset(cs2f,  0, 512);
     return 0;
 }
 
-# sb_out = mb^d mod n via the CRT (Garner): sign mod p and mod q with
-# the constant-time Montgomery ladder, then recombine — ~4× faster
-# than the full-width modexp. Returns 0, or -1 if the key lacks CRT
-# parameters (caller falls back to the full-width path). The
-# verify-after-sign in the caller guards the CRT fault surface.
+# sb_out (limbs) = mb^d mod n via the CRT (Garner): sign mod p and mod q on the
+# constant-time ladder, then recombine — ~4× faster than the full-width modexp.
+# Constant-time in the key and in mb (see the section note). Returns 0, or -1 when
+# the key has no CRT parameters, when they cannot be n's factors at these sizes
+# (p or q even, 2 * hl < limbs, qInv wider than hl limbs), so the caller takes the
+# full-width path. The caller's verify-after-sign guards the CRT fault surface.
 fn _rsa_crt_modexp(key, mb, sb_out, limbs): i64 {
     var plen = load64(key + RSAK_PLEN);
     var qlen = load64(key + RSAK_QLEN);
     if (plen == 0) { return 0 - 1; }
     if (qlen == 0) { return 0 - 1; }
-    var hl = limbs / 2;                 # half-width limbs (n_limbs is even)
+    # Half width from the primes' own byte lengths (public), not limbs / 2: an odd
+    # limb count or unbalanced primes would otherwise truncate p or q (audit RSA-7).
+    var hl = (plen + 7) / 8;
+    var hq = (qlen + 7) / 8;
+    if (hq > hl) { hl = hq; }
+    if (hl > 32) { return 0 - 1; }                  # (the slots are 256 bytes)
+    if (2 * hl < limbs) { return 0 - 1; }           # p * q could not reach n
+    if (load64(key + RSAK_QINVLEN) > hl * 8) { return 0 - 1; }
 
-    # 3.12.9: stack locals, not `cbank()` lanes. 3,328 B against the
-    # 122,880 B per-fn budget. All eleven are SECRET (p/q/qinv are key
-    # material; the rest are mod-p,q residues) and are wiped by
-    # `_rsa_crt_scrub` before every return.
+    # Stack locals, wiped by `_rsa_crt_scrub` before every return below. p / q /
+    # qinv are key material, the rest mod-p,q residues. 3,584 B of the 122,880 B budget.
     var cpbuf[256];    var cqbuf[256];    var cqinvbuf[256];
-    var cmpbuf[256];   var cmqbuf[256];   var cs1buf[256];
-    var cs2buf[256];   var cs2fbuf[512];  var chbuf[256];
-    var cprodbuf[512]; var cqhbuf[512];
+    var r2pbuf[256];   var r2qbuf[256];   var cmpbuf[256];
+    var cmqbuf[256];   var cs1buf[256];   var cs2buf[256];
+    var chbuf[256];    var cqhbuf[512];   var cs2fbuf[512];
     var cp     = &cpbuf;
     var cq     = &cqbuf;
     var cqinv  = &cqinvbuf;
+    var r2p    = &r2pbuf;
+    var r2q    = &r2qbuf;
     var cmp    = &cmpbuf;
     var cmq    = &cmqbuf;
     var cs1    = &cs1buf;
     var cs2    = &cs2buf;
-    var cs2f   = &cs2fbuf;
     var ch     = &chbuf;
-    var cprod  = &cprodbuf;
     var cqh    = &cqhbuf;
+    var cs2f   = &cs2fbuf;
 
     bn_from_be(cp, hl, key + RSAK_P, plen);
     bn_from_be(cq, hl, key + RSAK_Q, qlen);
     bn_from_be(cqinv, hl, key + RSAK_QINV, load64(key + RSAK_QINVLEN));
+    # Montgomery needs odd moduli. Primes are odd, so this tests only whether the key is
+    # well formed; a malformed one takes the full-width path.
+    if (((load64(cp) & load64(cq)) & 1) == 0) {
+        _rsa_crt_scrub(cp, cq, cqinv, r2p, r2q, cmp, cmq, cs1, cs2, ch, cqh, cs2f);
+        return 0 - 1;
+    }
+    var p0 = _bn_mont_n0inv(load64(cp));
+    var q0 = _bn_mont_n0inv(load64(cq));
+    # R^2 mod p, mod q, from a public start bit: the stored magnitude's top byte is
+    # non-zero, so 2^(8 * (len - 1)) is below the prime.
+    _bn_mont_r2(r2p, cp, p0, hl, 8 * (plen - 1));
+    _bn_mont_r2(r2q, cq, q0, hl, 8 * (qlen - 1));
 
     # s1 = (mb mod p)^dp mod p ; s2 = (mb mod q)^dq mod q
-    bn_mod(cmp, mb, limbs, cp, hl);
-    bn_mod(cmq, mb, limbs, cq, hl);
-    bn_mont_modexp(cs1, cmp, key + RSAK_DP, load64(key + RSAK_DPLEN), cp, hl);
-    bn_mont_modexp(cs2, cmq, key + RSAK_DQ, load64(key + RSAK_DQLEN), cq, hl);
+    _bn_mont_reduce(cmp, mb, limbs, cp, p0, r2p, hl);
+    _bn_mont_reduce(cmq, mb, limbs, cq, q0, r2q, hl);
+    _bn_mont_ladder(cs1, cmp, key + RSAK_DP, load64(key + RSAK_DPLEN), cp, p0, r2p, hl);
+    _bn_mont_ladder(cs2, cmq, key + RSAK_DQ, load64(key + RSAK_DQLEN), cq, q0, r2q, hl);
 
-    # h = (s1 - s2) * qinv mod p
-    bn_copy(ch, cs1, hl);
-    _bn_submod(ch, cs2, cp, hl);
-    bn_mul(cprod, ch, cqinv, hl);
-    bn_mod(ch, cprod, 2 * hl, cp, hl);
+    # h = (s1 - s2) * qinv mod p. s2 is below q, which may exceed p: reduce it mod p
+    # first (audit RSA-5), subtract with a masked add-back, then two products:
+    # h * qinv * R^-1, then * R^2 * R^-1.
+    _bn_mont_reduce(ch, cs2, hl, cp, p0, r2p, hl);
+    _bn_ct_modsub(ch, cs1, ch, cp, hl);
+    _bn_mont_mul(ch, ch, cqinv, cp, p0, hl);
+    _bn_mont_mul(ch, ch, r2p, cp, p0, hl);
 
-    # sb = s2 + q*h   (< n by construction; no final reduction needed)
-    bn_mul(cqh, cq, ch, hl);   # 2*hl == limbs
-    bn_zero(cs2f, limbs);
+    # sb = s2 + q*h  (< p*q = n, so its low `limbs` limbs are all of it)
+    bn_mul(cqh, cq, ch, hl);
+    bn_zero(cs2f, 2 * hl);
     bn_copy(cs2f, cs2, hl);
+    bn_add_assign(cqh, cs2f, 2 * hl);
     bn_copy(sb_out, cqh, limbs);
-    bn_add_assign(sb_out, cs2f, limbs);
-    _rsa_crt_scrub(cp, cq, cqinv, cmp, cmq, cs1, cs2, cs2f, ch, cprod, cqh);
+    _rsa_crt_scrub(cp, cq, cqinv, r2p, r2q, cmp, cmq, cs1, cs2, ch, cqh, cs2f);
     return 0;
 }
 
-# Per-CALL secret zeroization of `_rsa_raw_sign`'s workspace (CLAUDE.md
-# quirk #9 / ADR 0004). Every buffer is a stack local of the calling
-# frame, so this wipes exactly this signature's data.
-#
-# 3.12.9 replaced `_rsa_scrub_sign_lanes()`, which memset the caller's
-# `cbank()` lane of 23 file-scope globals plus the bignum engine's
-# `_bn_inv_*` lanes. Those globals are gone. The per-lane version had a
-# hazard of its own: when two threads aliased a lane it would zero a
-# sibling's in-flight secret residue mid-sign. The bignum residues are now
-# self-wiped by `bn_modinv` and `bn_mont_modexp` in their own frames, so
-# there is nothing left here to reach across.
-#
-# Widths are the declared buffer sizes, not `limbs`-derived, so the wipe
-# is complete for any key size. Called on EVERY return of `_rsa_raw_sign`.
-fn _rsa_sign_scrub(sm, sn, ss, schk, br, brinv, bre, bmb, bsb, bprod): i64 {
-    memset(sm,    0, 512);
-    memset(sn,    0, 512);
-    memset(ss,    0, 512);
-    memset(schk,  0, 512);
-    memset(br,    0, 512);
-    memset(brinv, 0, 512);
-    memset(bre,   0, 512);
-    memset(bmb,   0, 512);
-    memset(bsb,   0, 512);
-    memset(bprod, 0, 1024);
+# Per-CALL secret zeroization of `_rsa_raw_sign`'s workspace (declared widths).
+# Every buffer is a stack local of the calling frame, so this wipes exactly this
+# signature's data. Called on EVERY return of `_rsa_raw_sign`.
+fn _rsa_sign_scrub(sm, sn, ss, schk, r2n, br, brinvm, bre, bmb, bsb): i64 {
+    memset(sm,     0, 512);
+    memset(sn,     0, 512);
+    memset(ss,     0, 512);
+    memset(schk,   0, 512);
+    memset(r2n,    0, 512);
+    memset(br,     0, 512);
+    memset(brinvm, 0, 512);
+    memset(bre,    0, 512);
+    memset(bmb,    0, 512);
+    memset(bsb,    0, 512);
     return 0;
 }
 
 # RSASP1 core: sign a fully-encoded k-byte message `em` (OS2IP'd to m)
 # under the secret key. Computes s = m^d mod n with base blinding + CRT
-# (or the full-width Montgomery ladder) + verify-after-sign, then writes
-# the k-byte signature to `sig_out`. Returns k (>0), or -1 on a too-small
-# modulus or a failed verify-after-sign. Shared by the PKCS#1 v1.5 and
-# PSS signers (both differ only in how `em` is built). `em` is `nlen`
-# bytes; caller guarantees m = OS2IP(em) < n.
+# (or the full-width Montgomery ladder) + verify-after-sign, constant-time
+# in the key and the blinding (see the section note), then writes the
+# k-byte signature to `sig_out`. Returns k (>0), or -1 on a malformed
+# modulus (too long, empty or even), a failed entropy draw, or a failed
+# verify-after-sign. Shared by the PKCS#1 v1.5 and PSS signers (both differ
+# only in how `em` is built). `em` is `nlen` bytes; caller guarantees
+# m = OS2IP(em) < n.
 fn _rsa_raw_sign(key, em, sig_out): i64 {
     var nlen = load64(key + RSAK_NLEN);
     if (nlen > 512) { return 0 - 1; }
+    if (nlen == 0) { return 0 - 1; }
     var limbs = (nlen + 7) / 8;
 
     var dlen = load64(key + RSAK_DLEN);
     var elen = load64(key + RSAK_ELEN);
 
-    # 3.12.9: stack locals, not `cbank()` lanes. 5,632 B against the
-    # 122,880 B per-fn budget. Critically, `schk` and `sm` — the two
-    # operands of the Bellcore verify-after-sign compare below — are now
-    # in THIS frame, so no sibling thread can plant a matching pair the
-    # way a shared lane allowed.
+    # Stack locals, 5,120 B of the 122,880 B per-fn budget. `schk` and `sm` — the two
+    # operands of the Bellcore compare below — are in THIS frame, so no sibling thread
+    # can plant a matching pair the way a shared lane allowed (3.12.9).
     var smbuf[512];    var snbuf[512];    var ssbuf[512];   var schkbuf[512];
-    var brbuf[512];    var brinvbuf[512]; var brebuf[512];
-    var bmbbuf[512];   var bsbbuf[512];   var bprodbuf[1024];
-    var sm   = &smbuf;
-    var sn   = &snbuf;
-    var ss   = &ssbuf;
-    var schk = &schkbuf;
-    var br    = &brbuf;
-    var brinv = &brinvbuf;
-    var bre   = &brebuf;
-    var bmb   = &bmbbuf;
-    var bsb   = &bsbbuf;
-    var bprod = &bprodbuf;
+    var r2nbuf[512];   var brbuf[512];    var brinvmbuf[512];
+    var brebuf[512];   var bmbbuf[512];   var bsbbuf[512];
+    var sm     = &smbuf;
+    var sn     = &snbuf;
+    var ss     = &ssbuf;
+    var schk   = &schkbuf;
+    var r2n    = &r2nbuf;
+    var br     = &brbuf;
+    var brinvm = &brinvmbuf;
+    var bre    = &brebuf;
+    var bmb    = &bmbbuf;
+    var bsb    = &bsbbuf;
 
     # m = OS2IP(EM); n as a bignum.
     bn_from_be(sm, limbs, em, nlen);
     bn_from_be(sn, limbs, key + RSAK_N, nlen);
-
-    # Base blinding: fresh random r, mb = m * r^e mod n  (r^e via the
-    # public-exponent modexp). Decorrelates the secret modexp from the
-    # key; the final s is unchanged.
-    if (_rsa_gen_blind(br, brinv, sn, nlen, limbs) < 0) {
-        _rsa_sign_scrub(sm, sn, ss, schk, br, brinv, bre, bmb, bsb, bprod);
+    # Montgomery needs an odd modulus; n is public, so this branch is too.
+    if ((load64(sn) & 1) == 0) {
+        _rsa_sign_scrub(sm, sn, ss, schk, r2n, br, brinvm, bre, bmb, bsb);
         return 0 - 1;
     }
-    # r^e mod n: PUBLIC exponent e over the blinding base r. The `_pub`
-    # schedule (3.12.2) branches on the exponent only, and e is public —
-    # r never steers control flow, so blinding is not weakened. (The
-    # secret modexp below keeps the constant-time ladder.)
-    bn_mont_modexp_pub(bre, br, key + RSAK_E, elen, sn, limbs);
-    bn_mul(bprod, sm, bre, limbs);
-    bn_mod(bmb, bprod, 2 * limbs, sn, limbs);
+    # n's Montgomery constants, once for the whole signature. n is public: R^2 starts
+    # at its top bit.
+    var n0 = _bn_mont_n0inv(load64(sn));
+    _bn_mont_r2(r2n, sn, n0, limbs, bn_bitlen(sn, limbs) - 1);
 
-    # sb = mb^d mod n  (constant-time). CRT when the key has p/q/dp/dq/
-    # qinv (~4×); else the full-width Montgomery ladder.
+    # Base blinding: fresh random r, mb = m * r^e mod n. Decorrelates the
+    # secret modexp's base from the message; the final s is unchanged.
+    if (_rsa_gen_blind(br, brinvm, sn, n0, r2n, nlen, limbs) < 0) {
+        _rsa_sign_scrub(sm, sn, ss, schk, r2n, br, brinvm, bre, bmb, bsb);
+        return 0 - 1;
+    }
+    # r^e mod n: the public-exponent schedule follows e only; r reaches only the
+    # constant-time products. Then m * r^e * R^-1, then * R^2 * R^-1.
+    _bn_mont_pow_pub(bre, br, key + RSAK_E, elen, sn, n0, r2n, limbs);
+    _bn_mont_mul(bmb, sm, bre, sn, n0, limbs);
+    _bn_mont_mul(bmb, bmb, r2n, sn, n0, limbs);
+
+    # sb = mb^d mod n. CRT when the key has usable p/q/dp/dq/qinv (~4×);
+    # else the full-width ladder over d.
     if (_rsa_crt_modexp(key, bmb, bsb, limbs) < 0) {
-        bn_mont_modexp(bsb, bmb, key + RSAK_D, dlen, sn, limbs);
+        _bn_mont_ladder(bsb, bmb, key + RSAK_D, dlen, sn, n0, r2n, limbs);
     }
 
-    # Unblind: s = sb * r^-1 mod n.
-    bn_mul(bprod, bsb, brinv, limbs);
-    bn_mod(ss, bprod, 2 * limbs, sn, limbs);
+    # Unblind: s = sb * (r^-1 * R) * R^-1 = sb * r^-1 mod n.
+    _bn_mont_mul(ss, bsb, brinvm, sn, n0, limbs);
 
     # Verify-after-sign (Bellcore guard): s^e mod n must equal m. Public
-    # exponent over the (public) signature, so the `_pub` schedule
-    # (3.12.2) applies — this is a verify, not a sign.
-    bn_mont_modexp_pub(schk, ss, key + RSAK_E, elen, sn, limbs);
-    if (bn_cmp(schk, sm, limbs) != 0) {
-        bn_zero(ss, limbs);   # discard a faulty signature
-        _rsa_sign_scrub(sm, sn, ss, schk, br, brinv, bre, bmb, bsb, bprod);
+    # exponent over the (public) signature.
+    _bn_mont_pow_pub(schk, ss, key + RSAK_E, elen, sn, n0, r2n, limbs);
+    if (ct_eq_bytes(schk, sm, limbs * 8) != 1) {
+        _rsa_sign_scrub(sm, sn, ss, schk, r2n, br, brinvm, bre, bmb, bsb);  # discard the faulty s
         return 0 - 1;
     }
 
     bn_to_be(sig_out, nlen, ss, limbs);
-    _rsa_sign_scrub(sm, sn, ss, schk, br, brinv, bre, bmb, bsb, bprod);
+    _rsa_sign_scrub(sm, sn, ss, schk, r2n, br, brinvm, bre, bmb, bsb);
     return nlen;
+}
+
+# Bytes of stack the RSA sign entry points burn after the signing call returns. Measured
+# by stack painting under cyrius 6.7.18 with an RSA-4096 key, the signing call tree reaches
+# 17,528 bytes below the entry point's frame for PSS, 15,880 for v1.5 and 12,056 on the
+# full-width (no-CRT) path; 32 KB is that with ~1.9x margin and costs a few microseconds
+# against a signature. tests/tcyr/rsa_sign_hardening.tcyr scans 64 KB below a signing call
+# for limbs of every key component, so a call tree that outgrows the burn fails the suite.
+const RSA_SIGN_BURN = 32768;
+
+# Zero n bytes of stack just below the caller's frame, where the signing call tree that
+# returned before this call kept its frames (16 KB per level, recursing for the rest).
+# Plain stores. The size is public. Returns 0.
+fn _rsa_burn_stack(n): i64 {
+    var pad[16384];
+    var m = n;
+    if (m > 16384) { m = 16384; }
+    var p = &pad + 16384 - m;
+    var i = 0;
+    while (i < m) {
+        store64(p + i, 0);
+        i = i + 8;
+    }
+    if (n > 16384) { _rsa_burn_stack(n - 16384); }
+    return 0;
 }
 
 # Core signer. `key` is an RSAK struct; prefix/hash form the DigestInfo.
@@ -781,36 +882,46 @@ fn _rsa_pkcs1v15_sign(key, prefix, prefix_len, hash, hash_len, sig_out): i64 {
     return rc;
 }
 
-# Sign SHA-256(msg) with RSASSA-PKCS1-v1.5. `key` is an RSAK struct
-# (from rsa_privkey_from_der). Writes k bytes to sig_out; returns k.
-fn rsa_pkcs1v15_sign_sha256(key, msg, msg_len, sig_out): i64 {
+# Hash msg with SHA-256 (hid 0) or SHA-384 (hid 1) and sign it with
+# RSASSA-PKCS1-v1.5: the secret callee of the public v1.5 signers, which
+# burn the stack after it returns. Returns k, or -1.
+fn _rsa_pkcs1v15_sign_msg(hid, key, msg, msg_len, sig_out): i64 {
     # Function-scope: per-call, per-thread. 88 B of a 122,880 B budget.
-    # (Mirrors the verify wrappers above. Those were localised in 3.12.3 and
-    # these were not, for a reason that was never sigil's: `_rsa_pkcs1v15_sign`
-    # takes exactly 6 args so it took cycc's tail-call path, whose epilogue
-    # freed this frame before the callee read `rd`/`rh` out of it; the verify
-    # wrappers pass 10 args and cycc already declines TCO above 6. Needs
-    # cyrius >= 6.5.14.)
     var hbuf[64];
     var dbuf[24];
     var rh = &hbuf;
     var rd = &dbuf;
-    sha256(msg, msg_len, rh);
-    var pl = _rsa_di_sha256(rd);
-    return _rsa_pkcs1v15_sign(key, rd, pl, rh, 32, sig_out);
+    var pl = 0;
+    var hl = 0;
+    if (hid == 1) {
+        sha384(msg, msg_len, rh);
+        pl = _rsa_di_sha384(rd);
+        hl = 48;
+    } else {
+        sha256(msg, msg_len, rh);
+        pl = _rsa_di_sha256(rd);
+        hl = 32;
+    }
+    var rc = _rsa_pkcs1v15_sign(key, rd, pl, rh, hl, sig_out);
+    return rc;
 }
 
-# Sign SHA-384(msg) with RSASSA-PKCS1-v1.5.
+# Sign SHA-256(msg) with RSASSA-PKCS1-v1.5. `key` is an RSAK struct
+# (from rsa_privkey_from_der). Writes k bytes to sig_out; returns k, or -1.
+# A plain wrapper: signs in a callee, then burns the stack that call used
+# (3.14.1, audit RSA-8).
+fn rsa_pkcs1v15_sign_sha256(key, msg, msg_len, sig_out): i64 {
+    var rc = _rsa_pkcs1v15_sign_msg(0, key, msg, msg_len, sig_out);
+    _rsa_burn_stack(RSA_SIGN_BURN);
+    return rc;
+}
+
+# Sign SHA-384(msg) with RSASSA-PKCS1-v1.5. Returns k, or -1. Burns the
+# stack its signing call used, as the SHA-256 signer does.
 fn rsa_pkcs1v15_sign_sha384(key, msg, msg_len, sig_out): i64 {
-    # Function-scope: per-call, per-thread. 88 B of a 122,880 B budget.
-    # See the SHA-256 sibling above for why these lagged the verify wrappers.
-    var hbuf[64];
-    var dbuf[24];
-    var rh = &hbuf;
-    var rd = &dbuf;
-    sha384(msg, msg_len, rh);
-    var pl = _rsa_di_sha384(rd);
-    return _rsa_pkcs1v15_sign(key, rd, pl, rh, 48, sig_out);
+    var rc = _rsa_pkcs1v15_sign_msg(1, key, msg, msg_len, sig_out);
+    _rsa_burn_stack(RSA_SIGN_BURN);
+    return rc;
 }
 
 # ================================================================
@@ -825,11 +936,12 @@ fn rsa_pkcs1v15_sign_sha384(key, msg, msg_len, sig_out): i64 {
 # RSA_PSS_SALTLEN_AUTO.
 #
 # SCOPE / TIMING: PSS verify is entirely public (signature, public key).
-# PSS sign reuses `_rsa_raw_sign` (blinding + CRT + verify-after-sign);
-# the EMSA-PSS encode/MGF1 operate on the message digest + a random salt,
-# never on `d` — no secret-dependent branch is introduced here. The salt
-# is per-signature random, not key material, so no zeroization beyond the
-# raw signer's existing handling is required.
+# PSS sign reuses `_rsa_raw_sign` (blinding + CRT + verify-after-sign, the
+# constant-time core); the EMSA-PSS encode/MGF1 operate on the message digest
+# + a random salt, never on `d` — no secret-dependent branch is introduced
+# here. The salt is per-signature random, not key material, so no
+# zeroization beyond the raw signer's own is required. The public PSS
+# signers burn the stack after signing, as the v1.5 signers do.
 
 # hLen for a hash id: 0 = SHA-256 (32), 1 = SHA-384 (48).
 fn _rsa_pss_hlen(hid): i64 {
@@ -844,8 +956,7 @@ fn _rsa_pss_hash(hid, msg, msg_len, out): i64 {
     return 32;
 }
 
-# PSS scratch (single-threaded; verify is public, sign reuses the raw
-# signer's banks). Verify: emLen <= 1024 (RSA-8192, 3.14.0); dbLen = emLen-hLen-1 <= 1023.
+# PSS scratch. Verify: emLen <= 1024 (RSA-8192, 3.14.0); dbLen = emLen-hLen-1 <= 1023.
 # Sign: emLen <= 512 (RSA-4096). The M' buffer holds (8 zero octets) || mHash || salt: for
 # verify the recovered salt can be as long as dbLen - 1, so size for the worst case
 # (8 + hLen + 1024 - hLen - 2 = 1,030).
@@ -856,8 +967,8 @@ fn _rsa_pss_hash(hid, msg, msg_len, out): i64 {
 # 2/800 was the rest of this workspace still being shared — which is why the
 # gate asserts 800/800 and not "mostly". Every buffer here is PUBLIC (verify
 # takes no secret input; the sign salt is recoverable from the signature), so
-# they need no wipe — only privacy. The SECRET residue stays in the raw
-# signer's banks, which remain banked-and-wiped by design.
+# they need no wipe — only privacy. The SECRET residue is `_rsa_raw_sign`'s,
+# wiped in its own frames and by the sign entry points' stack burn.
 #   `_rsa_mgf1`            seedc/blk       136 B   (shared by sign + verify)
 #   `_rsa_emsa_pss_verify` dbmask/db/M'/H  1,688 B
 #   `_rsa_pss_verify`      EM + mHash        576 B
@@ -1039,8 +1150,8 @@ fn _rsa_pss_sign(hid, key, msg, msg_len, sig_out): i64 {
 
     # Function-scope: per-call, per-thread. 2,264 B of a 122,880 B budget. The
     # PSS salt is per-signature random and recoverable from the signature, so
-    # it is public and needs no wipe; the SECRET residue lives in the raw
-    # signer's banks, which stay banked-and-wiped by design. (3.12.6)
+    # it is public and needs no wipe; the SECRET residue is `_rsa_raw_sign`'s
+    # (wiped there, and burned by the public signers). (3.12.6)
     var mhashbuf[64];
     var saltbuf[64];
     var pembuf[512];
@@ -1103,12 +1214,18 @@ fn rsa_pss_verify_sha384(n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len): 
     return _rsa_pss_verify(1, n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len);
 }
 
-# Sign SHA-256(msg) with RSASSA-PSS (salt = 32 bytes). Returns k.
+# Sign SHA-256(msg) with RSASSA-PSS (salt = 32 bytes). Returns k, or -1.
+# Signs in a callee, then burns the stack that call used (3.14.1, audit RSA-8).
 fn rsa_pss_sign_sha256(key, msg, msg_len, sig_out): i64 {
-    return _rsa_pss_sign(0, key, msg, msg_len, sig_out);
+    var rc = _rsa_pss_sign(0, key, msg, msg_len, sig_out);
+    _rsa_burn_stack(RSA_SIGN_BURN);
+    return rc;
 }
 
-# Sign SHA-384(msg) with RSASSA-PSS (salt = 48 bytes). Returns k.
+# Sign SHA-384(msg) with RSASSA-PSS (salt = 48 bytes). Returns k, or -1.
+# Burns the stack its signing call used, as the SHA-256 signer does.
 fn rsa_pss_sign_sha384(key, msg, msg_len, sig_out): i64 {
-    return _rsa_pss_sign(1, key, msg, msg_len, sig_out);
+    var rc = _rsa_pss_sign(1, key, msg, msg_len, sig_out);
+    _rsa_burn_stack(RSA_SIGN_BURN);
+    return rc;
 }

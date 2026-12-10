@@ -122,9 +122,12 @@ fn syserr_pack(kind, errno): i64 {
     return kind << 16 | errno;
 }
 
-# Create a new error with message (heap-allocated, cold path)
+# Create a new error with message (heap-allocated, cold path). If memory for it cannot be
+# allocated it returns the packed form, which keeps the kind and errno and loses only the
+# message (3.14.1, audit SWEEP-11: the failure path used to fault).
 fn syserr_new(kind, errno, message): i64 {
     var e = alloc(24);
+    if (e == 0) { return syserr_pack(kind, errno); }
     store64(e, kind);
     store64(e + 8, errno);
     store64(e + 16, message);
@@ -299,14 +302,20 @@ fn syserr_print(e): i64 {
 }
 
 # Print error from a Result if it's Err, then return the error code.
-# Returns 0 if the Result is Ok.
+# Returns 0 if the Result is Ok; for an Err, its errno, or -1 when the Err carries errno 0.
+# 3.14.1 (audit POLSYS-9): an Err with errno 0 returned 0, the Ok value — and errno 0 is what
+# sigil_err_unknown builds, i.e. every timeout, abnormal exit and non-zero exit status of the
+# subprocess helpers, so `if (result_print_err(t, v) != 0) { fail; }` let a wedged or failing
+# veritysetup / cryptsetup through. Every Err is now non-zero.
 # 6.6.0 value form: a Result is a register PAIR, so both halves must be passed —
 # `var t, v = f(); result_print_err(t, v);`. Was 1-arg over the boxed form.
 fn result_print_err(res_tag, res): i64 {
     if (is_ok(res_tag) == 1) { return 0; }
     var e = res;
     syserr_print(e);
-    return syserr_errno(e);
+    var errno = syserr_errno(e);
+    if (errno == 0) { return 0 - 1; }
+    return errno;
 }
 
 # ================================================================
@@ -324,7 +333,7 @@ fn result_print_err(res_tag, res): i64 {
 # cleanup has to run on the error path.
 
 # Check if a syscall return value indicates error (negative = errno)
-fn is_syscall_err(ret): i64 {
+fn is_syscall_err(ret): bool {
     return ret < 0;
 }
 

@@ -12,10 +12,11 @@
 # §2.8) — TLS 1.3's `TLS_CHACHA20_POLY1305_SHA256` suite — and the
 # source of the Poly1305 one-time key (block at counter 0).
 #
-# THREAD-SAFETY: the `chacha20_block` / `chacha20_xor` working state
-# lives in function-scope `var` arrays, per call and per thread since
-# cyrius 6.3.15 (quirk #1). 3.8.0 to 3.13.x carved them per crypto lane
-# (`cbank()`); 3.14.0 retired the lanes.
+# THREAD-SAFETY: the working state is per call: scalar locals in the
+# block function (3.14.1) and a function-scope keystream array in
+# chacha20_xor, per call and per thread since cyrius 6.3.15 (quirk #1).
+# 3.8.0 to 3.13.x carved them per crypto lane (`cbank()`); 3.14.0
+# retired the lanes.
 #
 # Citation: RFC 8439 §2.1 (quarter round), §2.3 (block function),
 # §2.3.2 / §2.4.2 (test vectors). See docs/sources.md.
@@ -39,31 +40,107 @@ fn _chacha_u32to8le(p, v): i64 {
     return 0;
 }
 
-# 32-bit left rotation. v is held in [0, 2^32); mask after the
-# shift-or so the result stays a clean 32-bit word.
-fn _chacha_rotl32(v, n): i64 {
-    return ((v << n) | (v >> (32 - n))) & 0xffffffff;
-}
-
 # ================================================================
-# Quarter round (RFC 8439 §2.1) over four words of the working
-# state array `ws` (16 i64 slots, one 32-bit word each).
+# The block function (RFC 8439 §2.1 / §2.3)
 # ================================================================
-fn _chacha_qr(ws, a, b, c, d): i64 {
-    var va = load64(ws + a * 8);
-    var vb = load64(ws + b * 8);
-    var vc = load64(ws + c * 8);
-    var vd = load64(ws + d * 8);
+# 3.14.1 (AEAD-10): the 16 state words live in scalar locals and the double-round is written
+# out, rotations inline: no call and no array access inside the 20 rounds. Through 3.14.0 each
+# block made 80 `_chacha_qr` calls, each with four `_chacha_rotl32` calls and eight load / store
+# round trips through a working-state array: about 2.4x the time for identical output.
+#
+# Every word is a 32-bit value held in an i64 and masked after each add and rotation; `>>` on
+# a value below 2^32 is the same whether the shift is arithmetic or logical. No branch and no
+# table index depends on the key, nonce or counter: the only branch is the public round counter.
+#
+# The block core does not burn the stack: chacha20_xor and the AEAD call it once a block and
+# burn once, at their own exit. It clears its own scalars before returning (AEAD-4); what its
+# helper frames and expression temporaries leave below its frame is the burn's.
+fn _chacha20_block_core(key, nonce, counter, out): i64 {
+    var k0 = _chacha_u8to32le(key);
+    var k1 = _chacha_u8to32le(key + 4);
+    var k2 = _chacha_u8to32le(key + 8);
+    var k3 = _chacha_u8to32le(key + 12);
+    var k4 = _chacha_u8to32le(key + 16);
+    var k5 = _chacha_u8to32le(key + 20);
+    var k6 = _chacha_u8to32le(key + 24);
+    var k7 = _chacha_u8to32le(key + 28);
+    var n0 = _chacha_u8to32le(nonce);
+    var n1 = _chacha_u8to32le(nonce + 4);
+    var n2 = _chacha_u8to32le(nonce + 8);
+    var c = counter & 0xffffffff;
 
-    va = (va + vb) & 0xffffffff; vd = _chacha_rotl32(vd ^ va, 16);
-    vc = (vc + vd) & 0xffffffff; vb = _chacha_rotl32(vb ^ vc, 12);
-    va = (va + vb) & 0xffffffff; vd = _chacha_rotl32(vd ^ va, 8);
-    vc = (vc + vd) & 0xffffffff; vb = _chacha_rotl32(vb ^ vc, 7);
+    # Constants ("expand 32-byte k"), key, counter, nonce.
+    var x0 = 0x61707865;  var x1 = 0x3320646e;  var x2 = 0x79622d32;  var x3 = 0x6b206574;
+    var x4 = k0;          var x5 = k1;          var x6 = k2;          var x7 = k3;
+    var x8 = k4;          var x9 = k5;          var x10 = k6;         var x11 = k7;
+    var x12 = c;          var x13 = n0;         var x14 = n1;         var x15 = n2;
+    var M = 0xffffffff;
+    var t = 0;
 
-    store64(ws + a * 8, va);
-    store64(ws + b * 8, vb);
-    store64(ws + c * 8, vc);
-    store64(ws + d * 8, vd);
+    # 20 rounds = 10 column + diagonal double-rounds.
+    var r = 0;
+    while (r < 10) {
+        # Column round: qr(0,4,8,12) qr(1,5,9,13) qr(2,6,10,14) qr(3,7,11,15).
+        x0 = (x0 + x4) & M; t = x12 ^ x0; x12 = ((t << 16) | (t >> 16)) & M;
+        x8 = (x8 + x12) & M; t = x4 ^ x8; x4 = ((t << 12) | (t >> 20)) & M;
+        x0 = (x0 + x4) & M; t = x12 ^ x0; x12 = ((t << 8) | (t >> 24)) & M;
+        x8 = (x8 + x12) & M; t = x4 ^ x8; x4 = ((t << 7) | (t >> 25)) & M;
+        x1 = (x1 + x5) & M; t = x13 ^ x1; x13 = ((t << 16) | (t >> 16)) & M;
+        x9 = (x9 + x13) & M; t = x5 ^ x9; x5 = ((t << 12) | (t >> 20)) & M;
+        x1 = (x1 + x5) & M; t = x13 ^ x1; x13 = ((t << 8) | (t >> 24)) & M;
+        x9 = (x9 + x13) & M; t = x5 ^ x9; x5 = ((t << 7) | (t >> 25)) & M;
+        x2 = (x2 + x6) & M; t = x14 ^ x2; x14 = ((t << 16) | (t >> 16)) & M;
+        x10 = (x10 + x14) & M; t = x6 ^ x10; x6 = ((t << 12) | (t >> 20)) & M;
+        x2 = (x2 + x6) & M; t = x14 ^ x2; x14 = ((t << 8) | (t >> 24)) & M;
+        x10 = (x10 + x14) & M; t = x6 ^ x10; x6 = ((t << 7) | (t >> 25)) & M;
+        x3 = (x3 + x7) & M; t = x15 ^ x3; x15 = ((t << 16) | (t >> 16)) & M;
+        x11 = (x11 + x15) & M; t = x7 ^ x11; x7 = ((t << 12) | (t >> 20)) & M;
+        x3 = (x3 + x7) & M; t = x15 ^ x3; x15 = ((t << 8) | (t >> 24)) & M;
+        x11 = (x11 + x15) & M; t = x7 ^ x11; x7 = ((t << 7) | (t >> 25)) & M;
+        # Diagonal round: qr(0,5,10,15) qr(1,6,11,12) qr(2,7,8,13) qr(3,4,9,14).
+        x0 = (x0 + x5) & M; t = x15 ^ x0; x15 = ((t << 16) | (t >> 16)) & M;
+        x10 = (x10 + x15) & M; t = x5 ^ x10; x5 = ((t << 12) | (t >> 20)) & M;
+        x0 = (x0 + x5) & M; t = x15 ^ x0; x15 = ((t << 8) | (t >> 24)) & M;
+        x10 = (x10 + x15) & M; t = x5 ^ x10; x5 = ((t << 7) | (t >> 25)) & M;
+        x1 = (x1 + x6) & M; t = x12 ^ x1; x12 = ((t << 16) | (t >> 16)) & M;
+        x11 = (x11 + x12) & M; t = x6 ^ x11; x6 = ((t << 12) | (t >> 20)) & M;
+        x1 = (x1 + x6) & M; t = x12 ^ x1; x12 = ((t << 8) | (t >> 24)) & M;
+        x11 = (x11 + x12) & M; t = x6 ^ x11; x6 = ((t << 7) | (t >> 25)) & M;
+        x2 = (x2 + x7) & M; t = x13 ^ x2; x13 = ((t << 16) | (t >> 16)) & M;
+        x8 = (x8 + x13) & M; t = x7 ^ x8; x7 = ((t << 12) | (t >> 20)) & M;
+        x2 = (x2 + x7) & M; t = x13 ^ x2; x13 = ((t << 8) | (t >> 24)) & M;
+        x8 = (x8 + x13) & M; t = x7 ^ x8; x7 = ((t << 7) | (t >> 25)) & M;
+        x3 = (x3 + x4) & M; t = x14 ^ x3; x14 = ((t << 16) | (t >> 16)) & M;
+        x9 = (x9 + x14) & M; t = x4 ^ x9; x4 = ((t << 12) | (t >> 20)) & M;
+        x3 = (x3 + x4) & M; t = x14 ^ x3; x14 = ((t << 8) | (t >> 24)) & M;
+        x9 = (x9 + x14) & M; t = x4 ^ x9; x4 = ((t << 7) | (t >> 25)) & M;
+        r = r + 1;
+    }
+
+    # Add the input state back and serialize little-endian.
+    _chacha_u32to8le(out, (x0 + 0x61707865) & M);
+    _chacha_u32to8le(out + 4, (x1 + 0x3320646e) & M);
+    _chacha_u32to8le(out + 8, (x2 + 0x79622d32) & M);
+    _chacha_u32to8le(out + 12, (x3 + 0x6b206574) & M);
+    _chacha_u32to8le(out + 16, (x4 + k0) & M);
+    _chacha_u32to8le(out + 20, (x5 + k1) & M);
+    _chacha_u32to8le(out + 24, (x6 + k2) & M);
+    _chacha_u32to8le(out + 28, (x7 + k3) & M);
+    _chacha_u32to8le(out + 32, (x8 + k4) & M);
+    _chacha_u32to8le(out + 36, (x9 + k5) & M);
+    _chacha_u32to8le(out + 40, (x10 + k6) & M);
+    _chacha_u32to8le(out + 44, (x11 + k7) & M);
+    _chacha_u32to8le(out + 48, (x12 + c) & M);
+    _chacha_u32to8le(out + 52, (x13 + n0) & M);
+    _chacha_u32to8le(out + 56, (x14 + n1) & M);
+    _chacha_u32to8le(out + 60, (x15 + n2) & M);
+
+    # Clear the key-derived scalars (3.14.1, AEAD-4: the final x4..x11 give key words 0..7 as
+    # out[i] - x_i under a known keystream block).
+    k0 = 0; k1 = 0; k2 = 0; k3 = 0; k4 = 0; k5 = 0; k6 = 0; k7 = 0;
+    x0 = 0; x1 = 0; x2 = 0; x3 = 0; x4 = 0; x5 = 0; x6 = 0; x7 = 0;
+    x8 = 0; x9 = 0; x10 = 0; x11 = 0; x12 = 0; x13 = 0; x14 = 0; x15 = 0;
+    t = 0;
     return 0;
 }
 
@@ -73,65 +150,44 @@ fn _chacha_qr(ws, a, b, c, d): i64 {
 #   nonce    — 12 bytes (96-bit)
 #   counter  — 32-bit block counter
 #   out      — 64-byte keystream buffer (caller-allocated)
-# Returns 0.
+# Returns 0. Burns the 4 KB of stack below its frame before returning
+# (3.14.1, AEAD-4).
 # ================================================================
 fn chacha20_block(key, nonce, counter, out): i64 {
-    # Per-call stack state (3.14.0; per crypto lane 3.8.0 to 3.13.x).
-    var st[128];    # 16 words (zeroized below)
-    var stb = &st;
-    var ws[128];    # 16 words
-    var wsb = &ws;
+    _chacha20_block_core(key, nonce, counter, out);
+    _sigil_stack_burn();
+    return 0;
+}
 
-    # Constants — little-endian words of "expand 32-byte k".
-    store64(stb + 0,  0x61707865);
-    store64(stb + 8,  0x3320646e);
-    store64(stb + 16, 0x79622d32);
-    store64(stb + 24, 0x6b206574);
-
-    # Key words 4..11.
-    var i = 0;
-    while (i < 8) {
-        store64(stb + (4 + i) * 8, _chacha_u8to32le(key + i * 4));
-        i = i + 1;
+# chacha20_xor without the stack burn (the AEAD burns once, at its own exit).
+# Full 64-byte blocks are XORed eight bytes at a time (a byte-wise XOR, so the
+# host's byte order does not matter); a partial last block byte by byte.
+# `out` may equal `input`. Returns 0.
+fn _chacha20_xor_core(key, nonce, counter, input, in_len, out): i64 {
+    var ks[64];     # one 64-byte keystream block, per call (3.14.0)
+    var ksb = &ks;
+    var done = 0;
+    var ctr = counter & 0xffffffff;
+    while (done < in_len) {
+        _chacha20_block_core(key, nonce, ctr, ksb);
+        var n = in_len - done;
+        var j = 0;
+        if (n >= 64) {
+            while (j < 64) {
+                store64(out + done + j, load64(input + done + j) ^ load64(ksb + j));
+                j = j + 8;
+            }
+        } else {
+            while (j < n) {
+                store8(out + done + j,
+                  (load8(input + done + j) ^ load8(ksb + j)) & 0xFF);
+                j = j + 1;
+            }
+        }
+        ctr = (ctr + 1) & 0xffffffff;
+        done = done + 64;
     }
-
-    # Block counter — word 12.
-    store64(stb + 12 * 8, counter & 0xffffffff);
-
-    # Nonce words 13..15.
-    i = 0;
-    while (i < 3) {
-        store64(stb + (13 + i) * 8, _chacha_u8to32le(nonce + i * 4));
-        i = i + 1;
-    }
-
-    # Working copy.
-    memcpy(wsb, stb, 128);
-
-    # 20 rounds = 10 column+diagonal double-rounds.
-    var r = 0;
-    while (r < 10) {
-        _chacha_qr(wsb, 0, 4, 8, 12);
-        _chacha_qr(wsb, 1, 5, 9, 13);
-        _chacha_qr(wsb, 2, 6, 10, 14);
-        _chacha_qr(wsb, 3, 7, 11, 15);
-        _chacha_qr(wsb, 0, 5, 10, 15);
-        _chacha_qr(wsb, 1, 6, 11, 12);
-        _chacha_qr(wsb, 2, 7, 8, 13);
-        _chacha_qr(wsb, 3, 4, 9, 14);
-        r = r + 1;
-    }
-
-    # Add the original state and serialize little-endian.
-    i = 0;
-    while (i < 16) {
-        var v = (load64(wsb + i * 8) + load64(stb + i * 8)) & 0xffffffff;
-        _chacha_u32to8le(out + i * 4, v);
-        i = i + 1;
-    }
-    # Zeroize the keystream state explicitly before return.
-    memset(stb, 0, 128);
-    memset(wsb, 0, 128);
+    _sigil_wipe64(ksb, 64);   # wipe the keystream block
     return 0;
 }
 
@@ -142,32 +198,19 @@ fn chacha20_block(key, nonce, counter, out): i64 {
 #   ciphertext (XOR is involutive). The counter increments per
 #   block mod 2^32.
 #   key/nonce/counter as chacha20_block; input/out are in_len bytes.
-# Returns 0.
+# Returns 0. Burns the 4 KB of stack below its frame before returning
+# (3.14.1, AEAD-4).
 #
 # USAGE LIMIT: the 32-bit counter wraps after 2^32 blocks, so a
 # single (key, nonce) pair must encrypt at most 2^32 * 64 B = 256
 # GiB (RFC 8439 §2.4). Beyond that the keystream repeats. Far above
 # any sigil payload, but a hard cap the caller must respect — never
 # reuse a (key, nonce) across messages totalling more than that.
+# chacha20poly1305_encrypt / _decrypt enforce RFC 8439 §2.8's
+# 2^38 - 64 bytes per message (3.14.1).
 # ================================================================
 fn chacha20_xor(key, nonce, counter, input, in_len, out): i64 {
-    var ks[64];     # one 64-byte keystream block, per call (3.14.0)
-    var ksb = &ks;
-    var done = 0;
-    var ctr = counter & 0xffffffff;
-    while (done < in_len) {
-        chacha20_block(key, nonce, ctr, ksb);
-        var n = in_len - done;
-        if (n > 64) { n = 64; }
-        var j = 0;
-        while (j < n) {
-            store8(out + done + j,
-              (load8(input + done + j) ^ load8(ksb + j)) & 0xFF);
-            j = j + 1;
-        }
-        ctr = (ctr + 1) & 0xffffffff;
-        done = done + 64;
-    }
-    memset(ksb, 0, 64);   # wipe the keystream block
+    _chacha20_xor_core(key, nonce, counter, input, in_len, out);
+    _sigil_stack_burn();
     return 0;
 }

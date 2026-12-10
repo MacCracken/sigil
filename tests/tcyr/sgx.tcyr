@@ -21,6 +21,8 @@
 #   2. sgx_quote_parse — malformed/unsupported rejection
 #   3. sgx_quote_verify_with_pck — happy path (3 internal sig checks)
 #   4. sgx_quote_verify_with_pck — each of the 3 checks fails in turn
+#   5. QE identity accessors on a non-Intel QE (3.14.1, TEE-1)
+#   6. a refused parse leaves nothing to verify (3.14.1, TEE-3)
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -46,9 +48,13 @@ include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
 include "src/sha512.cyr"
+include "src/sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
 include "src/ed25519.cyr"
+include "src/rsa.cyr"
+include "src/pem.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/x509.cyr"
 include "src/sgx.cyr"
@@ -58,6 +64,50 @@ var AK_PUB_HEX = "75aac2b49e2f8c4f800ff7d13c791f604b853a80c78a13a6ea3d7d08ffdf46
 var PCK_PUB_HEX = "386d8479b779ff4e5f439f080d7266599541dfb4161dc3e505a00c93a5ffd4fee5381394124e717f1c03e5412a394e4e32d60d74372d32b2aba5d68146b97de7";
 var QUOTE_HEX = "03000200000000000800080011111111111111111111111111111111222222222222222222222222222222222222222201010101010101010101010101010101000000000000000000000000000000000000000000000000000000000000000006060606060606060606060606060606aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000000000000000000000000000000000000000000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002a000700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc8d0200000b5fad76f8f58ecfc4992bca99a21d459e07d686a72b7fabc546317f153d0c5b8d4027ed545e73a5cd0ef351ac444d5a3c1581f070fa4f30631bb1d368b711a575aac2b49e2f8c4f800ff7d13c791f604b853a80c78a13a6ea3d7d08ffdf460a2aaffdda0355ecce784b06a9ebe9be6ac82814416f5d8eda5d02180e73cd931902020202020202020202020202020202000000000000000000000000000000000000000000000000000000000000000006060606060606060606060606060606dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000000000000000000000000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b64f5098eca66d72a83dc934b8af68134590b47f850908ab5e056f929ee7647300000000000000000000000000000000000000000000000000000000000000008abe489b027ef7fc19a0829bb227c0dd94b41ab867a30bbc61c700daf3479ea097331cddb6e9529bf1b63a7737b2b21ea70e4022420cdf5c6d2a350da1130148200077777777777777777777777777777777777777777777777777777777777777770500250000002d2d20706c616365686f6c64657220666f722050434b206365727420636861696e202d2d0a";
 var QUOTE_LEN = 1089;
+
+fn run_identity_tests(quote_buf): i64 {
+    # ============================================================
+    # Group 5 — QE identity accessors. This synthesized QE report is not Intel's: MRSIGNER
+    # EE x 32, ISVPRODID 1, ISVSVN 5, ATTRIBUTES 06 x 16; header qe_vendor_id 11 x 16.
+    # ============================================================
+    test_group("sgx_quote — QE identity accessors (non-Intel QE)");
+    var q = sgx_quote_alloc();
+    sgx_quote_parse(quote_buf, QUOTE_LEN, q);
+    assert_eq(load8(sgx_quote_qe_mr_signer_ptr(q)) & 0xFF, 0xEE, "QE MRSIGNER[0]");
+    assert_eq(sgx_quote_qe_isv_prod_id(q), 1, "QE ISVPRODID 1");
+    assert_eq(sgx_quote_qe_isv_svn(q), 5, "QE ISVSVN 5");
+    assert_eq(sgx_quote_qe_misc_select(q), 0, "QE MISCSELECT 0");
+    assert_eq(load8(sgx_quote_qe_attributes_ptr(q)) & 0xFF, 0x06, "QE ATTRIBUTES[0]");
+    assert_eq(load8(sgx_quote_qe_vendor_id_ptr(q)) & 0xFF, 0x11, "qe_vendor_id[0]");
+    assert_eq(sgx_quote_qe_identity_is_intel(q), 0, "a non-Intel QE is not Intel's");
+    # ISV ATTRIBUTES 06 x 16: byte 0 bit 1 (DEBUG) is set.
+    assert_eq(load8(sgx_quote_attributes_ptr(q)) & 0xFF, 0x06, "ISV ATTRIBUTES[0]");
+    assert_eq(sgx_quote_is_debug(q), 1, "DEBUG bit read from ATTRIBUTES byte 0 bit 1");
+    return 0;
+}
+
+fn run_partial_parse_tests(quote_buf, pck_pk): i64 {
+    # ============================================================
+    # Group 6 — a quote parse refuses late (bad cert_data size) must leave a struct that every
+    # verify entry point refuses. Until 3.14.1 the buffer pointer and the signature offsets
+    # were already stored, and verify_with_pck accepted the struct (cert_data is unsigned).
+    # ============================================================
+    test_group("sgx_quote_parse — a refused quote leaves nothing to verify (TEE-3)");
+    var b = alloc(QUOTE_LEN);
+    memcpy(b, quote_buf, QUOTE_LEN);
+    # qe_cert_data_size (u32 LE) sits 4 bytes before the 37-byte cert data at the quote's end.
+    var size_off = QUOTE_LEN - 37 - 4;
+    assert_eq(load8(b + size_off) & 0xFF, 37, "cert_data_size field located");
+    store8(b + size_off, 36);
+    var q = sgx_quote_alloc();
+    assert_eq(sgx_quote_parse(b, QUOTE_LEN, q), 0, "cert_data_size one short: parse refuses");
+    assert_eq(sgx_quote_buf(q), 0, "refused parse leaves no buffer pointer");
+    assert_eq(sgx_quote_verify_with_pck(q, pck_pk), 0, "verify_with_pck refuses the struct");
+    store8(b + size_off, 37);
+    assert_eq(sgx_quote_parse(b, QUOTE_LEN, q), 1, "restored size parses again");
+    assert_eq(sgx_quote_verify_with_pck(q, pck_pk), 1, "and verifies");
+    return 0;
+}
 
 fn main() {
     alloc_init();
@@ -225,6 +275,9 @@ fn main() {
     sgx_quote_parse(qbuf_t5, QUOTE_LEN, q_t5);
     assert_eq(sgx_quote_verify_with_pck(q_t5, pck_pk), 0,
         "tampered mr_enclave fails step 3 (body sig)");
+
+    run_identity_tests(quote_buf);
+    run_partial_parse_tests(quote_buf, pck_pk);
 
     return assert_summary();
 }

@@ -45,21 +45,23 @@ lib.cyr (entry point)
   │
   ├── x509.cyr          Minimal X.509 parser + chain walker
   │                       — P-256 and P-384 SPKIs
-  │                       — ECDSA-SHA256 chain-link signatures only
+  │                       — links: ECDSA P-256 / P-384, RSA PKCS#1 v1.5, RSASSA-PSS (3.14.1)
   ├── pem.cyr           RFC 4648 base64 + PEM block decoder
   │                       — strict (chains) + lenient (trust bundles, 3.13.7)
   ├── privkey.cyr       EC + Ed25519 private-key parsers (PEM + DER)
   ├── rsa.cyr           RSA PKCS#1 v1.5 verify + sign + keys (RFC 8017)
   ├── sgx.cyr           Intel SGX DCAP v3 quote parse + verify
   │                       — sgx_quote_verify_with_pck (per-piece)
-  │                       — sgx_quote_verify_full (end-to-end)
+  │                       — sgx_quote_verify_full (PCK chain + Intel QE identity; TCB Info /
+  │                         CRLs stay with the caller, read through sgx_quote_qe_*)
   ├── sev_snp.cyr       AMD SEV-SNP attestation report verify
   │                       — snp_report_verify (per-piece)
-  │                       — snp_report_verify_full (end-to-end)
+  │                       — snp_report_verify_full (KDS chain + snp_report_matches_vcek)
   ├── tdx.cyr           Intel TDX v4 TD-quote verify
   │                       — dispatches on att_key_type (P-256 or P-384)
   │                       — tdx_quote_verify_with_pck (per-piece)
-  │                       — tdx_quote_verify_full (end-to-end)
+  │                       — tdx_quote_verify_full (PCK chain + Intel TD-QE identity; TCB Info /
+  │                         CRLs stay with the caller, read through tdx_quote_qe_*)
   ├── seal.cyr          SGX sealing-key derivation (HKDF-bound)
   │
   ├── ML-DSA-65         FIPS 204 PQC signing — default-on since 3.7.6 — 8 files

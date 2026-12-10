@@ -21,7 +21,7 @@ fn key_role_name(role): i64 {
 }
 
 # ================================================================
-# KeyVersion (96 bytes)
+# KeyVersion (104 bytes)
 # ================================================================
 # Layout:
 #   +0   key_id          (C-string ptr)
@@ -39,12 +39,20 @@ fn key_role_name(role): i64 {
 #   +80  secret_key      (ptr to the caller's secret-key buffer, 0 = none — e.g. the 64-byte
 #                        Ed25519 seed || pk; stored for the caller, never read by sigil)
 #   +88  allowed_types   (vec of ARTIFACT_* i64s, 0 = all types allowed)
+#   +96  retired_after   (epoch seconds, 0 = not retired) — the last second this version is
+#                        valid after keyring_rotate_key rotated it out. NOT part of the signed
+#                        issuance message (3.14.1, VT-3): rotation used to rewrite the signed
+#                        valid_until instead, which broke the version's own issuer_sig, made
+#                        "no overlap" (0) mean "never expires", and could revive an expired key.
 
-# Allocates a 96-byte KeyVersion (fl_alloc) for `key_id` and its public-key hex C-string,
-# both stored by pointer (not copied). Starts as role Publisher, valid from now, no expiry;
-# every other field is 0 (no issuer, publisher info, secret key or type limit). Returns it.
+# Allocates a 104-byte KeyVersion (fl_alloc) for `key_id` and its public-key hex C-string,
+# both stored by pointer (not copied). Starts as role Publisher, valid from now, no expiry,
+# not retired; every other field is 0 (no issuer, publisher info, secret key or type limit).
+# Returns it.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn key_version_new(key_id, public_key_hex): i64 {
-    var kv = fl_alloc(96);
+    var kv = fl_alloc(104);
+    if (kv == 0) { return 0; }
     store64(kv, key_id);
     store64(kv + 8, clock_epoch_secs());
     store64(kv + 16, 0);
@@ -57,6 +65,7 @@ fn key_version_new(key_id, public_key_hex): i64 {
     store64(kv + 72, 0);
     store64(kv + 80, 0);
     store64(kv + 88, 0);
+    store64(kv + 96, 0);
     return kv;
 }
 
@@ -82,6 +91,10 @@ fn kv_pub_name(kv): i64 { return load64(kv + 64); }
 fn kv_pub_contact(kv): i64 { return load64(kv + 72); }
 # Returns the secret-key buffer pointer attached to `kv` (0 = none).
 fn kv_secret_key(kv): i64 { return load64(kv + 80); }
+# Returns the retired-after time of `kv` (epoch seconds; 0 = not retired): the last second the
+# version is valid once keyring_rotate_key has rotated it out. Unsigned: not in the issuance
+# message, so retiring a version never invalidates the signature its parent gave it.
+fn kv_retired_after(kv): i64 { return load64(kv + 96); }
 
 # Sets the valid-from time of `kv` to `v` (epoch seconds); returns `kv`.
 fn kv_set_valid_from(kv, v): i64 { store64(kv + 8, v); return kv; }
@@ -106,6 +119,10 @@ fn kv_set_pub_contact(kv, v): i64 { store64(kv + 72, v); return kv; }
 # Attaches secret-key buffer `sk` to `kv` (0 = none); returns `kv`. Only the pointer is
 # stored: the buffer is not copied, so the caller keeps ownership (and its zeroization).
 fn kv_set_secret_key(kv, sk): i64 { store64(kv + 80, sk); return kv; }
+# Sets the retired-after time of `kv` to `v` (epoch seconds, 0 = not retired); returns `kv`.
+# For a loader restoring a saved keyring (keyring_save writes it as "retired_after");
+# keyring_rotate_key sets it itself.
+fn kv_set_retired_after(kv, v): i64 { store64(kv + 96, v); return kv; }
 
 # Allowed-artifact-type restriction. An unset (0) list means "this key
 # is authorized for every ArtifactType" — the Rust `KeyMetadata`
@@ -128,28 +145,33 @@ fn kv_clear_allowed_types(kv): i64 { store64(kv + 88, 0); return kv; }
 
 # Is this key authorized to sign artifacts of `artifact_type`?
 # Unrestricted key (no allowed_types list or empty list) → 1.
-fn kv_is_type_allowed(kv, artifact_type): i64 {
+fn kv_is_type_allowed(kv, artifact_type): bool {
     var v = load64(kv + 88);
-    if (v == 0) { return 1; }
+    if (v == 0) { return true; }
     var n = vec_len(v);
-    if (n == 0) { return 1; }
+    if (n == 0) { return true; }
     var i = 0;
     while (i < n) {
-        if (vec_get(v, i) == artifact_type) { return 1; }
+        if (vec_get(v, i) == artifact_type) { return true; }
         i = i + 1;
     }
-    return 0;
+    return false;
 }
 
-# Returns 1 if `kv` is valid at epoch time `when` (valid_from <= when and, unless valid_until
-# is 0 = no expiry, when <= valid_until; both bounds inclusive), else 0.
-fn kv_is_valid_at(kv, when): i64 {
-    if (when < load64(kv + 8)) { return 0; }
+# Returns 1 if `kv` is valid at epoch time `when` (valid_from <= when; unless valid_until is
+# 0 = no expiry, when <= valid_until; and unless retired_after is 0 = not retired, when <=
+# retired_after; every bound inclusive), else 0.
+fn kv_is_valid_at(kv, when): bool {
+    if (when < load64(kv + 8)) { return false; }
     var until = load64(kv + 16);
     if (until != 0) {
-        if (when > until) { return 0; }
+        if (when > until) { return false; }
     }
-    return 1;
+    var retired = load64(kv + 96);
+    if (retired != 0) {
+        if (when > retired) { return false; }
+    }
+    return true;
 }
 
 # ================================================================
@@ -161,10 +183,13 @@ fn kv_is_valid_at(kv, when): i64 {
 
 # Allocates a 16-byte PublisherKeyring (fl_alloc) with an empty key-id map; returns the
 # pointer. `keys_dir` (stored by pointer) is where keyring_save writes; 0 disables saving.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn keyring_new(keys_dir): i64 {
     var kr = fl_alloc(16);
+    if (kr == 0) { return 0; }
     store64(kr, map_new());
     store64(kr + 8, keys_dir);
+    if (load64(kr) == 0) { return 0; }
     return kr;
 }
 
@@ -243,9 +268,9 @@ fn keyring_find_by_role(kr, role): i64 {
 }
 
 # Returns 1 if the keyring holds no key IDs, else 0.
-fn keyring_is_empty(kr): i64 {
-    if (keyring_len(kr) == 0) { return 1; }
-    return 0;
+fn keyring_is_empty(kr): bool {
+    if (keyring_len(kr) == 0) { return true; }
+    return false;
 }
 
 # Get key valid at a specific time
@@ -304,21 +329,27 @@ fn keyring_find_by_publisher(kr, name): i64 {
     return result;
 }
 
-# Rotates `key_id` to the public key `new_pk_hex`. The last-added existing version stays
-# valid until `overlap_until` — sv_verify_artifact accepts a signature by either version
-# inside that window — and the new version, valid from now, inherits its role, allowed
-# artifact types (copied), publisher info and issued_by. The new version carries NO issuer
-# signature: re-issue it with keyring_sign_issuance before keyring_validate_chain accepts it.
-# Returns the new KeyVersion.
+# Rotates `key_id` to the public key `new_pk_hex`. The last-added existing version is retired:
+# it stays valid through `overlap_until` (inclusive) — sv_verify_artifact accepts a signature by
+# either version inside that window, and keys it issued keep validating — and not after; an
+# `overlap_until` <= 0 means no overlap, so it stops being valid now. Retirement only ever ends
+# a version sooner: it is recorded in the unsigned retired_after (kv_retired_after), never by
+# rewriting the signed valid_until, so an expired version stays expired, an earlier expiry is
+# kept, an earlier retirement is kept, and the version's issuer signature stays intact (3.14.1,
+# VT-3; through 3.14.0 overlap 0 meant "never expires" and an expired key came back).
+# The new version, valid from now, inherits its role, allowed artifact types (copied),
+# publisher info and issued_by. The new version carries NO issuer signature: re-issue it with
+# keyring_sign_issuance before keyring_validate_chain accepts it. Returns the new KeyVersion.
 fn keyring_rotate_key(kr, key_id, new_pk_hex, overlap_until): i64 {
     var new_kv = key_version_new(key_id, new_pk_hex);
+    if (new_kv == 0) { return 0; }           # before the old version is retired
     var m = load64(kr);
     var versions = map_get(m, key_id);
     if (versions != 0) {
         var vlen = vec_len(versions);
         if (vlen > 0) {
             var old_kv = vec_get(versions, vlen - 1);
-            kv_set_valid_until(old_kv, overlap_until);
+            _kv_retire(old_kv, overlap_until);
             # 3.13.1: the new version used to start from defaults — role Publisher, every
             # artifact type, no publisher or issuer — so rotating a type-restricted key made
             # it unrestricted.
@@ -338,6 +369,22 @@ fn keyring_rotate_key(kr, key_id, new_pk_hex, overlap_until): i64 {
     }
     keyring_add_key(kr, new_kv);
     return new_kv;
+}
+
+# Internal: retires `kv` through `last` (epoch seconds, inclusive) — or, for `last` <= 0, from
+# now on (its last valid second is the one before now) — by lowering its unsigned retired_after.
+# An existing retirement that is already earlier is kept. 0 stays reserved for "not retired": a
+# computed 0 is stored as -1.
+fn _kv_retire(kv, last): i64 {
+    var r = last;
+    if (r <= 0) { r = clock_epoch_secs() - 1; }
+    if (r == 0) { r = 0 - 1; }
+    var cur = load64(kv + 96);
+    if (cur != 0) {
+        if (cur <= r) { return 0; }
+    }
+    store64(kv + 96, r);
+    return 0;
 }
 
 # Get trust chain from key to root (following issued_by links)
@@ -368,7 +415,7 @@ fn keyring_get_chain(kr, key_id): i64 {
 # keyring_validate_chain verifies each link against it, fail-closed.
 
 # Maximum number of keys in a validated chain (leaf .. root inclusive).
-var _KEYRING_MAX_CHAIN = 10;
+const _KEYRING_MAX_CHAIN = 10;
 
 # Writes the low `nbytes` bytes of `v` big-endian at `p`.
 fn _kv_put_be(p, v, nbytes): i64 {
@@ -477,8 +524,9 @@ fn kv_issuance_message_into(kv, out): i64 {
 # attaches the fresh 64-byte signature with kv_set_issuer_sig. Set every child field —
 # issued_by (the parent key_id), role, validity, allowed types, publisher info — BEFORE
 # calling: a later change invalidates the signature. Returns 1, or 0 (nothing attached) if
-# `parent_secret_key` is null, the child has no issued_by, it has no issuance message, or the
-# key's public half is not its seed's (ed25519_sign refuses). Re-signing overwrites the
+# `parent_secret_key` is null, the child has no issued_by, it has no issuance message, the
+# key's public half is not its seed's (ed25519_sign refuses), or memory for the message or the
+# signature cannot be allocated (3.14.1, VT-12). Re-signing overwrites the
 # child's existing 64-byte issuer_sig buffer in place. The parent key is not checked against
 # issued_by here; keyring_validate_chain does that.
 fn keyring_sign_issuance(parent_secret_key, child_kv): i64 {
@@ -488,6 +536,7 @@ fn keyring_sign_issuance(parent_secret_key, child_kv): i64 {
     var mlen = kv_issuance_message_len(child_kv);
     if (mlen < 0) { return 0; }
     var msg = fl_alloc(mlen);
+    if (msg == 0) { return 0; }
     kv_issuance_message_into(child_kv, msg);
     var tmp[64];
     var rc = ed25519_sign(parent_secret_key, msg, mlen, &tmp);
@@ -498,6 +547,7 @@ fn keyring_sign_issuance(parent_secret_key, child_kv): i64 {
     var sig = kv_issuer_sig(child_kv);
     if (kv_issuer_sig_len(child_kv) != 64) { sig = 0; }
     if (sig == 0) { sig = alloc(64); }
+    if (sig == 0) { return 0; }
     memcpy(sig, &tmp, 64);
     kv_set_issuer_sig(child_kv, sig, 64);
     return 1;
@@ -505,20 +555,21 @@ fn keyring_sign_issuance(parent_secret_key, child_kv): i64 {
 
 # Returns 1 if `child`'s issuer_sig is exactly 64 bytes and a valid Ed25519 signature by
 # `parent`'s public key over child's issuance message, else 0.
-fn _kv_issuer_sig_ok(child, parent): i64 {
+fn _kv_issuer_sig_ok(child, parent): bool {
     var sig = kv_issuer_sig(child);
-    if (sig == 0) { return 0; }
-    if (kv_issuer_sig_len(child) != 64) { return 0; }
+    if (sig == 0) { return false; }
+    if (kv_issuer_sig_len(child) != 64) { return false; }
     var ppk[32];
-    if (_kv_decode_pk(parent, &ppk) == 0) { return 0; }
+    if (_kv_decode_pk(parent, &ppk) == 0) { return false; }
     var mlen = kv_issuance_message_len(child);
-    if (mlen < 0) { return 0; }
+    if (mlen < 0) { return false; }
     var msg = fl_alloc(mlen);
+    if (msg == 0) { return false; }
     kv_issuance_message_into(child, msg);
     var ok = ed25519_verify(&ppk, msg, mlen, sig);
     fl_free(msg);
-    if (ok == 1) { return 1; }
-    return 0;
+    if (ok == 1) { return true; }
+    return false;
 }
 
 # Returns the version of `issuer_id` that issued `child`: the newest version valid at `now`
@@ -587,11 +638,11 @@ fn keyring_validate_chain(kr, key_id): i64 {
 #   - non-empty, max 64 chars
 #   - only [A-Za-z0-9_-] (no '/', '.', or control bytes)
 # Returns 1 if safe, 0 otherwise. Prevents path traversal in keyring_save.
-fn _is_safe_key_id(kid): i64 {
-    if (kid == 0) { return 0; }
+fn _is_safe_key_id(kid): bool {
+    if (kid == 0) { return false; }
     var klen = strlen(kid);
-    if (klen == 0) { return 0; }
-    if (klen > 64) { return 0; }
+    if (klen == 0) { return false; }
+    if (klen > 64) { return false; }
     var i = 0;
     while (i < klen) {
         var c = load8(kid + i) & 0xFF;
@@ -601,15 +652,94 @@ fn _is_safe_key_id(kid): i64 {
         if (c >= 97) { if (c <= 122) { ok = 1; } }      # a-z
         if (c == 95) { ok = 1; }                        # _
         if (c == 45) { ok = 1; }                        # -
-        if (ok == 0) { return 0; }
+        if (ok == 0) { return false; }
         i = i + 1;
     }
-    return 1;
+    return true;
+}
+
+# Internal: appends `s` to `sb` as a JSON string ("..." escaped), or `null` when `s` is 0.
+fn _kv_json_str(sb, s): i64 {
+    if (s == 0) {
+        str_builder_add_cstr(sb, "null");
+        return 0;
+    }
+    str_builder_add_byte(sb, 34);
+    _json_escape_cstr(sb, s);
+    str_builder_add_byte(sb, 34);
+    return 0;
+}
+
+# Internal: appends the `n` bytes at `p` to `sb` as a JSON string of lowercase hex, or `null`
+# when `p` is 0 or `n` <= 0.
+fn _kv_json_hex(sb, p, n): i64 {
+    if (p == 0) { str_builder_add_cstr(sb, "null"); return 0; }
+    if (n <= 0) { str_builder_add_cstr(sb, "null"); return 0; }
+    var digits = "0123456789abcdef";
+    str_builder_add_byte(sb, 34);
+    var i = 0;
+    while (i < n) {
+        var b = load8(p + i) & 0xFF;
+        str_builder_add_byte(sb, load8(digits + (b >> 4)));
+        str_builder_add_byte(sb, load8(digits + (b & 15)));
+        i = i + 1;
+    }
+    str_builder_add_byte(sb, 34);
+    return 0;
+}
+
+# Internal: appends key version `kv` to `sb` as one JSON object — every field keyring_save
+# documents, never the secret key.
+fn _kv_to_json(sb, kv): i64 {
+    str_builder_add_cstr(sb, "{\"key_id\":");
+    _kv_json_str(sb, kv_key_id(kv));
+    str_builder_add_cstr(sb, ",\"public_key_hex\":");
+    _kv_json_str(sb, kv_public_key_hex(kv));
+    str_builder_add_cstr(sb, ",\"role\":");
+    _kv_json_str(sb, key_role_name(kv_role(kv)));
+    str_builder_add_cstr(sb, ",\"valid_from\":");
+    str_builder_add_int(sb, kv_valid_from(kv));
+    str_builder_add_cstr(sb, ",\"valid_until\":");
+    str_builder_add_int(sb, kv_valid_until(kv));
+    str_builder_add_cstr(sb, ",\"retired_after\":");
+    str_builder_add_int(sb, kv_retired_after(kv));
+    str_builder_add_cstr(sb, ",\"issued_by\":");
+    _kv_json_str(sb, kv_issued_by(kv));
+    str_builder_add_cstr(sb, ",\"issuer_sig\":");
+    _kv_json_hex(sb, kv_issuer_sig(kv), kv_issuer_sig_len(kv));
+    str_builder_add_cstr(sb, ",\"pub_name\":");
+    _kv_json_str(sb, kv_pub_name(kv));
+    str_builder_add_cstr(sb, ",\"pub_contact\":");
+    _kv_json_str(sb, kv_pub_contact(kv));
+    str_builder_add_cstr(sb, ",\"allowed_types\":");
+    var types = kv_allowed_types(kv);
+    if (types == 0) {
+        str_builder_add_cstr(sb, "null");
+    } else {
+        str_builder_add_byte(sb, 91);
+        var t = 0;
+        while (t < vec_len(types)) {
+            if (t > 0) { str_builder_add_byte(sb, 44); }
+            str_builder_add_int(sb, vec_get(types, t));
+            t = t + 1;
+        }
+        str_builder_add_byte(sb, 93);
+    }
+    str_builder_add_byte(sb, 125);
+    return 0;
 }
 
 # Save keyring to JSON files in keys_dir, one per key_id, each replaced atomically
-# (file_write_atomic: a failed write leaves the previous file intact). Returns the count of
-# key versions written — a file whose write fails is not counted (3.13.1; write results were
+# (file_write_atomic: a failed write leaves the previous file intact). Each file is a JSON array
+# of the key's versions, oldest first, each an object of key_id, public_key_hex, role (its
+# key_role_name), valid_from, valid_until, retired_after (epoch seconds; 0 = none), issued_by,
+# issuer_sig (lowercase hex of the issuance signature), pub_name, pub_contact (each a string or
+# null) and allowed_types (an array of ARTIFACT_* values, or null = every type). The secret key
+# is never written. 3.14.1 (SWEEP-16): only key_id, public_key_hex and role were written, so a
+# reloaded file gave keys that never expire, have no issuance chain and sign every type. Sigil
+# ships no loader for it: one that restores a keyring from it must restore every field (the
+# kv_set_* setters) and then accept a key only through keyring_validate_chain. Returns the count
+# of key versions written — a file whose write fails is not counted (3.13.1; write results were
 # ignored). Skips any key_id that fails _is_safe_key_id or whose full path exceeds 255 bytes.
 fn keyring_save(kr): i64 {
     var keys_dir = load64(kr + 8);
@@ -632,36 +762,30 @@ fn keyring_save(kr): i64 {
             var need = dlen + 1 + kidlen + 5 + 1;
             if (need > 256) { i = i + 1; }
             else {
-                # Write JSON file: keys_dir/key_id.json
-                var path = alloc(256);
+                # Write JSON file: keys_dir/key_id.json (a per-call stack buffer; 3.14.1 — it was
+                # alloc(256) on the never-freed bump heap per key per save)
+                var path[256];
                 var pos = 0;
-                memcpy(path, keys_dir, dlen);
+                memcpy(&path, keys_dir, dlen);
                 pos = pos + dlen;
-                store8(path + pos, 47);  # /
+                store8(&path + pos, 47);  # /
                 pos = pos + 1;
-                memcpy(path + pos, kid, kidlen);
+                memcpy(&path + pos, kid, kidlen);
                 pos = pos + kidlen;
-                memcpy(path + pos, ".json", 5);
+                memcpy(&path + pos, ".json", 5);
                 pos = pos + 5;
-                store8(path + pos, 0);
+                store8(&path + pos, 0);
 
                 var sb = str_builder_new();
                 str_builder_add_cstr(sb, "[");
                 var j = 0;
                 while (j < vlen) {
-                    var kv = vec_get(versions, j);
                     if (j > 0) { str_builder_add_cstr(sb, ","); }
-                    str_builder_add_cstr(sb, "{\"key_id\":\"");
-                    _json_escape_cstr(sb, kv_key_id(kv));
-                    str_builder_add_cstr(sb, "\",\"public_key_hex\":\"");
-                    _json_escape_cstr(sb, kv_public_key_hex(kv));
-                    str_builder_add_cstr(sb, "\",\"role\":\"");
-                    _json_escape_cstr(sb, key_role_name(kv_role(kv)));
-                    str_builder_add_cstr(sb, "\"}");
+                    _kv_to_json(sb, vec_get(versions, j));
                     j = j + 1;
                 }
                 str_builder_add_cstr(sb, "]");
-                if (file_write_atomic(path, load64(sb), load64(sb + 8)) == 0) {
+                if (file_write_atomic(&path, load64(sb), load64(sb + 8)) == 0) {
                     count = count + vlen;
                 }
                 i = i + 1;
@@ -710,12 +834,24 @@ fn _json_escape_cstr(sb, s): i64 {
     return 0;
 }
 
+# Internal (json_write_escaped): writes `n` bytes at `p` to `fd` and returns the running
+# result `rc` — the first negative file_write result, else 0.
+fn _jwe_put(fd, p, n, rc): i64 {
+    var w = file_write(fd, p, n);
+    if (rc < 0) { return rc; }
+    if (w < 0) { return w; }
+    return 0;
+}
+
 # Write `s` (length `slen`) to `fd`, escaping the minimal RFC 8259 set:
 # `"`, `\`, and control bytes < 0x20. Non-ASCII bytes pass through
 # verbatim (sigil stores UTF-8 path/hex content). Used by persistence
-# paths to prevent JSON injection from tampered field values.
+# paths to prevent JSON injection from tampered field values. Returns 0,
+# or the first negative file_write result (3.14.1, VT-15: write errors
+# used to be dropped).
 fn json_write_escaped(fd, s, slen): i64 {
     if (s == 0) { return 0; }
+    var rc = 0;
     var i = 0;
     var chunk_start = 0;
     while (i < slen) {
@@ -726,15 +862,15 @@ fn json_write_escaped(fd, s, slen): i64 {
         elif (c < 32) { needs_escape = 1; }      # control
         if (needs_escape == 1) {
             if (i > chunk_start) {
-                file_write(fd, s + chunk_start, i - chunk_start);
+                rc = _jwe_put(fd, s + chunk_start, i - chunk_start, rc);
             }
-            if (c == 34) { file_write(fd, "\\\"", 2); }
-            elif (c == 92) { file_write(fd, "\\\\", 2); }
-            elif (c == 8) { file_write(fd, "\\b", 2); }
-            elif (c == 9) { file_write(fd, "\\t", 2); }
-            elif (c == 10) { file_write(fd, "\\n", 2); }
-            elif (c == 12) { file_write(fd, "\\f", 2); }
-            elif (c == 13) { file_write(fd, "\\r", 2); }
+            if (c == 34) { rc = _jwe_put(fd, "\\\"", 2, rc); }
+            elif (c == 92) { rc = _jwe_put(fd, "\\\\", 2, rc); }
+            elif (c == 8) { rc = _jwe_put(fd, "\\b", 2, rc); }
+            elif (c == 9) { rc = _jwe_put(fd, "\\t", 2, rc); }
+            elif (c == 10) { rc = _jwe_put(fd, "\\n", 2, rc); }
+            elif (c == 12) { rc = _jwe_put(fd, "\\f", 2, rc); }
+            elif (c == 13) { rc = _jwe_put(fd, "\\r", 2, rc); }
             else {
                 # \u00XX for other control bytes
                 var hex_buf[6];
@@ -748,16 +884,16 @@ fn json_write_escaped(fd, s, slen): i64 {
                 else { store8(&hex_buf + 4, 87 + hi); }
                 if (lo < 10) { store8(&hex_buf + 5, 48 + lo); }
                 else { store8(&hex_buf + 5, 87 + lo); }
-                file_write(fd, &hex_buf, 6);
+                rc = _jwe_put(fd, &hex_buf, 6, rc);
             }
             chunk_start = i + 1;
         }
         i = i + 1;
     }
     if (slen > chunk_start) {
-        file_write(fd, s + chunk_start, slen - chunk_start);
+        rc = _jwe_put(fd, s + chunk_start, slen - chunk_start, rc);
     }
-    return 0;
+    return rc;
 }
 
 # ================================================================
@@ -778,49 +914,64 @@ fn hash_data_with(data, len, algorithm): i64 {
     return sha256_hex(data, len);
 }
 
-# Streams the file at `path` through SHA-256; returns the digest as a freshly alloc'd
-# 64-char lowercase hex C-string, or 0 if the file cannot be opened or any read fails (a
-# negative read, e.g. EISDIR on a directory or EIO, is an error, never EOF — no digest of a
-# prefix is ever returned).
-fn hash_file(path): i64 {
-    var fd = file_open(path, O_RDONLY, 0);
-    if (fd < 0) { return 0; }
-    var ctx = sha256_init();
-    var buf[4096];
-    var n = file_read(fd, &buf, 4096);
-    while (n > 0) {
-        sha256_update(ctx, &buf, n);
-        n = file_read(fd, &buf, 4096);
+# Internal: 1 if the open `fd` is a regular file, else 0 (3.14.1: VT-6, POLSYS-4, SWEEP-9).
+# Linux and macOS ask fstat (S_IFMT must be S_IFREG). agnos's sys_fstat is a stub that always
+# fails, so agnos asks fd_kind (#111, agnos 1.57.13) and refuses any kind but FDK_FILE; a kernel
+# that predates #111 answers -1 and the fd is let through, since agnos has no FIFOs or device
+# nodes to reach by path. Windows: the stdlib has no sys_fstat and no file-type query, so the fd
+# is taken as opened (roadmap, "Windows file-type query").
+fn _trust_fd_is_regular(fd): bool {
+    if (fd < 0) { return false; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    var kind = sys_fd_kind(fd);
+    if (kind >= 1) {
+        if (kind != FDK_FILE) { return false; }
     }
-    file_close(fd);
-    if (n < 0) {
-        fl_free(ctx);
-        return 0;
-    }
-    var digest[32];
-    sha256_finalize(ctx, &digest);
-    fl_free(ctx);
-    return hex_encode(&digest, 32);
+    return true;
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    return true;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    var st[256];
+    if (sys_fstat(fd, &st) != 0) { return false; }
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x8000) { return false; }   # S_IFMT != S_IFREG
+    return true;
+    #endif
+    #endif
 }
 
-# Alloc-free variant of hash_file (3.2.0). Writes a 64-character
-# lowercase SHA-256 hex digest plus a NUL terminator (65 bytes
-# total) into `hex_out`, using `ctx_buf` as a 144-byte scratch
-# SHA-256 context. Returns 1 on success, 0 if the file could not
-# be opened or any read fails (a negative read is an error, never
-# EOF; `hex_out` is then left unwritten).
-#
-# Caller MUST size:
-#   hex_out  ≥ 65 bytes
-#   ctx_buf  ≥ 144 bytes
-#
-# Used by the parallel-batch verify worker so the per-artifact
-# hash step doesn't touch the freelist allocator (CLAUDE.md quirk
-# #7). The 4 KB file_read buffer and the digest are stack locals —
-# fine for concurrent workers, each thread gets its own stack.
-fn hash_file_into(path, hex_out, ctx_buf): i64 {
-    var fd = file_open(path, O_RDONLY, 0);
-    if (fd < 0) { return 0; }
+# Internal: opens `path` read-only to hash it and returns the fd, or -1 if it cannot be opened or
+# is not a regular file (_trust_fd_is_regular). Linux and macOS open it O_RDONLY | O_NONBLOCK |
+# O_CLOEXEC: O_NONBLOCK so a FIFO with no writer cannot block the open (a regular file ignores
+# the flag, so its reads are unchanged), O_CLOEXEC so a child spawned meanwhile does not inherit
+# it. agnos and Windows open O_RDONLY (their stdlib names neither flag). Through 3.14.0 a bare
+# O_RDONLY open of a FIFO blocked forever — sv_verify_artifact and iv_verify_all never returned —
+# and a symlink to /dev/zero was read until the process died. policy.cyr's _rj_read_file opens
+# through here too; certpin_core.cyr, ahead of this file, keeps its own copy.
+fn _trust_open_regular(path): i64 {
+    if (path == 0) { return 0 - 1; }
+    var flags = O_RDONLY;
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+    #endif
+    #endif
+    var fd = file_open(path, flags, 0);
+    if (fd < 0) { return 0 - 1; }
+    if (_trust_fd_is_regular(fd) == 0) {
+        file_close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+# Internal: streams the open `fd` from its current offset to EOF through SHA-256 (context
+# `ctx_buf`, >= 144 bytes) and writes the 64-char lowercase hex digest plus a NUL (65 bytes) to
+# `hex_out`. Returns 1, or 0 with `hex_out` unwritten if any read fails (a negative read, e.g.
+# EISDIR or EIO, is an error, never EOF — no digest of a prefix is returned).
+fn _trust_sha256_fd_into(fd, hex_out, ctx_buf): i64 {
     sha256_init_into(ctx_buf);
     # Per-call stack storage, so per thread: an array local inside the per-fn frame budget
     # lives in the fn's own frame (CLAUDE.md quirk #1). On the parallel batch path each worker
@@ -836,7 +987,6 @@ fn hash_file_into(path, hex_out, ctx_buf): i64 {
         sha256_update(ctx_buf, &buf, n);
         n = file_read(fd, &buf, 4096);
     }
-    file_close(fd);
     if (n < 0) { return 0; }
     sha256_finalize(ctx_buf, &digest);
     # Inline hex_encode of the 32-byte digest into hex_out (lowercase,
@@ -857,16 +1007,75 @@ fn hash_file_into(path, hex_out, ctx_buf): i64 {
     return 1;
 }
 
+# Streams the regular file at `path` through SHA-256; returns the digest as a freshly alloc'd
+# 64-char lowercase hex C-string, or 0 if the file cannot be opened, is not a regular file (a
+# FIFO, device, socket or directory — refused before any read, so a FIFO cannot block and a
+# device cannot be read forever; 3.14.1), or any read fails (a negative read, e.g. EIO, is an
+# error, never EOF — no digest of a prefix is ever returned). A path names whatever is there
+# when it is hashed: to bind a verdict to the object a caller then reads or executes, hash the
+# open fd instead (hash_fd_into).
+fn hash_file(path): i64 {
+    var hx[72];
+    var ctx[144];
+    if (hash_file_into(path, &hx, &ctx) == 0) { return 0; }
+    var out = alloc(65);
+    if (out == 0) { return 0; }
+    memcpy(out, &hx, 65);
+    return out;
+}
+
+# Alloc-free variant of hash_file (3.2.0). Writes a 64-character
+# lowercase SHA-256 hex digest plus a NUL terminator (65 bytes
+# total) into `hex_out`, using `ctx_buf` as a 144-byte scratch
+# SHA-256 context. Returns 1 on success, 0 if the file could not
+# be opened, is not a regular file (refused before any read;
+# 3.14.1), or any read fails (a negative read is an error, never
+# EOF; `hex_out` is then left unwritten).
+#
+# Caller MUST size:
+#   hex_out  ≥ 65 bytes
+#   ctx_buf  ≥ 144 bytes
+#
+# Used by the parallel-batch verify worker, which it keeps
+# allocation-free for throughput; the allocators are thread-safe since
+# cyrius 6.0.64 / 6.5.19 (ADR 0010). The 4 KB file_read buffer and the
+# digest are stack locals, so each worker thread has its own.
+fn hash_file_into(path, hex_out, ctx_buf): i64 {
+    var fd = _trust_open_regular(path);
+    if (fd < 0) { return 0; }
+    var ok = _trust_sha256_fd_into(fd, hex_out, ctx_buf);
+    file_close(fd);
+    return ok;
+}
+
+# Alloc-free SHA-256 of the regular file open on `fd` (3.14.1, VT-6): rewinds `fd` to offset 0,
+# streams it to EOF, and writes the 64-char lowercase hex digest plus a NUL (65 bytes) to
+# `hex_out`, using `ctx_buf` (>= 144 bytes) as the SHA-256 context. Returns 1, or 0 with
+# `hex_out` unwritten if `fd` is not a regular file, cannot be rewound, or a read fails. The fd
+# stays open, positioned at EOF: rewind it (xlseek) before reading it again. Hashing the fd a
+# caller then reads or executes binds the digest to that object, which a path cannot do —
+# whoever can rename over a path can swap its content between the check and the use.
+fn hash_fd_into(fd, hex_out, ctx_buf): i64 {
+    if (_trust_fd_is_regular(fd) == 0) { return 0; }
+    if (xlseek(fd, 0, 0) != 0) { return 0; }
+    return _trust_sha256_fd_into(fd, hex_out, ctx_buf);
+}
+
 # File hash with algorithm selection (mirror of hash_data_with for
 # on-disk content). Returns hex C-string, or 0 if the file cannot be
-# opened or any read fails (a negative read is an error, never EOF).
+# opened, is not a regular file (3.14.1), any read fails (a negative
+# read is an error, never EOF), or the hash context cannot be allocated.
 # Unknown algorithm falls back to SHA-256 — trust engine must never
 # silently skip hashing.
 fn hash_file_with(path, algorithm): i64 {
     if (algorithm != HASH_ALG_SHA512) { return hash_file(path); }
-    var fd = file_open(path, O_RDONLY, 0);
+    var fd = _trust_open_regular(path);
     if (fd < 0) { return 0; }
     var ctx = sha512_init();
+    if (ctx == 0) {
+        file_close(fd);
+        return 0;
+    }
     var buf[4096];
     var n = file_read(fd, &buf, 4096);
     while (n > 0) {
@@ -891,11 +1100,12 @@ fn hash_file_with(path, algorithm): i64 {
 # Ed25519-signs `len` bytes at `data` with the 64-byte `secret_key` (seed || pk, as written
 # by generate_keypair). Returns a freshly alloc'd 64-byte signature, or 0 if the key's public
 # half is not its seed's public key (ed25519_sign refuses; 3.13.1 — this used to return the
-# zeroed buffer as if it were a signature).
+# zeroed buffer as if it were a signature), or if memory for it cannot be allocated.
 fn sign_data(data, len, secret_key): i64 {
     var tmp[64];
     if (ed25519_sign(secret_key, data, len, &tmp) != 0) { return 0; }
     var sig = alloc(64);
+    if (sig == 0) { return 0; }
     memcpy(sig, &tmp, 64);
     return sig;
 }
@@ -914,7 +1124,9 @@ fn verify_data(data, len, sig, public_key): i64 {
 # Generates an Ed25519 keypair from a fresh 32-byte CSPRNG seed: writes the 64-byte secret
 # key (seed || pk) to `sk_out` and the 32-byte public key to `pk_out`. Returns the key ID,
 # an alloc'd C-string of the first 16 hex chars of the public key, or 0 on entropy failure
-# (outputs untouched). The caller owns the secret in `sk_out` (wipe it with zeroize_key).
+# (outputs untouched), or when Ed25519 cannot initialise or memory for the key ID cannot be
+# allocated (outputs zeroed; 3.14.1). The caller owns the secret in `sk_out` (wipe it with
+# zeroize_key).
 fn generate_keypair(sk_out, pk_out): i64 {
     # sk_out: 64 bytes (seed || pk), pk_out: 32 bytes
     # Returns key_id (C-string) on success, 0 on entropy failure.
@@ -925,11 +1137,17 @@ fn generate_keypair(sk_out, pk_out): i64 {
     # per-target getrandom/getentropy/ProcessPrng. On any failure `secret var`
     # zeroizes `seed` on the return path; no weak fallback.
     if (_sigil_random_fill(&seed, 32) != 0) { return 0; }
-    ed25519_keypair(&seed, sk_out, pk_out);
+    if (ed25519_keypair(&seed, sk_out, pk_out) != 0) { return 0; }
 
     # key_id = first 16 hex chars of public key
     var hex = hex_encode(pk_out, 32);
-    var kid = alloc(17);
+    var kid = 0;
+    if (hex != 0) { kid = alloc(17); }
+    if (kid == 0) {
+        memset(sk_out, 0, 64);
+        memset(pk_out, 0, 32);
+        return 0;
+    }
     memcpy(kid, hex, 16);
     store8(kid + 16, 0);
     return kid;

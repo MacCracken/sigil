@@ -1,0 +1,327 @@
+# ec_fail_closed.tcyr — the P-256 / P-384 entry points refuse what they cannot use (3.14.1).
+#
+# Three findings of the 2026-12-10 deep audit, each a case where an EC entry point reported
+# success on an input it should have refused:
+#   EC256-1  pt_scalarmul_secret / pt384_scalarmul_secret ran the secret scalar over a point
+#            that is not on the curve (the invalid-curve setting) and returned 0 for an
+#            identity input or an identity result. They now return -1 with `out` the point at
+#            infinity for an off-curve or identity P, and for k·P = O.
+#   EC256-2  _ecdsa_der_int_w (the r / s decoder of every certificate's ECDSA signature, and of
+#            cyrius TLS's P-384 CertificateVerify) accepted a redundant leading 0x00, a negative
+#            encoding and an empty INTEGER, so one signature had several accepted encodings.
+#            It now accepts canonical DER only (X.690 §8.3), as _ecdsa_der_int_strict does.
+#   EC384-3  ecdsa_p256_sign / ecdsa_p384_sign signed with d = 0 or d >= n (as d renc n) and
+#            returned 0. They now return -1 with the signature zeroed, as ECDH refuses the
+#            same keys.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+
+var N256_HEX = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+var N384_HEX = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
+
+# 1 if the n bytes at p are all zero, else 0.
+fn _all_zero(p, n): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < n) {
+        acc = acc | (load8(p + i) & 0xFF);
+        i = i + 1;
+    }
+    if (acc == 0) { return 1; }
+    return 0;
+}
+
+# A big-endian scalar of `w` bytes from hex (w*2 digits).
+fn _be(hexs): i64 {
+    return hex_decode(hexs, strlen(hexs));
+}
+
+# The big-endian w-byte value v + delta (delta small, no wrap past the top byte).
+fn _be_add(v, w, delta): i64 {
+    var r = alloc(w);
+    memcpy(r, v, w);
+    var c = delta;
+    var i = w - 1;
+    while (i >= 0) {
+        var s = (load8(r + i) & 0xFF) + c;
+        store8(r + i, s & 0xFF);
+        c = s >> 8;
+        i = i - 1;
+    }
+    return r;
+}
+
+# EC384-3: sign with the bad key d_be must return -1 and leave the w*2-byte signature zeroed
+# (the buffer is pre-filled with 0xAA so a skipped write shows).
+fn _sign_refused(curve, d_be, label): i64 {
+    var sig[96];
+    memset(&sig, 0xAA, 96);
+    var rc = 0;
+    var w = 32;
+    if (curve == 256) {
+        rc = ecdsa_p256_sign(d_be, "fail closed", 11, &sig);
+    } else {
+        w = 48;
+        rc = ecdsa_p384_sign(d_be, "fail closed", 11, &sig);
+    }
+    assert_eq(rc, 0 - 1, label);
+    assert_eq(_all_zero(&sig, 2 * w), 1, label);
+    var der[120];
+    var drc = 0;
+    if (curve == 256) {
+        drc = ecdsa_p256_sign_der(d_be, "fail closed", 11, &der, 120);
+    } else {
+        drc = ecdsa_p384_sign_der(d_be, "fail closed", 11, &der, 120);
+    }
+    assert_eq(drc, 0 - 1, label);
+    return 0;
+}
+
+# EC256-2: decode `hexs` (a DER INTEGER at offset 0) with _ecdsa_der_int_w at width fw.
+fn _dw(hexs, fw, dst): i64 {
+    var b = _be(hexs);
+    return _ecdsa_der_int_w(b, 0, strlen(hexs) / 2, dst, fw);
+}
+
+fn main() {
+    alloc_init();
+    _p256_init();
+    _p384_init();
+
+    # ============================================================
+    # EC256-1 — pt_scalarmul_secret / pt384_scalarmul_secret
+    # ============================================================
+    test_group("EC256-1 P-256 pt_scalarmul_secret refuses an off-curve or identity P and an identity result");
+    var G = pt_alloc();
+    pt_from_affine(G, _p256_gx, _p256_gy);
+    var out = pt_alloc();
+    var k = alloc(32);
+    memset(k, 0, 32);
+    store64(k, 12345);
+    assert_eq(pt_scalarmul_secret(out, k, G), 0, "12345·G succeeds");
+    assert_eq(pt_is_infinity(out), 0, "12345·G is not the identity");
+    assert_eq(load64(out + 64), 1, "12345·G comes back affine (Z = 1)");
+    var bad = pt_alloc();
+    pt_copy(bad, G);
+    store64(bad + 32, load64(bad + 32) ^ 1);                 # y ^= 1: off the curve
+    assert_eq(pt_is_on_curve(bad, bad + 32), 0, "G with y ^ 1 is off the curve");
+    memset(out, 0x55, 96);
+    assert_eq(pt_scalarmul_secret(out, k, bad), 0 - 1, "off-curve P is refused (-1)");
+    assert_eq(_all_zero(out, 96), 1, "off-curve P leaves out = the point at infinity");
+    var idp = pt_alloc();
+    pt_set_infinity(idp);
+    memset(out, 0x55, 96);
+    assert_eq(pt_scalarmul_secret(out, k, idp), 0 - 1, "identity P is refused (-1)");
+    assert_eq(_all_zero(out, 96), 1, "identity P leaves out = the point at infinity");
+    memset(k, 0, 32);
+    memset(out, 0x55, 96);
+    assert_eq(pt_scalarmul_secret(out, k, G), 0 - 1, "0·G (the identity) is refused (-1)");
+    assert_eq(_all_zero(out, 96), 1, "0·G leaves out = the point at infinity");
+    _ect_load_be(k, _be(N256_HEX), 4);
+    assert_eq(pt_scalarmul_secret(out, k, G), 0 - 1, "n·G (the identity) is refused (-1)");
+    assert_eq(pt_is_infinity(out), 1, "n·G leaves out = the point at infinity");
+
+    test_group("EC256-1 P-384 pt384_scalarmul_secret refuses an off-curve or identity P and an identity result");
+    var G6 = pt384_alloc();
+    pt384_from_affine(G6, _p384_gx, _p384_gy);
+    var out6 = pt384_alloc();
+    var k6 = alloc(48);
+    memset(k6, 0, 48);
+    store64(k6, 12345);
+    assert_eq(pt384_scalarmul_secret(out6, k6, G6), 0, "12345·G succeeds");
+    assert_eq(load64(out6 + 96), 1, "12345·G comes back affine (Z = 1)");
+    var bad6 = pt384_alloc();
+    pt384_copy(bad6, G6);
+    store64(bad6 + 48, load64(bad6 + 48) ^ 1);
+    assert_eq(pt_p384_is_on_curve(bad6, bad6 + 48), 0, "G with y ^ 1 is off the curve");
+    memset(out6, 0x55, 144);
+    assert_eq(pt384_scalarmul_secret(out6, k6, bad6), 0 - 1, "off-curve P is refused (-1)");
+    assert_eq(_all_zero(out6, 144), 1, "off-curve P leaves out = the point at infinity");
+    var idp6 = pt384_alloc();
+    pt384_set_infinity(idp6);
+    memset(out6, 0x55, 144);
+    assert_eq(pt384_scalarmul_secret(out6, k6, idp6), 0 - 1, "identity P is refused (-1)");
+    assert_eq(_all_zero(out6, 144), 1, "identity P leaves out = the point at infinity");
+    memset(k6, 0, 48);
+    memset(out6, 0x55, 144);
+    assert_eq(pt384_scalarmul_secret(out6, k6, G6), 0 - 1, "0·G (the identity) is refused (-1)");
+    assert_eq(_all_zero(out6, 144), 1, "0·G leaves out = the point at infinity");
+    _ect_load_be(k6, _be(N384_HEX), 6);
+    assert_eq(pt384_scalarmul_secret(out6, k6, G6), 0 - 1, "n·G (the identity) is refused (-1)");
+    assert_eq(pt384_is_infinity(out6), 1, "n·G leaves out = the point at infinity");
+
+    # ============================================================
+    # EC256-2 — _ecdsa_der_int_w accepts canonical DER only
+    # ============================================================
+    test_group("EC256-2 _ecdsa_der_int_w refuses non-canonical INTEGERs");
+    var dst = alloc(48);
+    assert_eq(_dw("02020005", 32, dst), 0 - 1, "redundant leading 0x00 (02 02 00 05) refused");
+    assert_eq(_dw("020185", 32, dst), 0 - 1, "negative encoding (02 01 85) refused");
+    assert_eq(_dw("0200", 32, dst), 0 - 1, "empty INTEGER (02 00) refused");
+    assert_eq(_dw("02030000ff", 32, dst), 0 - 1, "two leading zero bytes refused");
+    assert_eq(_dw("028101ff", 32, dst), 0 - 1, "long-form length refused");
+    # 33 bytes at fw = 32 whose second byte has its high bit CLEAR: the 0x00 is redundant.
+    assert_eq(_dw("022100", 32, dst), 0 - 1, "truncated INTEGER refused");
+    var nonmin = _be("0221007fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    assert_eq(_ecdsa_der_int_w(nonmin, 0, 35, dst, 32), 0 - 1,
+      "33-byte INTEGER with a redundant 0x00 refused at fw 32");
+    # canonical forms still decode
+    assert_eq(_dw("020105", 32, dst), 3, "02 01 05 decodes");
+    assert_eq(load8(dst + 31) & 0xFF, 5, "02 01 05 -> 5, left-padded");
+    assert_eq(_all_zero(dst, 31), 1, "02 01 05 is zero-padded on the left");
+    assert_eq(_dw("020100", 32, dst), 3, "02 01 00 (zero) is canonical");
+    assert_eq(_dw("02020085", 32, dst), 4, "02 02 00 85 (positive, needed pad) decodes");
+    assert_eq(load8(dst + 31) & 0xFF, 0x85, "02 02 00 85 -> 0x85");
+    var full = _be("02210080000000000000000000000000000000000000000000000000000000000000ab");
+    assert_eq(_ecdsa_der_int_w(full, 0, 35, dst, 32), 35, "33-byte INTEGER with a needed 0x00 decodes at fw 32");
+    assert_eq(load8(dst) & 0xFF, 0x80, "its top byte is 0x80");
+    assert_eq(load8(dst + 31) & 0xFF, 0xab, "its low byte is 0xab");
+    # bounds (unchanged): the INTEGER must fit inside src_len, and off must be in range
+    assert_eq(_ecdsa_der_int_w(full, 0, 34, dst, 32), 0 - 1, "INTEGER running past src_len refused");
+    assert_eq(_ecdsa_der_int_w(full, 0 - 1, 35, dst, 32), 0 - 1, "negative offset refused");
+    # too wide for fw 32 (the X.509 32 -> 48 retry depends on this -1)
+    var w48 = alloc(50);                                    # 02 30 01 02 ... 30
+    store8(w48, 0x02);
+    store8(w48 + 1, 0x30);
+    var wi = 0;
+    while (wi < 48) {
+        store8(w48 + 2 + wi, wi + 1);
+        wi = wi + 1;
+    }
+    assert_eq(_ecdsa_der_int_w(w48, 0, 50, dst, 32), 0 - 1, "a 48-byte INTEGER is refused at fw 32");
+    assert_eq(_ecdsa_der_int_w(w48, 0, 50, dst, 48), 50, "and decodes at fw 48");
+
+    # cyrius TLS's call shape (lib/tls_native_hs13.cyr _tn_ecdsa_p384_verify_der): parse r at
+    # offset 2 of a DER SEQUENCE, then s; a canonical signature still verifies, and the same
+    # signature with a redundant 0x00 in front of r (lengths fixed up) no longer decodes.
+    test_group("EC256-2 cyrius TLS P-384 CertificateVerify shape: canonical accepted, padded refused");
+    var d384 = _be("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005a33");
+    var sig_der = alloc(120);
+    var slen = ecdsa_p384_sign_der(d384, "tls cv", 6, sig_der, 120);
+    assert_eq(slen > 0, 1, "P-384 DER signature produced");
+    var raw = alloc(96);
+    memset(raw, 0, 96);
+    var off = _ecdsa_der_int_w(sig_der, 2, slen, raw, 48);
+    assert_eq(off > 0, 1, "canonical r decodes");
+    off = _ecdsa_der_int_w(sig_der, off, slen, raw + 48, 48);
+    assert_eq(off, slen, "canonical s decodes to the end");
+    var kl6 = alloc(48);
+    _ect_load_be(kl6, d384, 6);
+    var Q6 = pt384_alloc();
+    pt384_scalarmul_secret(Q6, kl6, G6);
+    var pk6 = alloc(96);
+    u384_store_be(pk6, Q6);
+    u384_store_be(pk6 + 48, Q6 + 48);
+    assert_eq(ecdsa_p384_verify(pk6, "tls cv", 6, raw), 1, "decoded r || s verifies");
+    # Re-encode: insert a 0x00 before r's content when r's top bit is clear (redundant), or
+    # strip r's 0x00 pad when present (negative). Either way the SEQUENCE length is fixed up.
+    var rlen = load8(sig_der + 3) & 0xFF;
+    var renc = alloc(130);
+    var ml = 0;
+    if ((load8(sig_der + 4) & 0xFF) == 0) {
+        # r carries a needed 0x00: drop it -> a negative INTEGER
+        store8(renc, 0x30); store8(renc + 1, (load8(sig_der + 1) & 0xFF) - 1);
+        store8(renc + 2, 0x02); store8(renc + 3, rlen - 1);
+        memcpy(renc + 4, sig_der + 5, slen - 5);
+        ml = slen - 1;
+    } else {
+        # r's top bit is clear: add a redundant 0x00
+        store8(renc, 0x30); store8(renc + 1, (load8(sig_der + 1) & 0xFF) + 1);
+        store8(renc + 2, 0x02); store8(renc + 3, rlen + 1);
+        store8(renc + 4, 0);
+        memcpy(renc + 5, sig_der + 4, slen - 4);
+        ml = slen + 1;
+    }
+    var off2 = _ecdsa_der_int_w(renc, 2, ml, raw, 48);
+    assert_eq(off2, 0 - 1, "the re-encoded (non-canonical) r is refused");
+
+    # ============================================================
+    # EC384-3 — sign refuses d outside [1, n - 1]
+    # ============================================================
+    test_group("EC384-3 ecdsa_p256_sign refuses d = 0, n, n + 1, 2^256 - 1");
+    var n256 = _be(N256_HEX);
+    var z256 = alloc(32);
+    memset(z256, 0, 32);
+    _sign_refused(256, z256, "P-256 d = 0 refused, sig zeroed");
+    _sign_refused(256, n256, "P-256 d = n refused, sig zeroed");
+    _sign_refused(256, _be_add(n256, 32, 1), "P-256 d = n + 1 refused, sig zeroed");
+    var f256 = alloc(32);
+    memset(f256, 0xFF, 32);
+    _sign_refused(256, f256, "P-256 d = 2^256 - 1 refused, sig zeroed");
+    # the range's ends still sign: d = 1 and d = n - 1
+    var nm1 = alloc(32);
+    memcpy(nm1, n256, 32);
+    store8(nm1 + 31, (load8(nm1 + 31) & 0xFF) - 1);
+    var sg = alloc(64);
+    assert_eq(ecdsa_p256_sign(nm1, "edge", 4, sg), 0, "P-256 d = n - 1 signs");
+    var pkm = alloc(64);
+    u256_store_be(pkm, _p256_gx);                            # (n - 1)·G = -G = (Gx, p - Gy)
+    var ny = alloc(32);
+    _sg_u256_sub(ny, _p256_p, _p256_gy);
+    u256_store_be(pkm + 32, ny);
+    assert_eq(ecdsa_p256_verify(pkm, "edge", 4, sg), 1, "P-256 d = n - 1 signature verifies under -G");
+    var one = _be("0000000000000000000000000000000000000000000000000000000000000001");
+    assert_eq(ecdsa_p256_sign(one, "edge", 4, sg), 0, "P-256 d = 1 signs");
+    u256_store_be(pkm + 32, _p256_gy);
+    assert_eq(ecdsa_p256_verify(pkm, "edge", 4, sg), 1, "P-256 d = 1 signature verifies under G");
+
+    test_group("EC384-3 ecdsa_p384_sign refuses d = 0, n, n + 1, 2^384 - 1");
+    var n384 = _be(N384_HEX);
+    var z384 = alloc(48);
+    memset(z384, 0, 48);
+    _sign_refused(384, z384, "P-384 d = 0 refused, sig zeroed");
+    _sign_refused(384, n384, "P-384 d = n refused, sig zeroed");
+    _sign_refused(384, _be_add(n384, 48, 1), "P-384 d = n + 1 refused, sig zeroed");
+    var f384 = alloc(48);
+    memset(f384, 0xFF, 48);
+    _sign_refused(384, f384, "P-384 d = 2^384 - 1 refused, sig zeroed");
+    var nm16 = alloc(48);
+    memcpy(nm16, n384, 48);
+    store8(nm16 + 47, (load8(nm16 + 47) & 0xFF) - 1);
+    var sg6 = alloc(96);
+    assert_eq(ecdsa_p384_sign(nm16, "edge", 4, sg6), 0, "P-384 d = n - 1 signs");
+    var pkm6 = alloc(96);
+    u384_store_be(pkm6, _p384_gx);
+    var ny6 = alloc(48);
+    u384_sub(ny6, _p384_p, _p384_gy);
+    u384_store_be(pkm6 + 48, ny6);
+    assert_eq(ecdsa_p384_verify(pkm6, "edge", 4, sg6), 1, "P-384 d = n - 1 signature verifies under -G");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

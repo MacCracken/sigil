@@ -68,18 +68,26 @@ fn _mldsa_shake_stream_init(st, ab, seed, seedlen, nonce, rate): i64 {
     return 0;
 }
 
-# Squeeze `nblocks` × `rate` bytes of state `st` into `out`, permuting
-# between blocks. After the last squeeze, state is left ready for
-# one more block (i.e. the f1600 call is eager).
-fn _mldsa_shake_squeeze_blocks(st, out, nblocks, rate): i64 {
+# Squeeze `nblocks` × `rate` bytes of state `st` into `out`. The permutation
+# is lazy: each block permutes BEFORE it is copied, except the first block
+# of the first squeeze after the absorb (`fresh` = 1), which `_keccak_absorb`
+# has already permuted. A refill squeeze passes `fresh` = 0. The state is
+# left holding the last block copied, so a sampler that needs no refill
+# (nearly every call) pays no permutation it then throws away — an eager
+# final permute cost ~10–14% of keygen / sign / verify (finding MLDSA-7).
+fn _mldsa_shake_squeeze_blocks(st, out, nblocks, rate, fresh): i64 {
     var b = 0;
     while (b < nblocks) {
+        if (b > 0) {
+            _keccak_f1600(st);
+        } else {
+            if (fresh == 0) { _keccak_f1600(st); }
+        }
         var i = 0;
         while (i < rate) {
             store8(out + b * rate + i, load8(st + i));
             i = i + 1;
         }
-        _keccak_f1600(st);
         b = b + 1;
     }
     return 0;
@@ -166,7 +174,7 @@ fn mldsa_poly_uniform(a, seed, nonce): i64 {
     var buf[842];                   # 5 × 168 + 2 (carry-over bytes)
     _mldsa_shake_stream_init(&st, &ab, seed, MLDSA_SEEDBYTES, nonce, 168);
     # Initial 5-block squeeze — enough for 256 coeffs ~99% of the time.
-    _mldsa_shake_squeeze_blocks(&st, &buf, 5, 168);
+    _mldsa_shake_squeeze_blocks(&st, &buf, 5, 168, 1);
     var buflen = 5 * 168;
     var ctr = mldsa_rej_uniform(a, 256, &buf, buflen);
     # Fallback loop: carry over partial bytes, squeeze one more block.
@@ -178,7 +186,7 @@ fn mldsa_poly_uniform(a, seed, nonce): i64 {
             i = i + 1;
         }
         # Squeeze one block at offset `off`.
-        _mldsa_shake_squeeze_blocks(&st, &buf + off, 1, 168);
+        _mldsa_shake_squeeze_blocks(&st, &buf + off, 1, 168, 0);
         buflen = 168 + off;
         ctr = ctr + mldsa_rej_uniform(a + ctr * 8, 256 - ctr, &buf, buflen);
     }
@@ -201,10 +209,10 @@ fn mldsa_poly_uniform_eta(a, seed, nonce): i64 {
     _mldsa_shake_stream_init(&st, &ab, seed, MLDSA_CRHBYTES, nonce, 136);
     # η=4 needs ≈ 256·(16/9) ≈ 455 bytes on average. pq-crystals
     # squeezes 2 blocks then loops one block at a time; same here.
-    _mldsa_shake_squeeze_blocks(&st, &buf, 2, 136);
+    _mldsa_shake_squeeze_blocks(&st, &buf, 2, 136, 1);
     var ctr = mldsa_rej_eta(a, 256, &buf, 2 * 136);
     while (ctr < 256) {
-        _mldsa_shake_squeeze_blocks(&st, &buf, 1, 136);
+        _mldsa_shake_squeeze_blocks(&st, &buf, 1, 136, 0);
         ctr = ctr + mldsa_rej_eta(a + ctr * 8, 256 - ctr, &buf, 136);
     }
     _mldsa_wipe(&st, 200);
@@ -229,7 +237,7 @@ fn mldsa_poly_uniform_gamma1(a, seed, nonce): i64 {
     var ab[80];
     var buf[680];                   # 5 × 136
     _mldsa_shake_stream_init(&st, &ab, seed, MLDSA_CRHBYTES, nonce, 136);
-    _mldsa_shake_squeeze_blocks(&st, &buf, 5, 136);
+    _mldsa_shake_squeeze_blocks(&st, &buf, 5, 136, 1);
     _mldsa_polyz_unpack(a, &buf);
     _mldsa_wipe(&st, 200);
     _mldsa_wipe(&ab, 80);
@@ -255,7 +263,7 @@ fn mldsa_poly_challenge(c, seed): i64 {
     # than through the seed ‖ nonce stream wrapper.
     memset(&st, 0, 200);
     _keccak_absorb(&st, seed, MLDSA65_CTILDEBYTES, 136, 0x1F);
-    _mldsa_shake_squeeze_blocks(&st, &buf, 1, 136);
+    _mldsa_shake_squeeze_blocks(&st, &buf, 1, 136, 1);
 
     # Collect 64 sign bits from the first 8 bytes.
     var signs = 0;
@@ -281,7 +289,7 @@ fn mldsa_poly_challenge(c, seed): i64 {
         var accepted = 0;
         while (accepted == 0) {
             if (pos >= 136) {
-                _mldsa_shake_squeeze_blocks(&st, &buf, 1, 136);
+                _mldsa_shake_squeeze_blocks(&st, &buf, 1, 136, 0);
                 pos = 0;
             }
             b = load8(&buf + pos) & 0xFF;

@@ -29,6 +29,8 @@
 #      the first's table decode; every result must equal the serial NTT.
 #      Probabilistic: the unguarded init failed it in 33 of 35 x86_64 runs,
 #      so a pass is evidence, not proof — the CAS guard is also reviewed.
+#      Since 3.14.1 the table is static and the init is _sigil_once_*; see
+#      the note above kat_zr_reset for what the race can still expose.
 #   1. From an empty workspace pool, six threads keygen, sign, verify and
 #      reject at once; every result must equal the OpenSSL answer.
 #   2-3. The workspace keygen / sign used is poisoned beforehand and must
@@ -62,6 +64,7 @@ include "lib/thread.cyr"
 # Ed25519 stack (mldsa.cyr's hybrid verifier references it).
 include "lib/thread_local.cyr"
 include "tests/threads.cyr"
+include "tests/regdump.cyr"
 include "src/crypto_scratch.cyr"
 include "src/mul64.cyr"
 include "src/types.cyr"
@@ -320,12 +323,20 @@ fn kat_reap(ths, n, what) {
 # parks KAT_ZR_N workers on a spin barrier, and has worker k call mldsa_ntt
 # — whose first act is mldsa_ntt_init — k × step after the release. The
 # step sweeps 30%..120% of a measured decode, so the second arrival lands
-# inside the first caller's decode. That is what exposes an unguarded
-# check-then-set init: a late first caller re-points `_mldsa_zetas` at a
-# fresh table and has filled only its start when the earlier caller finishes
-# and runs its NTT on it. Released all at once, the callers re-point
-# together and every decode then fills the final table, so the unguarded
+# inside the first caller's decode. Through 3.14.0 that exposed an unguarded
+# check-then-set init: a late first caller re-pointed `_mldsa_zetas` at a
+# fresh `alloc`'d table and had filled only its start when the earlier caller
+# finished and ran its NTT on it. Released all at once, the callers re-pointed
+# together and every decode then filled the final table, so the unguarded
 # init passed that version of this check 10 times out of 10.
+# Since 3.14.1 (finding MLDSA-10) the table is a static module array built
+# through _sigil_once_*: two builders would write the same values into the
+# same table, which no result can show. What the race still exposes is a
+# caller that runs its NTT before the build is published: the reset zeroes
+# the table and unpublishes `_mldsa_zetas`, so such a caller faults on the
+# null table (a claim loser that returned without waiting: SIGSEGV in the
+# first trials, 3.14.1). A caller that lagged the builder through its decode
+# would only ever read entries already written, so zeroing alone missed it.
 
 var KAT_ZR_N = 2;
 var KAT_ZR_TRIALS = 40;
@@ -379,8 +390,11 @@ fn _kat_zeta_cal(arg): i64 {
     return 0;
 }
 
-# Put the lazy zetas init back to "not built" (test-only; no caller running).
+# Put the lazy zetas init back to "not built": table zeroed, pointer unpublished (test-only;
+# no caller running).
 fn kat_zr_reset() {
+    memset(&_mldsa_zetas_tab, 0, 2048);
+    _mldsa_zetas = 0;
     atomic_store(&_mldsa_ntt_inited, 0);
     atomic_fence();
     return 0;
@@ -492,8 +506,8 @@ fn kat_count_needle(hay, haylen, needle, nlen) {
 # array over the driver's dead frame, so its bytes are whatever the driver
 # left. Needles: the first 16 B of the secret seed (ab holds seed ‖ nonce)
 # and the first 16 B of each of the first 10 SHAKE-256(seed ‖ nonce) blocks
-# (buf holds the squeezed blocks; st, after the eager final permute, holds
-# the next one). The plant control below proves the probe really sees the
+# (buf holds the squeezed blocks; st, since the squeeze permutes lazily
+# (3.14.1), holds the last of them). The plant control below proves the probe really sees the
 # dead frame. The probe depends on stack layout, so it can miss residue on
 # a layout it does not cover, but it cannot report residue that is not there.
 
@@ -558,6 +572,193 @@ fn kat_wipe_len(i) {
     if (i == 6) { return 16; }
     if (i == 7) { return 200; }
     return 203;
+}
+
+# ---- dead stack below mldsa65_sign / mldsa65_keypair_from_seed (MLDSA-3) ----
+# The workspace and the sampler arrays are wiped, but the callees' SCALAR spills are not: before
+# 3.14.1, _mldsa_polyz_unpack's c0 / c1 left γ1 − y of the accepted attempt's last mask pair
+# (poly 4, coefficients 254 / 255) below the caller of mldsa65_sign. z is public, so each such
+# value is one exact coefficient of c·s1. Both entry points now burn the dead stack of their call
+# tree (_mldsa_burn_stack). Each check below paints KAT_DZ_SCAN bytes under its own frame, marks
+# what was already there, makes the call, spills the registers (tests/regdump.cyr) and copies the
+# region to the heap before anything else runs in it; the copy is what the checks read.
+#   - the accepted attempt's mask: no 8-byte word equals y or γ1 − y for any of its 1280
+#     coefficients with |value| > 4096 (the attempt is the κ whose y is within β of z);
+#   - nothing the call wrote survives in [1024, _MLDSA_BURN), the band its burn must clear (the
+#     frames of the entry point itself and the burn sit above 1024), nor past it: in
+#     [_MLDSA_BURN, 16384) or below the burn's 16 KB pad and its slots
+#     ([17408, KAT_DZ_SCAN)) — a call tree that outgrows the burn is caught there. (The
+#     zeroed band starts a little below the reference, so it reaches past _MLDSA_BURN.)
+# A control runs the ExpandMask driver unburned and must find its mask, so a layout in which
+# the probe sees nothing fails instead of passing.
+
+var KAT_DZ_SCAN = 65536;
+var _kdz_map = 0;       # KAT_DZ_SCAN / 8 marks: the word held something before the call
+var _kdz_snap = 0;      # KAT_DZ_SCAN bytes: offset i - 8 holds the word at ref - i
+var _kdz_lo = 0;        # dirty words in [1024, _MLDSA_BURN) after the last _kdz_after_* call
+var _kdz_hi = 0;        # dirty words past the burn (see _kdz_bands)
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion). Returns 0.
+fn _kdz_paint(lv) {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _kdz_paint(lv - 1); }
+    return 0;
+}
+
+# Marks the words below ref (a local of the caller) that already hold neither fill nor zero.
+fn _kdz_base(ref) {
+    var i = 8;
+    while (i <= KAT_DZ_SCAN) {
+        var v = load64(ref - i);
+        var b = 0;
+        if (v != 0x5a5a5a5a5a5a5a5a) { if (v != 0) { b = 1; } }
+        store8(_kdz_map + i / 8 - 1, b);
+        i = i + 8;
+    }
+    return 0;
+}
+
+# Copies the KAT_DZ_SCAN bytes below ref into _kdz_snap. Returns 0.
+fn _kdz_copy(ref) {
+    var i = 8;
+    while (i <= KAT_DZ_SCAN) {
+        store64(_kdz_snap + i - 8, load64(ref - i));
+        i = i + 8;
+    }
+    return 0;
+}
+
+# Words of the copy in [lo, hi) below ref that the call wrote: neither fill nor zero, not
+# marked before the call, and not equal to their own address (the PE prologue's stack probe).
+fn _kdz_dirty(ref, lo, hi) {
+    var c = 0;
+    var i = lo + 8;
+    while (i <= hi) {
+        var v = load64(_kdz_snap + i - 8);
+        var hit = 1;
+        if (v == 0x5a5a5a5a5a5a5a5a) { hit = 0; }
+        if (v == 0) { hit = 0; }
+        if (v == ref - i) { hit = 0; }
+        if (load8(_kdz_map + i / 8 - 1) != 0) { hit = 0; }
+        c = c + hit;
+        i = i + 8;
+    }
+    return c;
+}
+
+# The burn zeroes the top _MLDSA_BURN bytes of a 16 KB pad; its own slots sit just below the pad.
+fn _kdz_bands(ref) {
+    _kdz_lo = _kdz_dirty(ref, 1024, _MLDSA_BURN);
+    _kdz_hi = _kdz_dirty(ref, _MLDSA_BURN, 16384) + _kdz_dirty(ref, 16384 + 1024, KAT_DZ_SCAN);
+    return 0;
+}
+
+fn _kdz_after_sign(sig, msg, mlen, sk) {
+    var ref[8];
+    _kdz_paint(KAT_DZ_SCAN / 16384);
+    _kdz_base(&ref);
+    mldsa65_sign(sig, msg, mlen, sk);
+    regdump_spill();
+    _kdz_copy(&ref);
+    _kdz_bands(&ref);
+    return 0;
+}
+
+fn _kdz_after_keygen(seed, pk, sk) {
+    var ref[8];
+    _kdz_paint(KAT_DZ_SCAN / 16384);
+    _kdz_base(&ref);
+    mldsa65_keypair_from_seed(seed, pk, sk);
+    regdump_spill();
+    _kdz_copy(&ref);
+    _kdz_bands(&ref);
+    return 0;
+}
+
+# Control: one ExpandMask poly, called directly (no burn above it).
+fn _kdz_after_gamma1(y, rhopp, nonce) {
+    var ref[8];
+    _kdz_paint(KAT_DZ_SCAN / 16384);
+    _kdz_base(&ref);
+    mldsa_poly_uniform_gamma1(y, rhopp, nonce);
+    regdump_spill();
+    _kdz_copy(&ref);
+    return 0;
+}
+
+# Words of the copy equal to v.
+fn _kdz_count(v) {
+    var c = 0;
+    var i = 0;
+    while (i < KAT_DZ_SCAN) {
+        if (load64(_kdz_snap + i) == v) { c = c + 1; }
+        i = i + 8;
+    }
+    return c;
+}
+
+# Words of the copy equal to y or γ1 − y for a coefficient y of the L mask polys at ys whose
+# value is not small (|value| > 4096: small integers are everywhere in a stack).
+fn _kdz_mask_hits(ys) {
+    var hits = 0;
+    var i = 0;
+    while (i < MLDSA65_L * 256) {
+        var y = load64(ys + i * 8);
+        var raw = MLDSA65_GAMMA1 - y;
+        if (y > 4096) { hits = hits + _kdz_count(y); }
+        if (y < 0 - 4096) { hits = hits + _kdz_count(y); }
+        if (raw > 4096) { hits = hits + _kdz_count(raw); }
+        i = i + 1;
+    }
+    return hits;
+}
+
+# ρ'' of a deterministic signature of msg[mlen] under sk (FIPS 204 Alg. 7, rnd = 0^32), into rpp.
+fn _kdz_rhopp(rpp, sk, msg, mlen) {
+    var rho = alloc(32);
+    var key = alloc(32);
+    var tr = alloc(64);
+    var t0 = alloc(MLDSA65_K * 2048);
+    var s1 = alloc(MLDSA65_L * 2048);
+    var s2 = alloc(MLDSA65_K * 2048);
+    var inb = alloc(66 + KAT_MSGCAP);
+    var mu = alloc(64);
+    mldsa_unpack_sk(rho, key, tr, t0, s1, s2, sk);
+    memcpy(inb, tr, 64);
+    store8(inb + 64, 0);
+    store8(inb + 65, 0);
+    memcpy(inb + 66, msg, mlen);
+    shake256(inb, 66 + mlen, mu, 64);
+    memcpy(inb, key, 32);
+    memset(inb + 32, 0, 32);
+    memcpy(inb + 64, mu, 64);
+    shake256(inb, 128, rpp, 64);
+    return 0;
+}
+
+# The accepted attempt's mask y (L polys, into ys) of signature sig: the κ = 0, L, 2L, ... whose
+# y is within β of the signature's z in every coefficient (z − y = c·s1). Returns κ, or -1.
+fn _kdz_final_mask(ys, sig, rpp) {
+    var c = alloc(MLDSA65_CTILDEBYTES);
+    var z = alloc(MLDSA65_L * 2048);
+    var h = alloc(MLDSA65_K * 2048);
+    if (mldsa_unpack_sig(c, z, h, sig) != 0) { return 0 - 1; }
+    var kappa = 0;
+    while (kappa < 100 * MLDSA65_L) {
+        mldsa_polyvecl_uniform_gamma1(ys, rpp, kappa);
+        var ok = 1;
+        var i = 0;
+        while (i < MLDSA65_L * 256) {
+            var d = load64(z + i * 8) - load64(ys + i * 8);
+            if (d > MLDSA65_BETA) { ok = 0; }
+            if (d < 0 - MLDSA65_BETA) { ok = 0; }
+            i = i + 1;
+        }
+        if (ok == 1) { return kappa; }
+        kappa = kappa + MLDSA65_L;
+    }
+    return 0 - 1;
 }
 
 fn main() {
@@ -827,6 +1028,56 @@ fn main() {
     assert_eq(kat_pool_sum(), ftok, "full pool: a surplus workspace is freed, not parked");
     memcpy(&_mldsa_ws_pool, saved, _MLDSA_WS_POOL_SLOTS * 8);
     assert_eq(kat_pool_sum(), s0, "pool restored");
+
+    # ============================================================
+    # 7. Dead stack below sign / keygen (MLDSA-3): the burn.
+    # ============================================================
+    test_group("mldsa65 sign / keygen leave no secret in the dead stack below them");
+    _kdz_map = alloc(KAT_DZ_SCAN / 8);
+    _kdz_snap = alloc(KAT_DZ_SCAN);
+    var dz_rpp = alloc(64);
+    var dz_ys = alloc(MLDSA65_L * 2048);
+    var dz_sig = alloc(MLDSA65_SIG_BYTES);
+    # Control first: an unburned ExpandMask poly leaves its own mask in the probe's view.
+    var cks = load64(_kv_key + 1 * 8);
+    _kdz_rhopp(dz_rpp, _kv_sk + cks * MLDSA65_SK_BYTES, _kv_msg + 1 * KAT_MSGCAP,
+      load64(_kv_len + 1 * 8));
+    _kdz_after_gamma1(dz_ys, dz_rpp, 0);
+    var ctl = 0;
+    var ci = 0;
+    while (ci < 256) {
+        var cy = load64(dz_ys + ci * 8);
+        if (MLDSA65_GAMMA1 - cy > 4096) { ctl = ctl + _kdz_count(MLDSA65_GAMMA1 - cy); }
+        ci = ci + 1;
+    }
+    assert(ctl > 0, "control: an unburned ExpandMask call leaves gamma1 - y in the probe's view");
+    var dz_mask = 0;
+    var dz_lo = 0;
+    var dz_hi = 0;
+    var dz_kappa_bad = 0;
+    v = 0;
+    while (v < KAT_NV) {
+        var dks = load64(_kv_key + v * 8);
+        var dsk = _kv_sk + dks * MLDSA65_SK_BYTES;
+        var dmsg = _kv_msg + v * KAT_MSGCAP;
+        var dlen = load64(_kv_len + v * 8);
+        _kdz_after_sign(dz_sig, dmsg, dlen, dsk);
+        dz_lo = dz_lo + _kdz_lo;
+        dz_hi = dz_hi + _kdz_hi;
+        _kdz_rhopp(dz_rpp, dsk, dmsg, dlen);
+        if (_kdz_final_mask(dz_ys, dz_sig, dz_rpp) < 0) { dz_kappa_bad = dz_kappa_bad + 1; }
+        dz_mask = dz_mask + _kdz_mask_hits(dz_ys);
+        v = v + 1;
+    }
+    assert_eq(dz_kappa_bad, 0, "each of the 6 signatures' accepted mask found (z - y within beta)");
+    assert_eq(dz_mask, 0, "sign: no word of the accepted mask y (or gamma1 - y) in 64 KB of dead stack");
+    assert_eq(dz_lo, 0, "sign: nothing it wrote survives in [1 KB, _MLDSA_BURN) (the burn)");
+    assert_eq(dz_hi, 0, "sign: nothing it wrote survives past the burn (call tree < burn)");
+    _kdz_after_keygen(_kv_seed, pk, sk);
+    assert_eq(_kdz_lo, 0, "keygen: nothing it wrote survives in [1 KB, _MLDSA_BURN) (the burn)");
+    assert_eq(_kdz_hi, 0, "keygen: nothing it wrote survives past the burn (call tree < burn)");
+    assert_eq(kat_diff(pk, _kv_pk, MLDSA65_PK_BYTES) + kat_diff(sk, _kv_sk, MLDSA65_SK_BYTES), 0,
+      "the burning keygen still matches OpenSSL");
 
     return assert_summary();
 }

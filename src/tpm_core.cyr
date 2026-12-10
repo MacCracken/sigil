@@ -1,15 +1,20 @@
-# tpm.cyr — TPM 2.0 integration
+# tpm_core.cyr — TPM 2.0 integration
 # Ported from rust-old/src/tpm.rs
 #
 # Measured boot verification, sealed secrets, PCR reading, and random
 # bytes via the TPM 2.0 device. Shells out to tpm2-tools commands
-# (tpm2_pcrread, tpm2_pcrextend, tpm2_create, tpm2_load, tpm2_unseal,
-# tpm2_getrandom).
+# (tpm2_pcrread, tpm2_pcrextend, tpm2_createprimary, tpm2_createpolicy,
+# tpm2_create, tpm2_load, tpm2_unseal, tpm2_getrandom).
 #
 # Requires: lib/syscalls.cyr, lib/io.cyr, lib/process.cyr, lib/string.cyr, lib/vec.cyr,
 #           lib/alloc.cyr, lib/fmt.cyr, src/error.cyr
+#
+# 3.14.1 (2026-12-10 deep audit TPM-1 .. TPM-6): every allocation is checked and a refusal is a
+# packed ENOMEM Err (or 0 from a plain-value fn), never a store through address 0; the parsers
+# are pure functions (`_tpm_parse_pcrread`, `_tpm_hex_decode_exact`) and the tool-driving flows
+# take the tool directory as a parameter (`_tpm_*_in`), so all of it is tested without a TPM —
+# tests/tcyr/tpm_hardening.tcyr drives the flows against /bin/sh stand-ins for the tools.
 
-#define LINUX
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
@@ -71,9 +76,10 @@ fn tpm_bank_hex_len(bank): i64 {
 #derive(accessors)
 struct tpm_pcr_value { index; bank; value; }
 
-# New PCR-value record (index + bank + digest).
+# New PCR-value record (index + bank + digest). 0 when the allocation is refused.
 fn tpm_pcr_value_new(index, bank, value): i64 {
     var v = alloc(24);
+    if (v == 0) { return 0; }
     tpm_pcr_value_set_index(v, index);
     tpm_pcr_value_set_bank(v, bank);
     tpm_pcr_value_set_value(v, value);
@@ -81,19 +87,39 @@ fn tpm_pcr_value_new(index, bank, value): i64 {
 }
 
 # ================================================================
-# SealedSecret struct — 2 fields * 8 = 16 bytes.
+# SealedSecret struct — 3 fields * 8 = 24 bytes.
 # Field names match the 1.0 getter names (`context`/`pcr_sel`)
 # rather than the constructor arg names (`context_path`/`pcr_selection`).
+#
+# `dir` (3.14.1): the private directory tpm_seal sealed into, holding sealed.pub and
+# sealed.priv; `context` then names the same directory. 0 for a handle made by
+# tpm_sealed_new around a caller's own object context (a context file or a persistent
+# handle), which tpm_unseal hands to tpm2_unseal -c as before.
 # ================================================================
 
 #derive(accessors)
-struct tpm_sealed { context; pcr_sel; }
+struct tpm_sealed { context; pcr_sel; dir; }
 
-# New sealed-object handle (context path + PCR selection).
+# New sealed-object handle around a caller's own object context (a tpm2 context file or a
+# persistent handle) + PCR selection; tpm_unseal passes it to tpm2_unseal -c. 0 when the
+# allocation is refused.
 fn tpm_sealed_new(context_path, pcr_selection): i64 {
-    var s = alloc(16);
+    var s = alloc(24);
+    if (s == 0) { return 0; }
     tpm_sealed_set_context(s, context_path);
     tpm_sealed_set_pcr_sel(s, pcr_selection);
+    tpm_sealed_set_dir(s, 0);
+    return s;
+}
+
+# Internal: the handle tpm_seal returns — the seal directory `dir` (sealed.pub + sealed.priv)
+# and the PCR selection it is bound to. 0 when the allocation is refused.
+fn _tpm_sealed_new_dir(dir, pcr_selection): i64 {
+    var s = alloc(24);
+    if (s == 0) { return 0; }
+    tpm_sealed_set_context(s, dir);
+    tpm_sealed_set_pcr_sel(s, pcr_selection);
+    tpm_sealed_set_dir(s, dir);
     return s;
 }
 
@@ -111,8 +137,9 @@ fn tpm_sealed_new(context_path, pcr_selection): i64 {
 #     wait, bad firmware state) blocked the caller FOREVER. kybernet calls this
 #     at phase 6c, before its reactor exists, with all signals blocked;
 #   * a missing or failing tool came back as `Ok(0)`, and the PCR parser below
-#     then ZERO-FILLS every PCR it cannot find — an attestation pass derived
-#     from a tool that never ran.
+#     then zero-filled every PCR it could not find — an attestation pass derived
+#     from a tool that never ran. (The zero-fill itself is gone since 3.14.1: a
+#     PCR missing from the output is an Err.)
 #
 # `timeout_ms <= 0` takes the default rather than meaning "forever"; callers
 # that know their own budget (kybernet passes the remaining `max_boot_ms`
@@ -132,6 +159,65 @@ fn tpm_run_checked(args): i64 {
     return agnosys_run_checked(args, "tpm2 tool command failed");
 }
 
+# Internal: the Err every refused allocation in this module returns — packed, so building it
+# allocates nothing (a heap Err would need the allocation that was just refused).
+fn _tpm_err_nomem(): i64 {
+    return sigil_err_syscall_failed_nr(ENOMEM);
+}
+
+# Internal: "<a><b>" as a fresh C string, or 0 when the allocation is refused.
+fn _tpm_cat(a, b): i64 {
+    var al = strlen(a);
+    var bl = strlen(b);
+    var p = alloc(al + bl + 1);
+    if (p == 0) { return 0; }
+    memcpy(p, a, al);
+    memcpy(p + al, b, bl);
+    store8(p + al + bl, 0);
+    return p;
+}
+
+# Internal: "<dir>/<name>" as a fresh C string, or 0 when the allocation is refused.
+fn _tpm_path_join(dir, name): i64 {
+    var dl = strlen(dir);
+    var nl = strlen(name);
+    var p = alloc(dl + 1 + nl + 1);
+    if (p == 0) { return 0; }
+    memcpy(p, dir, dl);
+    store8(p + dl, 47);  # '/'
+    memcpy(p + dl + 1, name, nl);
+    store8(p + dl + 1 + nl, 0);
+    return p;
+}
+
+# Internal: a fresh, unpredictable directory name "<parent>/sigil-<tag>-<16 hex>" (8 bytes from
+# the entropy boundary). The caller creates it with ONE xmkdir at 0700, which fails if the name
+# exists, so another local user can neither predict it nor plant anything there first. Returns
+# the C string, or 0 when the entropy draw or the allocation fails. TPM-4.
+fn _tpm_private_dir_name(parent, tag): i64 {
+    var rb[8];
+    if (_sigil_random_fill(&rb, 8) != 0) { return 0; }
+    var pl = strlen(parent);
+    var tl = strlen(tag);
+    var p = alloc(pl + 7 + tl + 1 + 16 + 1);
+    if (p == 0) { return 0; }
+    memcpy(p, parent, pl);
+    memcpy(p + pl, "/sigil-", 7);
+    memcpy(p + pl + 7, tag, tl);
+    store8(p + pl + 7 + tl, 45);  # '-'
+    var hx = "0123456789abcdef";
+    var o = pl + 8 + tl;
+    var i = 0;
+    while (i < 8) {
+        var b = load8(&rb + i);
+        store8(p + o + i * 2, load8(hx + ((b >> 4) & 15)));
+        store8(p + o + i * 2 + 1, load8(hx + (b & 15)));
+        i = i + 1;
+    }
+    store8(p + o + 16, 0);
+    return p;
+}
+
 # ================================================================
 # Build PCR selection string: "sha256:0,1,7"
 # bank: TpmPcrBank constant
@@ -139,14 +225,38 @@ fn tpm_run_checked(args): i64 {
 # Returns heap-allocated null-terminated string.
 # ================================================================
 
-# Build a tpm2 PCR-selection string for a bank + index list.
+# Internal: 1 when `idx` is a PCR index (0-23), else 0. TPM-2.
+fn _tpm_pcr_index_ok(idx): bool {
+    if (idx < 0) { return false; }
+    if (idx > TPM_PCR_MAX) { return false; }
+    return true;
+}
+
+# Internal: 1 when `indices` holds at least one PCR index and every one is 0-23, else 0.
+fn _tpm_pcr_indices_ok(indices): bool {
+    var count = vec_len(indices);
+    if (count == 0) { return false; }
+    var i = 0;
+    while (i < count) {
+        if (_tpm_pcr_index_ok(vec_get(indices, i)) == 0) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# Build a tpm2 PCR-selection string ("sha256:0,7") for a bank + a vec of PCR indices. Returns
+# the heap C string, or 0 when `indices` is empty, holds an index outside 0-23, or the
+# allocation is refused. (Through 3.14.0 the buffer assumed every index was 0-99 and nothing
+# checked: [100,200,300] or any negative index wrote past the block. TPM-2.)
 fn tpm_pcr_selection(bank, indices): i64 {
+    if (_tpm_pcr_indices_ok(indices) == 0) { return 0; }
     var bank_str = tpm_bank_str(bank);
     var blen = strlen(bank_str);
     var count = vec_len(indices);
 
-    # Estimate buffer size: bank + ":" + comma-separated indices
+    # Exact for validated indices: each is at most 2 digits plus a comma.
     var buf = alloc(blen + 1 + count * 3 + 1);
+    if (buf == 0) { return 0; }
     var pos = 0;
 
     memcpy(buf + pos, bank_str, blen);
@@ -205,11 +315,18 @@ fn tpm_read_pcr(bank, indices): i64 {
 # Read the named PCRs from `bank` under a wall-clock bound on the tpm2-tools
 # invocation. `indices` is a vec of PCR index i64s (0-23); `timeout_ms <= 0`
 # takes the default bound rather than waiting forever. Returns
-# Ok(vec of tpm_pcr_value ptrs) or Err — including when the tool timed out,
-# could not be run, or exited non-zero, none of which are reported as a
-# successful read. Prefer this over `tpm_read_pcr` in a long-lived or
-# pre-reactor caller that owns a time budget.
+# Ok(vec of tpm_pcr_value ptrs, each value a lower-case hex digest of the bank's length)
+# or Err — including when the tool timed out, could not be run, or exited non-zero, and
+# (3.14.1) when a requested PCR is missing from the tool's output or its value is not a
+# digest of the bank's length: none of these is reported as a successful read. Prefer this
+# over `tpm_read_pcr` in a long-lived or pre-reactor caller that owns a time budget.
 fn tpm_read_pcr_timeout(bank, indices, timeout_ms): i64 {
+    return _tpm_read_pcr_in("/usr/bin/", bank, indices, timeout_ms);
+}
+
+# Internal: tpm_read_pcr_timeout with the tool taken from `tool_dir` ("/usr/bin/" in
+# production; a test's stand-in directory in tests/tcyr/tpm_hardening.tcyr).
+fn _tpm_read_pcr_in(tool_dir, bank, indices, timeout_ms): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("TPM PCR read (no tpm2-tools path on windows)");
     }
@@ -217,106 +334,164 @@ fn tpm_read_pcr_timeout(bank, indices, timeout_ms): i64 {
     if (count == 0) {
         return sigil_err_invalid_argument("Must specify at least one PCR index");
     }
-
-    # Validate indices
-    var vi = 0;
-    while (vi < count) {
-        var idx = vec_get(indices, vi);
-        if (idx > TPM_PCR_MAX) {
-            return sigil_err_invalid_argument("PCR index out of range (0-23)");
-        }
-        vi = vi + 1;
+    # Both bounds: a negative index passed the old `> 23` check and overran the selection
+    # buffer (TPM-2).
+    if (_tpm_pcr_indices_ok(indices) == 0) {
+        return sigil_err_invalid_argument("PCR index out of range (0-23)");
     }
 
     var selection = tpm_pcr_selection(bank, indices);
-
+    if (selection == 0) { return _tpm_err_nomem(); }
+    var tool = _tpm_cat(tool_dir, "tpm2_pcrread");
+    if (tool == 0) { return _tpm_err_nomem(); }
     var args = vec_new();
-    vec_push(args, "/usr/bin/tpm2_pcrread");
+    if (args == 0) { return _tpm_err_nomem(); }
+    vec_push(args, tool);
     vec_push(args, selection);
 
-    var outbuf = alloc(4096);
-    memset(outbuf, 0, 4096);
-    var cap_res_tag, cap_res = tpm_run_capture_timeout(args, outbuf, 4095, timeout_ms);
+    # Per-call stack buffer (inside the frame budget): 24 sha512 PCRs are ~3.4 KB of output.
+    var outbuf[4096];
+    var cap_res_tag, cap_res = tpm_run_capture_timeout(args, &outbuf, 4095, timeout_ms);
     if (is_err_result(cap_res_tag) == 1) { return Err(cap_res); }
+    return _tpm_parse_pcrread(&outbuf, cap_res, bank, indices);
+}
 
-    store8(outbuf + cap_res, 0);
+# Internal: offset of the first byte at or after `p` that is not a space or tab (bounded by `end`).
+fn _tpm_skip_blank(buf, p, end): i64 {
+    var q = p;
+    while (q < end && (load8(buf + q) == 32 || load8(buf + q) == 9)) { q = q + 1; }
+    return q;
+}
 
-    # Parse output — YAML-like:
-    #   sha256:
-    #     0 : 0xABCDEF...
-    #     7 : 0x123456...
-    var values = vec_new();
-    var outlen = strlen(outbuf);
-    var default_hex_len = tpm_bank_hex_len(bank);
+# Internal: 1 when byte `c` is an ASCII decimal digit.
+fn _tpm_is_digit(c): bool {
+    if (c < 48) { return false; }
+    if (c > 57) { return false; }
+    return true;
+}
 
+# Internal: parse `tpm2_pcrread <bank>:<indices>` stdout — out[0..outlen) — into a vec of
+# tpm_pcr_value ptrs, one per entry of `indices` (each 0-23), in that order. Pure: no tool, no
+# TPM. One pass over the text.
+#
+# The listing is YAML: a bank header line `<bank>:` (tpm2-tools 4+/5 indent it by two spaces),
+# then one line per PCR, `<index> : 0x<HEX>` (`%-2d: 0x`, so a two-digit index has no space
+# before the colon). Only lines under the header naming `bank` are read. Every requested PCR
+# must appear exactly once there, and its value must be exactly tpm_bank_hex_len(bank) hex
+# digits (an optional 0x/0X prefix; trailing blanks and a CR are ignored); the value is stored
+# lower-cased. Anything else is an Err. Through 3.14.0 a PCR the parser did not find was
+# reported as an all-zero digest, which an all-zero baseline then "verified" (TPM-3).
+fn _tpm_parse_pcrread(out, outlen, bank, indices): i64 {
+    var count = vec_len(indices);
+    if (count == 0) {
+        return sigil_err_invalid_argument("Must specify at least one PCR index");
+    }
+    # Per PCR 0-23: requested?, how many lines named it (capped at 2), where its value is.
+    var want[24];
+    var hits[24];
+    var vs[192];
+    var ve[192];
+    memset(&want, 0, 24);
+    memset(&hits, 0, 24);
     var pi = 0;
     while (pi < count) {
-        var target_idx = vec_get(indices, pi);
+        var t = vec_get(indices, pi);
+        if (_tpm_pcr_index_ok(t) == 0) {
+            return sigil_err_invalid_argument("PCR index out of range (0-23)");
+        }
+        store8(&want + t, 1);
+        pi = pi + 1;
+    }
+    var bname = tpm_bank_str(bank);
+    var bnlen = strlen(bname);
+    var want_len = tpm_bank_hex_len(bank);
 
-        var idx_buf[24];
-        var idx_len = fmt_int_buf(target_idx, &idx_buf);
-
-        var found = 0;
-        var hex_value = 0;
-        var spos = 0;
-
-        while (spos < outlen && found == 0) {
-            var lstart = spos;
-            while (lstart < outlen &&
-              (load8(outbuf + lstart) == 32 ||
-                load8(outbuf + lstart) == 9)) {
-                lstart = lstart + 1;
-            }
-
-            if (lstart + idx_len <= outlen && memeq(outbuf + lstart, &idx_buf, idx_len) == 1) {
-                var after = lstart + idx_len;
-                if (after < outlen && (load8(outbuf + after) == 58 ||
-                    (load8(outbuf + after) == 32 &&
-                      after + 1 < outlen &&
-                      load8(outbuf + after + 1) == 58))) {
-                    while (after < outlen && load8(outbuf + after) != 58) {
-                        after = after + 1;
+    var in_bank = 0;
+    var spos = 0;
+    while (spos < outlen) {
+        var lend = spos;
+        while (lend < outlen && load8(out + lend) != 10) { lend = lend + 1; }
+        var ls = _tpm_skip_blank(out, spos, lend);
+        var le = lend;
+        while (le > ls && (load8(out + le - 1) == 32 || load8(out + le - 1) == 9 ||
+            load8(out + le - 1) == 13)) {
+            le = le - 1;
+        }
+        if (ls < le) {
+            if (_tpm_is_digit(load8(out + ls)) == 1) {
+                if (in_bank == 1) {
+                    var p = ls;
+                    var idx = 0;
+                    var nd = 0;
+                    while (p < le && _tpm_is_digit(load8(out + p)) == 1) {
+                        if (nd < 3) { idx = idx * 10 + (load8(out + p) - 48); }
+                        nd = nd + 1;
+                        p = p + 1;
                     }
-                    after = after + 1;
-                    while (after < outlen &&
-                      (load8(outbuf + after) == 32 ||
-                        load8(outbuf + after) == 9)) {
-                        after = after + 1;
+                    if (nd <= 2 && idx <= TPM_PCR_MAX && load8(&want + idx) == 1) {
+                        p = _tpm_skip_blank(out, p, le);
+                        if (p >= le || load8(out + p) != 58) {
+                            return sigil_err_unknown("malformed tpm2_pcrread line");
+                        }
+                        p = _tpm_skip_blank(out, p + 1, le);
+                        if (p + 1 < le && load8(out + p) == 48 &&
+                          (load8(out + p + 1) == 120 || load8(out + p + 1) == 88)) {
+                            p = p + 2;
+                        }
+                        if (load8(&hits + idx) == 0) {
+                            store64(&vs + idx * 8, p);
+                            store64(&ve + idx * 8, le);
+                            store8(&hits + idx, 1);
+                        } else {
+                            store8(&hits + idx, 2);
+                        }
                     }
-                    if (after + 1 < outlen &&
-                      load8(outbuf + after) == 48 &&
-                      load8(outbuf + after + 1) == 120) {
-                        after = after + 2;
-                    }
-                    var hstart = after;
-                    while (after < outlen &&
-                      load8(outbuf + after) != 10 &&
-                      load8(outbuf + after) != 0 &&
-                      load8(outbuf + after) != 32) {
-                        after = after + 1;
-                    }
-                    var hlen = after - hstart;
-                    hex_value = alloc(hlen + 1);
-                    memcpy(hex_value, outbuf + hstart, hlen);
-                    store8(hex_value + hlen, 0);
-                    found = 1;
+                }
+            } else {
+                # A header line: this bank's section starts at exactly "<bank>:" and ends at the
+                # next header.
+                in_bank = 0;
+                if (le - ls == bnlen + 1 && load8(out + le - 1) == 58 &&
+                  memeq(out + ls, bname, bnlen) == 1) {
+                    in_bank = 1;
                 }
             }
+        }
+        spos = lend + 1;
+    }
 
-            while (spos < outlen && load8(outbuf + spos) != 10) {
-                spos = spos + 1;
+    var values = vec_new();
+    if (values == 0) { return _tpm_err_nomem(); }
+    pi = 0;
+    while (pi < count) {
+        var target = vec_get(indices, pi);
+        var h = load8(&hits + target);
+        if (h == 0) {
+            return sigil_err_unknown("PCR missing from tpm2_pcrread output");
+        }
+        if (h > 1) {
+            return sigil_err_unknown("PCR listed more than once in tpm2_pcrread output");
+        }
+        var vstart = load64(&vs + target * 8);
+        if (load64(&ve + target * 8) - vstart != want_len) {
+            return sigil_err_unknown("PCR value is not a digest of the bank's length");
+        }
+        var hex_value = alloc(want_len + 1);
+        if (hex_value == 0) { return _tpm_err_nomem(); }
+        var k = 0;
+        while (k < want_len) {
+            var ch = load8(out + vstart + k);
+            if (agnosys_is_hex_char(ch) == 0) {
+                return sigil_err_unknown("PCR value is not hex");
             }
-            if (spos < outlen) { spos = spos + 1; }
+            if (ch >= 65 && ch <= 70) { ch = ch + 32; }  # A-F -> a-f
+            store8(hex_value + k, ch);
+            k = k + 1;
         }
-
-        # Default: zeros if not found
-        if (found == 0) {
-            hex_value = alloc(default_hex_len + 1);
-            memset(hex_value, 48, default_hex_len);  # '0' = 48
-            store8(hex_value + default_hex_len, 0);
-        }
-
-        vec_push(values, tpm_pcr_value_new(target_idx, bank, hex_value));
+        store8(hex_value + want_len, 0);
+        var pv = tpm_pcr_value_new(target, bank, hex_value);
+        if (pv == 0) { return _tpm_err_nomem(); }
+        if (vec_push_a(default_alloc(), values, pv) < 0) { return _tpm_err_nomem(); }
         pi = pi + 1;
     }
 
@@ -336,7 +511,8 @@ fn tpm_extend_pcr(bank, index, hash): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("TPM PCR extend (no tpm2-tools path on windows)");
     }
-    if (index > TPM_PCR_MAX) {
+    # Both bounds (TPM-2): a negative index passed `> 23` and became an argv starting with '-'.
+    if (_tpm_pcr_index_ok(index) == 0) {
         return sigil_err_invalid_argument("PCR index out of range (0-23)");
     }
     if (strlen(hash) == 0) {
@@ -361,6 +537,7 @@ fn tpm_extend_pcr(bank, index, hash): i64 {
     var ilen = fmt_int_buf(index, &ibuf);
 
     var argbuf = alloc(ilen + 1 + bslen + 1 + hlen + 1);
+    if (argbuf == 0) { return _tpm_err_nomem(); }
     var pos = 0;
     memcpy(argbuf + pos, &ibuf, ilen); pos = pos + ilen;
     store8(argbuf + pos, 58); pos = pos + 1;  # ':'
@@ -370,6 +547,7 @@ fn tpm_extend_pcr(bank, index, hash): i64 {
     store8(argbuf + pos, 0);
 
     var args = vec_new();
+    if (args == 0) { return _tpm_err_nomem(); }
     vec_push(args, "/usr/bin/tpm2_pcrextend");
     vec_push(args, argbuf);
 
@@ -384,18 +562,149 @@ fn tpm_extend_pcr(bank, index, hash): i64 {
 # data_len: length of data
 # output_dir: directory for output files
 # Returns Ok(sealed_secret_ptr) or Err.
+#
+# ⛔ 3.14.1 — THE FLOW THROUGH 3.14.0 COULD NEVER SEAL (TPM-1). It passed the PCR selection
+# string ("sha256:0,7") as tpm2_create's -L, which takes a policy FILE (or a hex digest), so
+# the tool tried to open a CWD-relative file of that name — and it named the OWNER HIERARCHY as
+# tpm2_create's and tpm2_load's parent, where TPM2_Create / TPM2_Load need a loaded storage key.
+# It also used four fixed names in output_dir, so two seals aliased and concurrent seals could
+# stage, seal or remove each other's plaintext (TPM-4). The flow now, under a NEW 0700
+# directory per call (`<output_dir>/sigil-seal-<16 hex>`, one mkdir that fails if the name
+# exists), is clevis's:
+#
+#   tpm2_createprimary -C o -g sha256 -G ecc -c <d>/primary.ctx
+#   tpm2_createpolicy --policy-pcr -g sha256 -l <sel> -L <d>/pcr.policy
+#   tpm2_create -C <d>/primary.ctx -g sha256 -a fixedtpm|fixedparent|noda|adminwithpolicy
+#               -L <d>/pcr.policy -i <d>/seal_input.bin -u <d>/sealed.pub -r <d>/sealed.priv
+#
+# The attributes carry no `userwithauth`, so only the PCR policy can authorize the object. Only
+# sealed.pub and sealed.priv are kept (the TPM-wrapped object, not the plaintext). Unseal
+# recreates the primary — deterministic from the owner seed and the template — loads the
+# object and runs `tpm2_unseal -p pcr:<sel>`, so a seal survives a reboot, where the old saved
+# transient context (sealed.ctx) did not survive a TPM Reset.
 # ================================================================
 
-# Internal: overwrite the first `len` bytes of the staged plaintext at `path` with zeros,
-# flush, then unlink it. Best effort: an unlinked file's blocks keep their contents until
-# reused, so on a disk-backed output_dir the sealed secret used to survive the unlink
-# (3.13.1). On a copy-on-write filesystem (btrfs, ZFS) the old blocks can survive even an
-# in-place overwrite — use a tmpfs output_dir. O_NOFOLLOW: never writes through a symlink.
-fn _tpm_shred_unlink(path, len): i64 {
-    var fd = file_open(path, O_WRONLY | O_NOFOLLOW, 0);
-    if (fd >= 0) {
-        var z[4096];
-        memset(&z, 0, 4096);
+# Internal: tpm2_createprimary argv — an ECC primary storage key under the owner hierarchy,
+# saved to `ctx`. Unseal runs the same argv, so the same primary comes back. 0 on refusal.
+fn _tpm_createprimary_args(tool, ctx): i64 {
+    var a = vec_new();
+    if (a == 0) { return 0; }
+    vec_push(a, tool);
+    vec_push(a, "-C");
+    vec_push(a, "o");
+    vec_push(a, "-g");
+    vec_push(a, "sha256");
+    vec_push(a, "-G");
+    vec_push(a, "ecc");
+    vec_push(a, "-c");
+    vec_push(a, ctx);
+    return a;
+}
+
+# Internal: tpm2_createpolicy argv — the PolicyPCR digest of the CURRENT values of the PCRs in
+# selection `sel`, written to the file `policy`. 0 on refusal.
+fn _tpm_createpolicy_args(tool, sel, policy): i64 {
+    var a = vec_new();
+    if (a == 0) { return 0; }
+    vec_push(a, tool);
+    vec_push(a, "--policy-pcr");
+    vec_push(a, "-g");
+    vec_push(a, "sha256");
+    vec_push(a, "-l");
+    vec_push(a, sel);
+    vec_push(a, "-L");
+    vec_push(a, policy);
+    return a;
+}
+
+# Internal: tpm2_create argv — seal the file `input` under the primary `primary` (a context
+# FILE) with the policy FILE `policy`, writing `pubf` / `privf`. 0 on refusal.
+fn _tpm_create_args(tool, primary, policy, input, pubf, privf): i64 {
+    var a = vec_new();
+    if (a == 0) { return 0; }
+    vec_push(a, tool);
+    vec_push(a, "-C");
+    vec_push(a, primary);
+    vec_push(a, "-g");
+    vec_push(a, "sha256");
+    vec_push(a, "-a");
+    vec_push(a, "fixedtpm|fixedparent|noda|adminwithpolicy");
+    vec_push(a, "-L");
+    vec_push(a, policy);
+    vec_push(a, "-i");
+    vec_push(a, input);
+    vec_push(a, "-u");
+    vec_push(a, pubf);
+    vec_push(a, "-r");
+    vec_push(a, privf);
+    return a;
+}
+
+# Internal: tpm2_load argv — load `pubf` / `privf` under the primary context `primary`, saving
+# the loaded object's context to `obj`. 0 on refusal.
+fn _tpm_load_args(tool, primary, pubf, privf, obj): i64 {
+    var a = vec_new();
+    if (a == 0) { return 0; }
+    vec_push(a, tool);
+    vec_push(a, "-C");
+    vec_push(a, primary);
+    vec_push(a, "-u");
+    vec_push(a, pubf);
+    vec_push(a, "-r");
+    vec_push(a, privf);
+    vec_push(a, "-c");
+    vec_push(a, obj);
+    return a;
+}
+
+# Internal: tpm2_unseal argv — unseal the object context `obj` authorized by `auth`
+# ("pcr:<selection>": a PolicyPCR session over the current PCR values). 0 on refusal.
+fn _tpm_unseal_args(tool, obj, auth): i64 {
+    var a = vec_new();
+    if (a == 0) { return 0; }
+    vec_push(a, tool);
+    vec_push(a, "-c");
+    vec_push(a, obj);
+    vec_push(a, "-p");
+    vec_push(a, auth);
+    return a;
+}
+
+# Internal: create the staging file `path` (O_EXCL | O_NOFOLLOW, 0600 — inside a directory this
+# call just created) and write data[len] to it in full. Returns the still-open fd (the caller
+# shreds through it: _tpm_shred_fd_unlink), or a negative errno; a failed or short write has
+# already shredded and removed the partial file. O_CLOEXEC on Linux and Darwin: the fd stays
+# open while tpm2_create runs, and without it tpm2_create, and any child another thread
+# forks meanwhile, inherited a write fd to the plaintext. agnos and Windows define no
+# O_CLOEXEC and never get here: tpm_seal refuses first on Windows, and on agnos the tool runs
+# before this one are refused (no fork/execve there).
+fn _tpm_stage_input(path, data, len): i64 {
+    var flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+    #ifdef CYRIUS_TARGET_LINUX
+    flags = flags | O_CLOEXEC;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    flags = flags | O_CLOEXEC;
+    #endif
+    var fd = file_open(path, flags, 384);  # 0600
+    if (fd < 0) { return fd; }
+    var w = agnosys_write_all(fd, data, len);
+    if (w < 0) {
+        _tpm_shred_fd_unlink(fd, path, len);
+        return w;
+    }
+    return fd;
+}
+
+# Internal: overwrite the first `len` bytes of the staged plaintext with zeros THROUGH THE FD
+# that created it (never by re-opening the path), flush, close, then unlink it. Best effort: an
+# unlinked file's blocks keep their contents until reused, so on a disk-backed output_dir the
+# sealed secret used to survive the unlink (3.13.1). On a copy-on-write filesystem (btrfs, ZFS)
+# the old blocks can survive even an in-place overwrite — use a tmpfs output_dir.
+fn _tpm_shred_fd_unlink(fd, path, len): i64 {
+    var z[4096];
+    memset(&z, 0, 4096);
+    if (xlseek(fd, 0, 0) == 0) {
         var off = 0;
         while (off < len) {
             var n = len - off;
@@ -404,121 +713,129 @@ fn _tpm_shred_unlink(path, len): i64 {
             off = off + n;
         }
         xfsync(fd);
-        file_close(fd);
     }
+    file_close(fd);
     xunlink(path);
     return 0;
 }
 
-# Seal data to the current PCR state; writes the sealed object. Returns Result. Refused on
-# Windows before the plaintext is staged: tpm2_create cannot run there, so the secret would
-# reach the disk for nothing.
+# Internal: remove a seal directory's files (each a path C string, or 0 when it was never
+# built) and then the directory itself. Returns xrmdir's answer.
+fn _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf): i64 {
+    if (primary != 0) { xunlink(primary); }
+    if (policy != 0) { xunlink(policy); }
+    if (input != 0) { xunlink(input); }
+    if (pubf != 0) { xunlink(pubf); }
+    if (privf != 0) { xunlink(privf); }
+    return xrmdir(d);
+}
+
+# Seal data[data_len] to the current values of the PCRs in `pcr_indices` (a vec of 0-23, at
+# least one) in `bank`. Returns Ok(sealed handle) or Err. Each call works in a NEW private
+# directory `<output_dir>/sigil-seal-<16 hex>` (mode 0700) and leaves only the TPM-wrapped
+# object there (sealed.pub, sealed.priv); the handle names that directory, so seals never share
+# files. The plaintext is staged there 0600 for tpm2_create alone, then overwritten with zeros
+# and removed, on every path. `output_dir` must belong to the caller and stay writable by it:
+# tpm_unseal creates its transient contexts in a subdirectory of the seal directory. On a
+# copy-on-write filesystem use a tmpfs `output_dir` (see _tpm_shred_fd_unlink). Refused on
+# Windows before the plaintext is staged: tpm2_create cannot run there.
 fn tpm_seal(bank, pcr_indices, data_ptr, data_len, output_dir): i64 {
+    return _tpm_seal_in("/usr/bin/", bank, pcr_indices, data_ptr, data_len, output_dir);
+}
+
+# Internal: tpm_seal with the tools taken from `tool_dir` ("/usr/bin/" in production).
+fn _tpm_seal_in(tool_dir, bank, pcr_indices, data_ptr, data_len, output_dir): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("TPM seal (no tpm2-tools path on windows)");
     }
-    if (data_len == 0) {
+    if (data_len <= 0) {
         return sigil_err_invalid_argument("Cannot seal empty data");
     }
     if (data_len > TPM_SEAL_MAX_BYTES) {
         return sigil_err_invalid_argument("Sealed data too large (max 2048 bytes)");
     }
+    if (vec_len(pcr_indices) == 0) {
+        return sigil_err_invalid_argument("Must specify at least one PCR index");
+    }
+    if (_tpm_pcr_indices_ok(pcr_indices) == 0) {
+        return sigil_err_invalid_argument("PCR index out of range (0-23)");
+    }
+    var pcr_sel = tpm_pcr_selection(bank, pcr_indices);
+    if (pcr_sel == 0) { return _tpm_err_nomem(); }
 
     var acc = sys_access(output_dir, 0);
     if (acc < 0) {
         return sigil_err_invalid_argument("Output directory not found");
     }
 
-    var pcr_sel = tpm_pcr_selection(bank, pcr_indices);
-    var dir_len = strlen(output_dir);
-
-    # Write data to temp file: <output_dir>/seal_input.bin
-    var input_file = alloc(dir_len + 16);
-    memcpy(input_file, output_dir, dir_len);
-    memcpy(input_file + dir_len, "/seal_input.bin", 15);
-    store8(input_file + dir_len + 15, 0);
-
-    # ⛔ 3.13.0 — this file holds the PLAINTEXT being sealed, so it gets the LUKS
-    # keyfile's audit-F-3 treatment. It used O_WRONLY|O_CREAT|O_TRUNC with no
-    # O_EXCL / O_NOFOLLOW, so a symlink planted at <output_dir>/seal_input.bin was
-    # FOLLOWED: the target was truncated and overwritten with the secret. Now any
-    # stale entry is removed first (unlink removes a symlink, it does not follow
-    # it), and the create is O_EXCL|O_NOFOLLOW at 0600, so a symlink re-planted in
-    # between fails the create instead of redirecting the data.
-    # No `defer` (cyrius 6.6.x skips it on a Result return — the old
-    # `defer { sys_close(ifd); }` leaked the fd on every call); every exit closes
-    # explicitly. A failed or SHORT write removes the partial file rather than
-    # leaving plaintext behind or sealing a truncated payload.
-    xunlink(input_file);
-    var ifd = file_open(input_file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 384);  # 0600
-    if (ifd < 0) {
-        return sigil_err_syscall_failed(0 - ifd, "failed to create seal input (O_EXCL|O_NOFOLLOW)");
-    }
-    var wret = agnosys_write_all(ifd, data_ptr, data_len);
-    var cret = file_close(ifd);
-    if (wret < 0) {
-        _tpm_shred_unlink(input_file, data_len);
-        return sigil_err_syscall_failed(0 - wret, "write failed");
-    }
-    if (cret < 0) {
-        _tpm_shred_unlink(input_file, data_len);
-        return sigil_err_syscall_failed(0 - cret, "close of seal input failed");
+    var d = _tpm_private_dir_name(output_dir, "seal");
+    if (d == 0) { return _tpm_err_nomem(); }
+    var mk = xmkdir(d, 448);  # 0700; fails if the name exists
+    if (mk != 0) {
+        return sigil_err_syscall_failed(0 - mk, "cannot create the private seal directory");
     }
 
-    # Build output file paths
-    var ctx_file = alloc(dir_len + 12);
-    memcpy(ctx_file, output_dir, dir_len);
-    memcpy(ctx_file + dir_len, "/sealed.ctx", 11);
-    store8(ctx_file + dir_len + 11, 0);
+    var primary = _tpm_path_join(d, "primary.ctx");
+    var policy = _tpm_path_join(d, "pcr.policy");
+    var input = _tpm_path_join(d, "seal_input.bin");
+    var pubf = _tpm_path_join(d, "sealed.pub");
+    var privf = _tpm_path_join(d, "sealed.priv");
+    if (primary == 0 || policy == 0 || input == 0 || pubf == 0 || privf == 0) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
+        return _tpm_err_nomem();
+    }
+    var t_cp = _tpm_cat(tool_dir, "tpm2_createprimary");
+    var t_pol = _tpm_cat(tool_dir, "tpm2_createpolicy");
+    var t_cr = _tpm_cat(tool_dir, "tpm2_create");
+    var cp_args = 0;
+    var pol_args = 0;
+    var cr_args = 0;
+    if (t_cp != 0 && t_pol != 0 && t_cr != 0) {
+        cp_args = _tpm_createprimary_args(t_cp, primary);
+        pol_args = _tpm_createpolicy_args(t_pol, pcr_sel, policy);
+        cr_args = _tpm_create_args(t_cr, primary, policy, input, pubf, privf);
+    }
+    if (cp_args == 0 || pol_args == 0 || cr_args == 0) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
+        return _tpm_err_nomem();
+    }
 
-    var pub_file = alloc(dir_len + 12);
-    memcpy(pub_file, output_dir, dir_len);
-    memcpy(pub_file + dir_len, "/sealed.pub", 11);
-    store8(pub_file + dir_len + 11, 0);
+    var cp_tag, cp_res = tpm_run_checked(cp_args);
+    if (is_err_result(cp_tag) == 1) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
+        return Err(cp_res);
+    }
+    var pol_tag, pol_res = tpm_run_checked(pol_args);
+    if (is_err_result(pol_tag) == 1) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
+        return Err(pol_res);
+    }
 
-    var priv_file = alloc(dir_len + 13);
-    memcpy(priv_file, output_dir, dir_len);
-    memcpy(priv_file + dir_len, "/sealed.priv", 12);
-    store8(priv_file + dir_len + 12, 0);
-
-    # tpm2_create -C owner -i <input> -u <pub> -r <priv> -L <pcr_sel>
-    var cr_args = vec_new();
-    vec_push(cr_args, "/usr/bin/tpm2_create");
-    vec_push(cr_args, "-C");
-    vec_push(cr_args, "owner");
-    vec_push(cr_args, "-i");
-    vec_push(cr_args, input_file);
-    vec_push(cr_args, "-u");
-    vec_push(cr_args, pub_file);
-    vec_push(cr_args, "-r");
-    vec_push(cr_args, priv_file);
-    vec_push(cr_args, "-L");
-    vec_push(cr_args, pcr_sel);
-
-    var cr_res_tag, cr_res = tpm_run_checked(cr_args);
-    if (is_err_result(cr_res_tag) == 1) {
-        _tpm_shred_unlink(input_file, data_len);
+    # Staged last, so the plaintext is on disk only while tpm2_create runs. The fd stays open
+    # across it (close-on-exec: tpm2_create reads the file by name and does not inherit it) so
+    # the shred goes through the descriptor that wrote it. No `defer` (cyrius 6.6.x skips it on
+    # a Result return); every exit shreds explicitly.
+    var fd = _tpm_stage_input(input, data_ptr, data_len);
+    if (fd < 0) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
+        return sigil_err_syscall_failed(0 - fd, "failed to stage the seal input (O_EXCL|O_NOFOLLOW)");
+    }
+    var cr_tag, cr_res = tpm_run_checked(cr_args);
+    _tpm_shred_fd_unlink(fd, input, data_len);
+    if (is_err_result(cr_tag) == 1) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
         return Err(cr_res);
     }
 
-    # tpm2_load -C owner -u <pub> -r <priv> -c <ctx>
-    var ld_args = vec_new();
-    vec_push(ld_args, "/usr/bin/tpm2_load");
-    vec_push(ld_args, "-C");
-    vec_push(ld_args, "owner");
-    vec_push(ld_args, "-u");
-    vec_push(ld_args, pub_file);
-    vec_push(ld_args, "-r");
-    vec_push(ld_args, priv_file);
-    vec_push(ld_args, "-c");
-    vec_push(ld_args, ctx_file);
-
-    var ld_res_tag, ld_res = tpm_run_checked(ld_args);
-    _tpm_shred_unlink(input_file, data_len);
-
-    if (is_err_result(ld_res_tag) == 1) { return Err(ld_res); }
-
-    return Ok(tpm_sealed_new(ctx_file, pcr_sel));
+    # The primary's saved context and the policy digest are not needed to unseal.
+    xunlink(primary);
+    xunlink(policy);
+    var h = _tpm_sealed_new_dir(d, pcr_sel);
+    if (h == 0) {
+        _tpm_seal_dir_discard(d, primary, policy, input, pubf, privf);
+        return _tpm_err_nomem();
+    }
+    return Ok(h);
 }
 
 # ================================================================
@@ -529,34 +846,97 @@ fn tpm_seal(bank, pcr_indices, data_ptr, data_len, output_dir): i64 {
 # Returns Ok(bytes_read) or Err.
 # ================================================================
 
-# Unseal a sealed object into buf if PCRs still match. Returns Result(len).
+# Unseal a sealed object into buf[buflen] if the PCRs still match its policy. Returns
+# Ok(byte count) or Err; when a tool fails, buf[0..buflen) is zeroed. A tpm_seal handle is unsealed by
+# recreating the primary, loading sealed.pub / sealed.priv (transient contexts in a private
+# subdirectory of the seal directory, removed afterwards) and `tpm2_unseal -p pcr:<sel>`; a
+# tpm_sealed_new handle passes its context to `tpm2_unseal -c` as before.
 fn tpm_unseal(sealed, buf, buflen): i64 {
+    return _tpm_unseal_in("/usr/bin/", sealed, buf, buflen);
+}
+
+# Internal: tpm_unseal with the tools taken from `tool_dir` ("/usr/bin/" in production).
+fn _tpm_unseal_in(tool_dir, sealed, buf, buflen): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("TPM unseal (no tpm2-tools path on windows)");
     }
-    var ctx = tpm_sealed_context(sealed);
-    var pcr_sel = tpm_sealed_pcr_sel(sealed);
-
-    var acc = sys_access(ctx, 0);
-    if (acc < 0) {
-        return sigil_err_invalid_argument("Sealed context file not found");
+    if (sealed == 0) {
+        return sigil_err_invalid_argument("No sealed object");
     }
+    if (buflen <= 0) {
+        return sigil_err_invalid_argument("Empty output buffer");
+    }
+    var pcr_sel = tpm_sealed_pcr_sel(sealed);
+    if (pcr_sel == 0) {
+        return sigil_err_invalid_argument("Sealed object has no PCR selection");
+    }
+    var d = tpm_sealed_dir(sealed);
 
     # Build policy arg: "pcr:<selection>"
-    var psel_len = strlen(pcr_sel);
-    var parg = alloc(4 + psel_len + 1);
-    memcpy(parg, "pcr:", 4);
-    memcpy(parg + 4, pcr_sel, psel_len);
-    store8(parg + 4 + psel_len, 0);
+    var parg = _tpm_cat("pcr:", pcr_sel);
+    var t_un = _tpm_cat(tool_dir, "tpm2_unseal");
+    if (parg == 0 || t_un == 0) { return _tpm_err_nomem(); }
 
-    var args = vec_new();
-    vec_push(args, "/usr/bin/tpm2_unseal");
-    vec_push(args, "-c");
-    vec_push(args, ctx);
-    vec_push(args, "-p");
-    vec_push(args, parg);
+    if (d == 0) {
+        var ctx = tpm_sealed_context(sealed);
+        var acc = sys_access(ctx, 0);
+        if (acc < 0) {
+            return sigil_err_invalid_argument("Sealed context file not found");
+        }
+        var largs = _tpm_unseal_args(t_un, ctx, parg);
+        if (largs == 0) { return _tpm_err_nomem(); }
+        var l_tag, l_res = tpm_run_capture(largs, buf, buflen);
+        if (is_err_result(l_tag) == 1) {
+            memset(buf, 0, buflen);
+            return Err(l_res);
+        }
+        return Ok(l_res);
+    }
 
-    return tpm_run_capture(args, buf, buflen);
+    var u = _tpm_private_dir_name(d, "unseal");
+    if (u == 0) { return _tpm_err_nomem(); }
+    var mk = xmkdir(u, 448);  # 0700; fails if the name exists
+    if (mk != 0) {
+        return sigil_err_syscall_failed(0 - mk, "cannot create the private unseal directory");
+    }
+    var primary = _tpm_path_join(u, "primary.ctx");
+    var obj = _tpm_path_join(u, "sealed.ctx");
+    var pubf = _tpm_path_join(d, "sealed.pub");
+    var privf = _tpm_path_join(d, "sealed.priv");
+    var t_cp = _tpm_cat(tool_dir, "tpm2_createprimary");
+    var t_ld = _tpm_cat(tool_dir, "tpm2_load");
+    var cp_args = 0;
+    var ld_args = 0;
+    var un_args = 0;
+    if (primary != 0 && obj != 0 && pubf != 0 && privf != 0 && t_cp != 0 && t_ld != 0) {
+        cp_args = _tpm_createprimary_args(t_cp, primary);
+        ld_args = _tpm_load_args(t_ld, primary, pubf, privf, obj);
+        un_args = _tpm_unseal_args(t_un, obj, parg);
+    }
+    if (cp_args == 0 || ld_args == 0 || un_args == 0) {
+        _tpm_seal_dir_discard(u, primary, obj, 0, 0, 0);
+        return _tpm_err_nomem();
+    }
+
+    var cp_tag, cp_res = tpm_run_checked(cp_args);
+    if (is_err_result(cp_tag) == 1) {
+        _tpm_seal_dir_discard(u, primary, obj, 0, 0, 0);
+        memset(buf, 0, buflen);
+        return Err(cp_res);
+    }
+    var ld_tag, ld_res = tpm_run_checked(ld_args);
+    if (is_err_result(ld_tag) == 1) {
+        _tpm_seal_dir_discard(u, primary, obj, 0, 0, 0);
+        memset(buf, 0, buflen);
+        return Err(ld_res);
+    }
+    var un_tag, un_res = tpm_run_capture(un_args, buf, buflen);
+    _tpm_seal_dir_discard(u, primary, obj, 0, 0, 0);
+    if (is_err_result(un_tag) == 1) {
+        memset(buf, 0, buflen);
+        return Err(un_res);
+    }
+    return Ok(un_res);
 }
 
 # ================================================================
@@ -566,12 +946,64 @@ fn tpm_unseal(sealed, buf, buflen): i64 {
 # Returns Ok(bytes_written) or Err.
 # ================================================================
 
-# Draw count random bytes from the TPM RNG into buf. Returns Result.
+# Internal: decode EXACTLY `count` bytes from hex[0..hexlen) into out. 0 on success; -1 when
+# hexlen != 2 * count or any character is not a hex digit, and out[0..count) is then zeroed.
+#
+# Branch-free and table-free per character (the digits are the TPM's random bytes, possibly key
+# material): a digit's value comes from masks, never from a comparison that selects a path or
+# an index that selects a memory address. For byte c: n = c ^ '0' is below 10 exactly for
+# '0'-'9'; a = (c & ~0x20) - 55 is 10-15 exactly for 'A'-'F' / 'a'-'f'; each range test is a
+# sign bit (bit 8 of a small difference), so the value is (n & -is_digit) | (a & -is_letter).
+# The one branch is on the verdict for the whole input. Through 3.14.0 a non-hex character
+# decoded as a 0 nibble and short output was returned as Ok(short). TPM-5.
+fn _tpm_hex_decode_exact(hex, hexlen, out, count): i64 {
+    if (count <= 0) { return 0 - 1; }
+    if (hexlen != count * 2) {
+        memset(out, 0, count);
+        return 0 - 1;
+    }
+    var bad = 0;
+    var i = 0;
+    while (i < count) {
+        var ch = load8(hex + i * 2) & 255;
+        var hn = ch ^ 48;
+        var hnm = ((hn - 10) >> 8) & 1;
+        var ha = (ch & 223) - 55;
+        var ham = (((ha - 10) ^ (ha - 16)) >> 8) & 1;
+        var cl = load8(hex + i * 2 + 1) & 255;
+        var ln = cl ^ 48;
+        var lnm = ((ln - 10) >> 8) & 1;
+        var la = (cl & 223) - 55;
+        var lam = (((la - 10) ^ (la - 16)) >> 8) & 1;
+        var hv = (hn & (0 - hnm)) | (ha & (0 - ham));
+        var lv = (ln & (0 - lnm)) | (la & (0 - lam));
+        bad = bad | (1 - (hnm | ham)) | (1 - (lnm | lam));
+        store8(out + i, ((hv & 15) << 4) | (lv & 15));
+        i = i + 1;
+    }
+    if (bad != 0) {
+        memset(out, 0, count);
+        return 0 - 1;
+    }
+    return 0;
+}
+
+# Draw `count` (1-4096) random bytes from the TPM RNG into buf, via tpm2_getrandom --hex.
+# Returns Ok(count) — exactly count, never fewer — or Err; on Err after the tool ran,
+# buf[0..count) is zeroed. The hex text lives in a per-call stack buffer wiped before every
+# return (through 3.14.0 it stayed in a never-freed bump block), and output that is not
+# exactly 2 * count hex digits is an Err. TPM-5. (tpm_random, the wrapper the rest of sigil
+# uses, draws from the kernel CSPRNG instead.)
 fn tpm_get_random(buf, count): i64 {
+    return _tpm_get_random_in("/usr/bin/", buf, count);
+}
+
+# Internal: tpm_get_random with the tool taken from `tool_dir` ("/usr/bin/" in production).
+fn _tpm_get_random_in(tool_dir, buf, count): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("TPM random (no tpm2-tools path on windows)");
     }
-    if (count == 0) {
+    if (count <= 0) {
         return sigil_err_invalid_argument("Cannot request 0 random bytes");
     }
     if (count > TPM_RANDOM_MAX_BYTES) {
@@ -579,51 +1011,40 @@ fn tpm_get_random(buf, count): i64 {
     }
 
     var cbuf[24];
-    var clen = fmt_int_buf(count, &cbuf);
+    memset(&cbuf, 0, 24);
+    fmt_int_buf(count, &cbuf);
 
+    var tool = _tpm_cat(tool_dir, "tpm2_getrandom");
+    if (tool == 0) { return _tpm_err_nomem(); }
     var args = vec_new();
-    vec_push(args, "/usr/bin/tpm2_getrandom");
+    if (args == 0) { return _tpm_err_nomem(); }
+    vec_push(args, tool);
     vec_push(args, "--hex");
     vec_push(args, &cbuf);
 
-    # Size to the actual hex output (count*2 chars + slop for a trailing
-    # newline) rather than a fixed 8200-byte buffer; the decode loop is
-    # bounded by hexlen, so the buffer needs no zeroing.
-    var hexcap = count * 2 + 8;
-    var hexbuf = alloc(hexcap);
-    var cap_res_tag, cap_res = tpm_run_capture(args, hexbuf, hexcap - 1);
-    if (is_err_result(cap_res_tag) == 1) { return Err(cap_res); }
+    # 2 * 4096 hex digits + room for a trailing newline. Per-call stack storage, inside the
+    # frame budget; not zero-initialised, and only the captured bytes are read.
+    var hexbuf[8200];
+    var cap_res_tag, cap_res = tpm_run_capture(args, &hexbuf, 8199);
+    if (is_err_result(cap_res_tag) == 1) {
+        memset(&hexbuf, 0, 8200);
+        memset(buf, 0, count);
+        return Err(cap_res);
+    }
 
     var hexlen = cap_res;
     # Trim trailing whitespace
-    while (hexlen > 0 && (load8(hexbuf + hexlen - 1) == 10 || load8(hexbuf + hexlen - 1) == 32)) {
+    while (hexlen > 0 && (load8(&hexbuf + hexlen - 1) == 10 || load8(&hexbuf + hexlen - 1) == 13 ||
+        load8(&hexbuf + hexlen - 1) == 32)) {
         hexlen = hexlen - 1;
     }
 
-    # Decode hex pairs into output buffer
-    var written = 0;
-    var hi = 0;
-    while (hi + 1 < hexlen && written < count) {
-        var h = load8(hexbuf + hi);
-        var l = load8(hexbuf + hi + 1);
-
-        # Convert hex chars to nibbles
-        var hv = 0;
-        if (h >= 48 && h <= 57) { hv = h - 48; }
-        elif (h >= 97 && h <= 102) { hv = h - 87; }
-        elif (h >= 65 && h <= 70) { hv = h - 55; }
-
-        var lv = 0;
-        if (l >= 48 && l <= 57) { lv = l - 48; }
-        elif (l >= 97 && l <= 102) { lv = l - 87; }
-        elif (l >= 65 && l <= 70) { lv = l - 55; }
-
-        store8(buf + written, (hv << 4) | lv);
-        written = written + 1;
-        hi = hi + 2;
+    var dr = _tpm_hex_decode_exact(&hexbuf, hexlen, buf, count);
+    memset(&hexbuf, 0, 8200);
+    if (dr != 0) {
+        return sigil_err_unknown("tpm2_getrandom output is not exactly count bytes of hex");
     }
-
-    return Ok(written);
+    return Ok(count);
 }
 
 # ================================================================
@@ -632,8 +1053,64 @@ fn tpm_get_random(buf, count): i64 {
 # Returns Ok(1) if all match, Ok(0) if mismatch.
 # ================================================================
 
-# Compare current PCRs against an expected measured-boot baseline. Returns Result.
+# Internal: 1 when C strings `a` and `b` are the same hex digest ignoring letter case (PCR
+# values are public measurements, so the early exit is fine); 0 otherwise or if either is 0.
+fn _tpm_hex_eq_ci(a, b): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    var la = strlen(a);
+    if (strlen(b) != la) { return 0; }
+    var i = 0;
+    while (i < la) {
+        var x = load8(a + i);
+        var y = load8(b + i);
+        if (x >= 65 && x <= 90) { x = x + 32; }
+        if (y >= 65 && y <= 90) { y = y + 32; }
+        if (x != y) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Internal: 1 when every entry of `expected` (tpm_pcr_value ptrs, read in the first entry's
+# bank) has a `current` entry of the same index and bank with the same digest, compared
+# case-insensitively (tpm2_pcrread prints upper case; a baseline may be either). 0 otherwise.
+fn _tpm_measured_boot_compare(expected, current): i64 {
+    var count = vec_len(expected);
+    if (count == 0) { return 0; }
+    var bank = tpm_pcr_value_bank(vec_get(expected, 0));
+    var cur_count = vec_len(current);
+    var ei = 0;
+    while (ei < count) {
+        var exp = vec_get(expected, ei);
+        var exp_idx = tpm_pcr_value_index(exp);
+        var found = 0;
+        var fi = 0;
+        while (fi < cur_count && found == 0) {
+            var cur = vec_get(current, fi);
+            if (tpm_pcr_value_index(cur) == exp_idx && tpm_pcr_value_bank(cur) == bank) {
+                if (_tpm_hex_eq_ci(tpm_pcr_value_value(exp), tpm_pcr_value_value(cur)) != 1) {
+                    return 0;  # Mismatch
+                }
+                found = 1;
+            }
+            fi = fi + 1;
+        }
+        if (found == 0) { return 0; }  # PCR not read
+        ei = ei + 1;
+    }
+    return 1;
+}
+
+# Compare current PCRs against an expected measured-boot baseline. Returns Ok(1) when every
+# expected digest matches (case-insensitively), Ok(0) on a mismatch, Err when the PCRs could
+# not be read — since 3.14.1 that includes a PCR missing from tpm2_pcrread's output, which
+# through 3.14.0 read as an all-zero digest and matched an all-zero baseline (TPM-3).
 fn tpm_verify_measured_boot(expected): i64 {
+    return _tpm_verify_measured_boot_in("/usr/bin/", expected);
+}
+
+# Internal: tpm_verify_measured_boot with tpm2_pcrread taken from `tool_dir`.
+fn _tpm_verify_measured_boot_in(tool_dir, expected): i64 {
     var count = vec_len(expected);
     if (count == 0) {
         return sigil_err_invalid_argument("Baseline has no expected PCR values");
@@ -645,47 +1122,18 @@ fn tpm_verify_measured_boot(expected): i64 {
 
     # Collect indices
     var indices = vec_new();
+    if (indices == 0) { return _tpm_err_nomem(); }
     var ci = 0;
     while (ci < count) {
         var entry = vec_get(expected, ci);
-        vec_push(indices, tpm_pcr_value_index(entry));
+        if (vec_push_a(default_alloc(), indices, tpm_pcr_value_index(entry)) < 0) {
+            return _tpm_err_nomem();
+        }
         ci = ci + 1;
     }
 
     # Read current PCR values
-    var read_res_tag, read_res = tpm_read_pcr(bank, indices);
+    var read_res_tag, read_res = _tpm_read_pcr_in(tool_dir, bank, indices, 0);
     if (is_err_result(read_res_tag) == 1) { return Err(read_res); }
-    var current = read_res;
-
-    # Compare each expected value against current
-    var ei = 0;
-    while (ei < count) {
-        var exp = vec_get(expected, ei);
-        var exp_idx = tpm_pcr_value_index(exp);
-        var exp_val = tpm_pcr_value_value(exp);
-
-        # Find matching current value
-        var cur_count = vec_len(current);
-        var found = 0;
-        var fi = 0;
-        while (fi < cur_count && found == 0) {
-            var cur = vec_get(current, fi);
-            if (tpm_pcr_value_index(cur) == exp_idx && tpm_pcr_value_bank(cur) == bank) {
-                var cur_val = tpm_pcr_value_value(cur);
-                if (streq(exp_val, cur_val) != 1) {
-                    return Ok(0);  # Mismatch
-                }
-                found = 1;
-            }
-            fi = fi + 1;
-        }
-
-        if (found == 0) {
-            return Ok(0);  # PCR not found
-        }
-
-        ei = ei + 1;
-    }
-
-    return Ok(1);
+    return Ok(_tpm_measured_boot_compare(expected, read_res));
 }

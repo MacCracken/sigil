@@ -1,0 +1,230 @@
+# secureboot_state.tcyr — Secure Boot state, EFI variable reads and the tool operands (3.14.1).
+#
+#   OSI-3   secureboot_detect_state said SB_ENABLED — sigil_sb_enforcing() == 1 — on a boot
+#           where shim's validation was switched off (`mokutil --disable-validation` sets the
+#           volatile MokSBStateRT to 1), a boot the kernel's own EFI stub calls DISABLED. The
+#           mokutil fallback said ENABLED for the same boot: it returned at the first "enabled"
+#           in "SecureBoot enabled\nSecureBoot validation is disabled in shim".
+#   OSI-13  secureboot_read_efi_variable made one 256-byte read and reported 256 as the size of
+#           any larger variable (this host's 10,620-byte dbx).
+#   OSI-14  every sigil_sb_state() / sigil_sb_enforcing() call left 272+ bytes of bump heap
+#           behind (two never-freed allocations per efivar read).
+#   SWEEP-10  a relative path that starts with '-' reached kmodsign / sign-file / mokutil as an
+#           OPTION (GNU getopt permutes).
+#
+# The decisions are exercised through their pure halves (_sb_state_from_efivars,
+# _sb_state_from_mokutil_text) because this host can neither plant efivarfs nor run shim.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/secureboot_core.cyr"
+include "src/secureboot.cyr"
+include "tests/scratch.cyr"
+
+# A 5-byte efivarfs image: attribute word `attrs`, payload byte `v`.
+fn efivar5(buf, attrs, v): i64 {
+    store32(buf, attrs);
+    store8(buf + 4, v);
+    return buf;
+}
+
+fn mok_state(text): i64 {
+    return _sb_state_from_mokutil_text(text, strlen(text));
+}
+
+# A file of `n` bytes: attribute word 7, then payload byte i = (i * 7 + 3) & 255.
+fn write_var(path, n): i64 {
+    var b = fl_alloc(n);
+    store32(b, 7);
+    var i = 4;
+    while (i < n) {
+        store8(b + i, ((i - 4) * 7 + 3) & 255);
+        i = i + 1;
+    }
+    var w = file_write_all(path, b, n);
+    fl_free(b);
+    return w;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("secureboot_state") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+
+    # ============================================================
+    # OSI-3: the efivarfs decision, MokSBStateRT included
+    # ============================================================
+    test_group("efivars: SecureBoot / SetupMode / MokSBStateRT");
+    var sb1[8];
+    var sb0[8];
+    var sm0[8];
+    var sm1[8];
+    var mok[8];
+    efivar5(&sb1, 6, 1);
+    efivar5(&sb0, 6, 0);
+    efivar5(&sm0, 6, 0);
+    efivar5(&sm1, 6, 1);
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm0, 5, &mok, 0), SB_ENABLED,
+      "SecureBoot=1, SetupMode=0, no MokSBStateRT: enabled");
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm0, 0 - 2, &mok, 0 - 2), SB_ENABLED,
+      "SetupMode and MokSBStateRT unreadable: enabled (as the kernel)");
+    efivar5(&mok, 6, 1);
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm0, 5, &mok, 5), SB_DISABLED,
+      "volatile MokSBStateRT = 1 (shim validation off): DISABLED, not enabled");
+    efivar5(&mok, 7, 1);
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm0, 5, &mok, 5), SB_ENABLED,
+      "a NON_VOLATILE MokSBStateRT is ignored, as the kernel ignores it");
+    efivar5(&mok, 6, 0);
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm0, 5, &mok, 5), SB_ENABLED,
+      "MokSBStateRT = 0: enabled");
+    efivar5(&mok, 6, 2);
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm0, 5, &mok, 5), SB_ENABLED,
+      "MokSBStateRT = 2: enabled (only 1 disables, as in the kernel)");
+    efivar5(&mok, 6, 1);
+    assert_eq(_sb_state_from_efivars(&sb1, 5, &sm1, 5, &mok, 5), SB_SETUP_MODE,
+      "SetupMode = 1: setup mode");
+    assert_eq(_sb_state_from_efivars(&sb0, 5, &sm0, 5, &mok, 5), SB_DISABLED,
+      "SecureBoot = 0: disabled");
+    assert_eq(_sb_state_from_efivars(&sb1, 4, &sm0, 5, &mok, 5), 0,
+      "a SecureBoot read under 5 bytes: undetermined (mokutil fallback)");
+    assert_eq(_sb_state_from_efivars(&sb1, 0 - 2, &sm0, 5, &mok, 5), 0,
+      "an unreadable SecureBoot: undetermined");
+    assert_eq(secureboot_is_enforcing(_sb_state_from_efivars(&sb1, 5, &sm0, 5, &mok, 5)), 0,
+      "and the shim-disabled boot is not enforcing");
+
+    # ============================================================
+    # OSI-3: the mokutil --sb-state fallback, line by line
+    # ============================================================
+    test_group("mokutil --sb-state text");
+    assert_eq(mok_state("SecureBoot enabled\n"), SB_ENABLED, "enabled");
+    assert_eq(mok_state("SecureBoot enabled\nSecureBoot validation is disabled in shim\n"),
+      SB_DISABLED, "enabled + validation disabled in shim: DISABLED");
+    assert_eq(mok_state("SecureBoot validation is disabled in shim\nSecureBoot enabled\n"),
+      SB_DISABLED, "in either order");
+    assert_eq(mok_state("SecureBoot disabled\n"), SB_DISABLED, "disabled");
+    assert_eq(mok_state("SecureBoot disabled\nPlatform is in Setup Mode\n"), SB_SETUP_MODE,
+      "setup mode (mokutil capitalises it)");
+    assert_eq(mok_state("SecureBoot enabled\r\n"), SB_ENABLED, "a CRLF line");
+    assert_eq(mok_state("SecureBoot enabled"), SB_ENABLED, "no final newline");
+    assert_eq(mok_state("xSecureBoot enabled\n"), SB_DISABLED, "not the exact line: not enabled");
+    assert_eq(mok_state("This system doesn't support Secure Boot\n"), SB_DISABLED, "unsupported");
+    assert_eq(mok_state("Cannot determine secure boot state.\n"), SB_DISABLED, "undetermined");
+    assert_eq(mok_state(""), SB_DISABLED, "no output");
+
+    # ============================================================
+    # OSI-13: a whole variable, not its first 256 bytes
+    # ============================================================
+    test_group("secureboot_read_efi_variable reads to end-of-file");
+    var p1000 = scratch_path("var1000");
+    assert_eq(write_var(p1000, 1000), 1000, "wrote a 1000-byte variable");
+    var r1t, r1 = secureboot_read_efi_variable(p1000);
+    assert_eq(is_err_result(r1t), 0, "a 1000-byte variable reads Ok");
+    if (is_err_result(r1t) == 0) {
+        assert_eq(secureboot_efi_var_size(r1), 1000, "its size is 1000, not 256");
+        assert_eq(secureboot_efi_var_payload_byte(r1, 0), 3, "payload byte 0");
+        assert_eq(secureboot_efi_var_payload_byte(r1, 995), (995 * 7 + 3) & 255,
+          "the LAST payload byte, past the old 256-byte cut");
+        assert_eq(secureboot_efi_var_payload_byte(r1, 996), 0 - 1, "one past the end is -1");
+        assert_eq(secureboot_efi_var_payload_byte(r1, 0 - 1), 0 - 1, "a negative index is -1");
+        assert_eq(secureboot_efi_var_payload_byte(r1, 9223372036854775807), 0 - 1,
+          "an index near 2^63 is -1 (no wrap past the check)");
+        assert_eq(secureboot_efi_var_free(r1), 0, "released");
+    }
+    var pmax = scratch_path("varmax");
+    assert_eq(write_var(pmax, 1048576), 1048576, "wrote a variable of exactly the 1 MiB cap");
+    var r2t, r2 = secureboot_read_efi_variable(pmax);
+    assert_eq(is_err_result(r2t), 0, "exactly the cap reads Ok");
+    if (is_err_result(r2t) == 0) {
+        assert_eq(secureboot_efi_var_size(r2), 1048576, "all of it");
+        secureboot_efi_var_free(r2);
+    }
+    var pbig = scratch_path("varbig");
+    assert_eq(write_var(pbig, 1048577), 1048577, "wrote a variable one byte over the cap");
+    var r3t, r3 = secureboot_read_efi_variable(pbig);
+    assert_eq(is_err_result(r3t), 1, "over the cap is Err, not a 1 MiB prefix");
+    assert_eq(_sb_efivar_size(p1000), 1000, "the listing's size helper: 1000");
+    assert(_sb_efivar_size(pbig) < 0, "and over the cap: an error, not a size");
+    var pshort = scratch_path("varshort");
+    file_write_all(pshort, "abc", 3);
+    var r4t, r4 = secureboot_read_efi_variable(pshort);
+    assert_eq(is_err_result(r4t), 1, "a 3-byte variable is Err (too short)");
+    var r5t, r5 = secureboot_read_efi_variable(scratch_path("absent"));
+    assert_eq(is_err_result(r5t), 1, "a missing variable is Err");
+    assert_eq(secureboot_efi_var_free(0), 0, "freeing a null record is a no-op");
+
+    # ============================================================
+    # OSI-14: polling the Secure Boot state allocates nothing
+    # ============================================================
+    test_group("sigil_sb_enforcing() leaves no heap behind");
+    # The efivarfs path must be the one taken: where /sys/firmware/efi exists but SecureBoot
+    # cannot be read, each call runs mokutil, whose capture helper allocates its argv.
+    var hb[8];
+    var efi_path_taken = 0;
+    if (file_exists("/sys/firmware/efi") == 0) { efi_path_taken = 1; }
+    if (_sb_efivar_head("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+        &hb, 5) >= 5) {
+        efi_path_taken = 1;
+    }
+    if (efi_path_taken == 1) {
+        var st0 = sigil_sb_state();
+        var used0 = alloc_used();
+        var i = 0;
+        var same = 1;
+        # 25 rounds, not thousands: an efivarfs read is a firmware GetVariable call, measured at
+        # about 36 ms on the development host. 50 queries leaked 13.6 KB before 3.14.1.
+        while (i < 25) {
+            if (sigil_sb_state() != st0) { same = 0; }
+            sigil_sb_enforcing();
+            i = i + 1;
+        }
+        assert_eq(alloc_used() - used0, 0, "50 state queries: zero bytes of bump heap");
+        assert_eq(same, 1, "and the same answer every time");
+    } else {
+        println("  SKIP: /sys/firmware/efi exists but SecureBoot is unreadable (mokutil path)");
+    }
+
+    # ============================================================
+    # SWEEP-10: no tool operand can be read as an option
+    # ============================================================
+    test_group("tool operands");
+    var o1 = _sb_operand("-d");
+    assert_eq(streq(o1, "./-d"), 1, "\"-d\" goes to the tool as \"./-d\"");
+    var o2 = _sb_operand("--help.der");
+    assert_eq(streq(o2, "./--help.der"), 1, "\"--help.der\" as \"./--help.der\"");
+    var abs = "/lib/modules/x.ko";
+    assert_eq(_sb_operand(abs), abs, "an absolute path is passed unchanged");
+    var rel = "mod.ko";
+    assert_eq(_sb_operand(rel), rel, "a relative path not starting with '-' is unchanged");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

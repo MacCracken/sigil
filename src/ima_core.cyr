@@ -5,7 +5,9 @@
 # querying, and file integrity verification via xattr.
 #
 # Requires: lib/syscalls.cyr, lib/io.cyr, lib/process.cyr, lib/string.cyr, lib/vec.cyr,
-#           lib/alloc.cyr, lib/fmt.cyr, src/error.cyr
+#           lib/alloc.cyr, lib/freelist.cyr, lib/fmt.cyr, src/error.cyr; and, for the binary
+#           measurement list and the xattr check (3.14.1), src/crypto_scratch.cyr and
+#           src/sha256.cyr — sigil's own SHA-256, which src/lib.cyr includes after this file.
 #
 # 3.13.0: no `defer` in this file. cyrius 6.6.0-6.6.6 skips a `defer` when the fn
 # returns a value-form Result, and every fn here does, so the three `defer { sys_close }`
@@ -56,7 +58,9 @@ enum ImaTarget {
 # String representations
 # ================================================================
 
-# Render an IMA action code as its policy keyword string.
+# Render an IMA action code as its policy keyword string, or 0 for a code that is not an
+# ImaAction. 3.14.1 (audit OSI-10): an unknown code rendered as "measure", so a bad
+# dont_measure / dont_appraise code silently became a different rule.
 fn ima_action_str(action): i64 {
     if (action == IMA_MEASURE) { return "measure"; }
     if (action == IMA_APPRAISE) { return "appraise"; }
@@ -64,10 +68,12 @@ fn ima_action_str(action): i64 {
     if (action == IMA_HASH) { return "hash"; }
     if (action == IMA_DONT_MEASURE) { return "dont_measure"; }
     if (action == IMA_DONT_APPRAISE) { return "dont_appraise"; }
-    return "measure";
+    return 0;
 }
 
-# Render an IMA target code as its policy keyword string.
+# Render an IMA target code as its policy keyword string, or 0 for a code that is not an
+# ImaTarget. 3.14.1 (audit OSI-10): an unknown code rendered as "FILE_CHECK", which WIDENED a
+# dont_measure rule meant for one hook to every file open.
 fn ima_target_str(target): i64 {
     if (target == IMA_FILE_CHECK) { return "FILE_CHECK"; }
     if (target == IMA_BPRM_CHECK) { return "BPRM_CHECK"; }
@@ -75,7 +81,7 @@ fn ima_target_str(target): i64 {
     if (target == IMA_MODULE_CHECK) { return "MODULE_CHECK"; }
     if (target == IMA_FIRMWARE_CHECK) { return "FIRMWARE_CHECK"; }
     if (target == IMA_POLICY_CHECK) { return "POLICY_CHECK"; }
-    return "FILE_CHECK";
+    return 0;
 }
 
 # ================================================================
@@ -95,8 +101,10 @@ struct ima_rule {
 }
 
 # New IMA policy rule pairing an action with a target.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn ima_rule_new(action, target): i64 {
     var r = alloc(56);
+    if (r == 0) { return 0; }
     ima_rule_set_action(r, action);
     ima_rule_set_target(r, target);
     ima_rule_set_uid(r, 0 - 1);
@@ -112,27 +120,64 @@ fn ima_rule_new(action, target): i64 {
 # ================================================================
 
 # Thin wrapper over the shared predicate (public API kept stable).
-fn ima_is_hex_char(ch): i64 {
+fn ima_is_hex_char(ch): bool {
     return agnosys_is_hex_char(ch);
 }
 
 # An obj_type byte: an SELinux type identifier is [A-Za-z0-9_.-]. Returns 1 or 0.
-fn _ima_is_obj_type_char(ch): i64 {
-    if (ch == 46) { return 1; }   # '.'
+fn _ima_is_obj_type_char(ch): bool {
+    if (ch == 46) { return true; }   # '.'
     return agnosys_is_name_char(ch);
 }
 
-enum ImaRuleLimits { IMA_OBJ_TYPE_MAX = 255; IMA_POLICY_LINE_CAP = 512; }
+# IMA_ID_MAX: the largest uid / fowner the kernel takes (a u32 that is not (uid_t)-1).
+enum ImaRuleLimits { IMA_OBJ_TYPE_MAX = 255; IMA_POLICY_LINE_CAP = 512; IMA_ID_MAX = 4294967294; }
 
-# Validate an IMA rule before it is rendered: fsuuid (32 hex), mask (allow-list) and, since
-# 3.13.0, obj_type (1..IMA_OBJ_TYPE_MAX bytes of [A-Za-z0-9_.-]). Returns Ok(0) or Err.
+# 1 if offset `i` of a 36-character UUID is one of its four dashes (8-4-4-4-12), else 0.
+fn _ima_uuid_dash_at(i): i64 {
+    if (i == 8 || i == 13 || i == 18 || i == 23) { return 1; }
+    return 0;
+}
+
+# 1 if `id` is a legal uid / fowner value for a rule: -1 (not set) or 0..IMA_ID_MAX.
+fn _ima_id_ok(id): bool {
+    if (id == 0 - 1) { return true; }
+    if (id >= 0 && id <= IMA_ID_MAX) { return true; }
+    return false;
+}
+
+# Validate an IMA rule before it is rendered: action and target (known codes), uid and
+# fowner (-1 = unset, else 0..IMA_ID_MAX), fsuuid (a UUID), mask (allow-list) and obj_type
+# (1..IMA_OBJ_TYPE_MAX bytes of [A-Za-z0-9_.-]). Returns Ok(0) or Err.
 #
 # ⛔ 3.13.0 (audit N1): obj_type was not validated at all. ima_rule_to_policy_line copies it
 # into a fixed IMA_POLICY_LINE_CAP-byte line, so a long obj_type overflowed that heap block,
 # and a newline in it ended the rule early and INJECTED the rest as extra kernel IMA policy
-# rules — "x\ndont_measure func=BPRM_CHECK" turns measurement off for every exec. With every
-# field validated, the longest renderable line is 407 bytes plus its NUL, inside the cap.
+# rules — "x\ndont_measure func=BPRM_CHECK" turns measurement off for every exec.
+# 3.14.1 (audit OSI-10): action, target, uid and fowner were not checked. An unknown action
+# or target rendered as "measure" / "FILE_CHECK", and a uid or fowner below -1 was silently
+# dropped from the line — both make a dont_measure / dont_appraise rule BROADER (fail open).
+# 3.14.1 (audit OSI-9): fsuuid accepted only 32 bare hex digits, a spelling the kernel's
+# uuid_parse refuses — so the kernel rejected the line and, with it, the WHOLE policy write.
+# It now takes the canonical 36-character 8-4-4-4-12 form, and still takes 32 hex digits,
+# which ima_rule_to_policy_line renders with the dashes inserted.
+# With every field validated, the longest renderable line is 391 bytes plus its NUL.
 fn ima_rule_validate(rule): i64 {
+    var action = ima_rule_action(rule);
+    if (action < IMA_MEASURE || action > IMA_DONT_APPRAISE) {
+        return sigil_err_invalid_argument("unknown IMA action code");
+    }
+    var target = ima_rule_target(rule);
+    if (target < IMA_FILE_CHECK || target > IMA_POLICY_CHECK) {
+        return sigil_err_invalid_argument("unknown IMA target (func=) code");
+    }
+    if (_ima_id_ok(ima_rule_uid(rule)) == 0) {
+        return sigil_err_invalid_argument("uid must be -1 (not set) or 0..4294967294");
+    }
+    if (_ima_id_ok(ima_rule_fowner(rule)) == 0) {
+        return sigil_err_invalid_argument("fowner must be -1 (not set) or 0..4294967294");
+    }
+
     # Validate fsuuid if set
     var fsuuid = ima_rule_fsuuid(rule);
     if (fsuuid != 0) {
@@ -140,12 +185,18 @@ fn ima_rule_validate(rule): i64 {
         if (ulen == 0) {
             return sigil_err_invalid_argument("fsuuid cannot be empty");
         }
-        if (ulen != 32) {
-            return sigil_err_invalid_argument("fsuuid must be 32 hex characters");
+        if (ulen != 36 && ulen != 32) {
+            return sigil_err_invalid_argument(
+              "fsuuid must be a UUID (8-4-4-4-12, 36 characters) or 32 hex characters");
         }
         var i = 0;
         while (i < ulen) {
-            if (ima_is_hex_char(load8(fsuuid + i)) == 0) {
+            var uc = load8(fsuuid + i);
+            if (ulen == 36 && _ima_uuid_dash_at(i) == 1) {
+                if (uc != 45) {   # '-'
+                    return sigil_err_invalid_argument("fsuuid dashes must sit at 8-4-4-4-12");
+                }
+            } elif (ima_is_hex_char(uc) == 0) {
                 return sigil_err_invalid_argument("fsuuid contains non-hex characters");
             }
             i = i + 1;
@@ -200,12 +251,17 @@ fn ima_rule_to_policy_line(rule): i64 {
 
     # Build string: "<action> func=<target> [uid=N] [fowner=N] [fsuuid=X] [obj_type=X] [mask=X]"
     # The rule was validated above, so every field is bounded: the longest possible line is
-    # 13 + 6 + 14 + 25 + 28 + 40 + 265 + 16 = 407 bytes + NUL, inside IMA_POLICY_LINE_CAP.
+    # 13 + 6 + 14 + 15 + 18 + 44 + 265 + 16 = 391 bytes + NUL, inside IMA_POLICY_LINE_CAP.
+    var act_str = ima_action_str(ima_rule_action(rule));
+    var tgt_str = ima_target_str(ima_rule_target(rule));
+    if (act_str == 0 || tgt_str == 0) {
+        return sigil_err_invalid_argument("unknown IMA action or target code");
+    }
     var buf = alloc(IMA_POLICY_LINE_CAP);
+    if (buf == 0) { return sigil_err_io(ENOMEM, "IMA policy line"); }
     var pos = 0;
 
     # Action
-    var act_str = ima_action_str(ima_rule_action(rule));
     var act_len = strlen(act_str);
     memcpy(buf + pos, act_str, act_len);
     pos = pos + act_len;
@@ -215,7 +271,6 @@ fn ima_rule_to_policy_line(rule): i64 {
     pos = pos + 6;
 
     # Target
-    var tgt_str = ima_target_str(ima_rule_target(rule));
     var tgt_len = strlen(tgt_str);
     memcpy(buf + pos, tgt_str, tgt_len);
     pos = pos + tgt_len;
@@ -242,14 +297,27 @@ fn ima_rule_to_policy_line(rule): i64 {
         pos = pos + flen;
     }
 
-    # Optional fsuuid
+    # Optional fsuuid, always in the canonical dashed form the kernel's uuid_parse takes
     var fsuuid = ima_rule_fsuuid(rule);
     if (fsuuid != 0) {
         memcpy(buf + pos, " fsuuid=", 8);
         pos = pos + 8;
         var fslen = strlen(fsuuid);
-        memcpy(buf + pos, fsuuid, fslen);
-        pos = pos + fslen;
+        if (fslen == 36) {
+            memcpy(buf + pos, fsuuid, 36);
+            pos = pos + 36;
+        } else {
+            var fi = 0;
+            while (fi < 32) {
+                if (fi == 8 || fi == 12 || fi == 16 || fi == 20) {
+                    store8(buf + pos, 45);   # '-'
+                    pos = pos + 1;
+                }
+                store8(buf + pos, load8(fsuuid + fi));
+                pos = pos + 1;
+                fi = fi + 1;
+            }
+        }
     }
 
     # Optional obj_type
@@ -301,12 +369,21 @@ fn ima_status_to_json(s, sb): i64 {
 }
 
 # New IMA status snapshot (subsystem active / measurement count / policy state).
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn ima_status_new(active, measurement_count, policy_loaded): i64 {
     var s = alloc(24);
+    if (s == 0) { return 0; }
     ima_status_set_active(s, active);
     ima_status_set_measurement_count(s, measurement_count);
     ima_status_set_policy_loaded(s, policy_loaded);
     return s;
+}
+
+# Internal: Ok(a new ima_status), or Err(ENOMEM) if it cannot be allocated.
+fn _ima_status_ok(active, measurement_count, policy_loaded): i64 {
+    var s = ima_status_new(active, measurement_count, policy_loaded);
+    if (s == 0) { return sigil_err_io(ENOMEM, "IMA status"); }
+    return Ok(s);
 }
 
 # ================================================================
@@ -323,8 +400,10 @@ struct ima_measurement {
 }
 
 # New IMA measurement-log entry record.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn ima_measurement_new(pcr, template_hash, template_name, filedata_hash, filename): i64 {
     var m = alloc(40);
+    if (m == 0) { return 0; }
     ima_measurement_set_pcr(m, pcr);
     ima_measurement_set_template_hash(m, template_hash);
     ima_measurement_set_template_name(m, template_name);
@@ -339,7 +418,9 @@ fn ima_measurement_new(pcr, template_hash, template_name, filedata_hash, filenam
 # ================================================================
 
 # Internal: the number of '\n' bytes read from `fd` to end-of-file, or -1 if a read fails (a
-# read error is not end-of-file). Does not close `fd` (the caller owns it).
+# read error is not end-of-file). Does not close `fd` (the caller owns it). No longer the
+# measurement count (3.14.1, audit OSI-5): a filename in the ascii log may itself hold a
+# newline, so lines over-count records — ima_get_status reads runtime_measurements_count.
 fn _ima_count_lines_fd(fd): i64 {
     var rbuf[4096];
     var s: [u8] = 0;
@@ -359,29 +440,64 @@ fn _ima_count_lines_fd(fd): i64 {
     return count;
 }
 
+# Internal: the decimal count in the `n` bytes at `buf` (the kernel's
+# runtime_measurements_count: digits, then an optional newline), or -1 when it is not exactly
+# that or has more than 18 digits.
+fn _ima_parse_count(buf, n): i64 {
+    var i = 0;
+    var v = 0;
+    while (i < n && load8(buf + i) >= 48 && load8(buf + i) <= 57) {
+        if (i >= 18) { return 0 - 1; }
+        v = v * 10 + (load8(buf + i) - 48);
+        i = i + 1;
+    }
+    if (i == 0) { return 0 - 1; }
+    if (i < n && load8(buf + i) == 10) { i = i + 1; }
+    if (i != n) { return 0 - 1; }
+    return v;
+}
+
+# Internal: the measurement count read from an open runtime_measurements_count `fd`, or -1
+# when it cannot be read or parsed. Does not close `fd`.
+fn _ima_read_count_fd(fd): i64 {
+    var cb[32];
+    var total = 0;
+    while (total < 32) {
+        var n = file_read(fd, &cb + total, 32 - total);
+        if (n < 0) { return 0 - 1; }
+        if (n == 0) { break; }
+        total = total + n;
+    }
+    if (total >= 32) { return 0 - 1; }
+    return _ima_parse_count(&cb, total);
+}
+
 # Probe the running IMA subsystem and return its status. Returns Result; Err if the
-# measurement log cannot be read to the end. Inactive on Windows without reading anything:
+# measurement count cannot be read. Inactive on Windows without reading anything:
 # "/sys/kernel/security/ima" is drive-relative there (agnosys_rooted_paths_untrusted).
+# measurement_count is the kernel's own runtime_measurements_count since 3.14.1 (audit
+# OSI-5): it was the ascii log's line count, and the kernel prints filenames unescaped, so a
+# file named with a newline added a "measurement" per newline.
 fn ima_get_status(): i64 {
-    if (agnosys_rooted_paths_untrusted() == 1) { return Ok(ima_status_new(0, 0, 0)); }
+    if (agnosys_rooted_paths_untrusted() == 1) { return _ima_status_ok(0, 0, 0); }
     var ima_dir = "/sys/kernel/security/ima";
     var acc = sys_access(ima_dir, 0);
 
     if (acc < 0) {
         # IMA not active
-        return Ok(ima_status_new(0, 0, 0));
+        return _ima_status_ok(0, 0, 0);
     }
 
-    # Count measurements by reading ascii_runtime_measurements
-    var mpath = "/sys/kernel/security/ima/ascii_runtime_measurements";
+    # The kernel's own record count (the number of entries in the measurement list).
+    var mpath = "/sys/kernel/security/ima/runtime_measurements_count";
     var mcount = 0;
     var mfd = file_open(mpath, O_RDONLY, 0);
     if (mfd >= 0) {
-        mcount = _ima_count_lines_fd(mfd);
+        mcount = _ima_read_count_fd(mfd);
         file_close(mfd);
         # 3.13.1: a read error used to end the count early and report a too-low
         # measurement_count as Ok.
-        if (mcount < 0) { return sigil_err_io(0, "Failed to read IMA measurements"); }
+        if (mcount < 0) { return sigil_err_io(0, "Failed to read IMA measurement count"); }
     }
 
     # Check if policy file exists
@@ -390,7 +506,7 @@ fn ima_get_status(): i64 {
     var pacc = sys_access(ppath, 0);
     if (pacc == 0) { policy_loaded = 1; }
 
-    return Ok(ima_status_new(1, mcount, policy_loaded));
+    return _ima_status_ok(1, mcount, policy_loaded);
 }
 
 # ================================================================
@@ -399,7 +515,12 @@ fn ima_get_status(): i64 {
 # Returns Ok(vec_of_measurement_ptrs) or Err.
 # ================================================================
 
-# Parse IMA measurement-log text into measurement records. Returns Result.
+# Parse IMA measurement-log TEXT (the ascii_runtime_measurements form) into measurement
+# records. Returns Result. ⚠ UNTRUSTED — DO NOT DECIDE ANYTHING ON IT: the kernel prints the
+# filename field unescaped, so a file whose name holds "\n10 <hash> ima-ng sha256:<digest>
+# /usr/sbin/sshd" adds a well-formed forged record here (audit OSI-5), and the ascii form
+# carries nothing a template hash could be recomputed from. ima_read_measurements parses the
+# binary log instead (ima_parse_binary_measurements_sha256); this stays for display only.
 fn ima_parse_measurements(content): i64 {
     var measurements = vec_new();
     var clen = strlen(content);
@@ -445,6 +566,7 @@ fn ima_parse_measurements(content): i64 {
             }
             var th_len = pos - th_start;
             var template_hash = alloc(th_len + 1);
+            if (template_hash == 0) { return sigil_err_io(ENOMEM, "IMA measurement"); }
             memcpy(template_hash, content + th_start, th_len);
             store8(template_hash + th_len, 0);
 
@@ -457,6 +579,7 @@ fn ima_parse_measurements(content): i64 {
             }
             var tn_len = pos - tn_start;
             var template_name = alloc(tn_len + 1);
+            if (template_name == 0) { return sigil_err_io(ENOMEM, "IMA measurement"); }
             memcpy(template_name, content + tn_start, tn_len);
             store8(template_name + tn_len, 0);
 
@@ -469,6 +592,7 @@ fn ima_parse_measurements(content): i64 {
             }
             var fh_len = pos - fh_start;
             var filedata_hash = alloc(fh_len + 1);
+            if (filedata_hash == 0) { return sigil_err_io(ENOMEM, "IMA measurement"); }
             memcpy(filedata_hash, content + fh_start, fh_len);
             store8(filedata_hash + fh_len, 0);
 
@@ -481,6 +605,7 @@ fn ima_parse_measurements(content): i64 {
             }
             var fn_len = pos - fn_start;
             var filename = alloc(fn_len + 1);
+            if (filename == 0) { return sigil_err_io(ENOMEM, "IMA measurement"); }
             memcpy(filename, content + fn_start, fn_len);
             store8(filename + fn_len, 0);
 
@@ -491,6 +616,7 @@ fn ima_parse_measurements(content): i64 {
             if (th_len > 0 && tn_len > 0 && fh_len > 0 && fn_len > 0) {
                 var m = ima_measurement_new(
                   pcr, template_hash, template_name, filedata_hash, filename);
+                if (m == 0) { return sigil_err_io(ENOMEM, "IMA measurement"); }
                 vec_push(measurements, m);
             }
         }
@@ -504,65 +630,515 @@ fn ima_parse_measurements(content): i64 {
 # Returns Ok(vec_of_measurement_ptrs) or Err.
 # ================================================================
 
-# Read the whole IMA log from an already-open `fd` into a fresh NUL-terminated
-# heap buffer. Returns Ok(buf) or Err. Does NOT close `fd` (the caller owns it).
-fn _ima_read_log_fd(fd): i64 {
-    # Read the entire measurement log, growing the buffer to EOF rather
-    # than silently truncating. IMA logs on a busy system routinely exceed
-    # a fixed 64KB buffer; truncating would hide measurements from
-    # attestation (a security gap). Start at 64KB, double on fill, and
-    # refuse anything past a 32MB safety ceiling (runaway / malformed log).
-    var cap_max = 33554432;  # 32 MiB hard ceiling
+# IMA_LOG_CAP_MAX bounds a whole-log read. IMA_BIN_DIGEST_LEN is a sha256 bank's template
+# digest size. IMA_EVENT_NAME_MAX is the kernel's IMA_EVENT_NAME_LEN_MAX (the legacy "ima"
+# template's filename limit, hashed zero-padded to 256 bytes) and also bounds a template
+# name. IMA_PCR_LIMIT: the kernel refuses a policy pcr= of 64 or more.
+enum ImaBinaryLog {
+    IMA_LOG_CAP_MAX = 33554432;
+    IMA_BIN_DIGEST_LEN = 32;
+    IMA_EVENT_NAME_MAX = 255;
+    IMA_PCR_LIMIT = 64;
+}
+
+# Internal: read `fd` to end-of-file into a fresh `fl_alloc` buffer, NUL-terminated (the
+# terminator is not counted). Returns the buffer and stores the byte count at `len_out`, or
+# returns 0 and stores a negative errno there (-EFBIG, -27, past the 32 MiB cap; -ENOMEM).
+# The caller fl_frees the buffer. Does NOT close `fd`. 3.14.1 (audit OSI-14): the doubling
+# copies are freed as the buffer grows; they were bump allocations, never released, so every
+# poll of a large log left about twice the log behind.
+fn _ima_read_all_fd(fd, len_out): i64 {
     var bufsize = 65536;
-    var buf = alloc(bufsize);
+    var buf = fl_alloc(bufsize);
+    if (buf == 0) {
+        store64(len_out, 0 - ENOMEM);
+        return 0;
+    }
     var total = 0;
-    var rgo = 1;
-    while (rgo == 1) {
+    while (1 == 1) {
         var n = file_read(fd, buf + total, bufsize - total - 1);
-        # M9: only 0 is EOF. A negative read is an ERROR — treating it as EOF
-        # handed the prefix read so far to the parser as the complete log, and
-        # an attestation consumer silently lost every later measurement.
+        # M9: only 0 is EOF. A negative read is an ERROR — treating it as EOF handed the
+        # prefix read so far to the parser as the complete log.
         if (n < 0) {
-            return sigil_err_io(0 - n, "Failed to read IMA measurements");
+            fl_free(buf);
+            store64(len_out, n);
+            return 0;
         }
-        if (n == 0) {
-            rgo = 0;
-        } else {
-            total = total + n;
-            if (total >= bufsize - 1) {
-                if (bufsize >= cap_max) {
-                    return sigil_err_io(0, "IMA measurement log exceeds 32MB cap");
-                }
-                var newsize = bufsize * 2;
-                if (newsize > cap_max) { newsize = cap_max; }
-                var newbuf = alloc(newsize);
-                memcpy(newbuf, buf, total);
-                buf = newbuf;
-                bufsize = newsize;
+        if (n == 0) { break; }
+        total = total + n;
+        if (total >= bufsize - 1) {
+            if (bufsize >= IMA_LOG_CAP_MAX) {
+                fl_free(buf);
+                store64(len_out, 0 - 27);   # -EFBIG
+                return 0;
             }
+            var newsize = bufsize * 2;
+            if (newsize > IMA_LOG_CAP_MAX) { newsize = IMA_LOG_CAP_MAX; }
+            var newbuf = fl_alloc(newsize);
+            if (newbuf == 0) {
+                fl_free(buf);
+                store64(len_out, 0 - ENOMEM);
+                return 0;
+            }
+            memcpy(newbuf, buf, total);
+            fl_free(buf);
+            buf = newbuf;
+            bufsize = newsize;
         }
     }
     store8(buf + total, 0);
+    store64(len_out, total);
+    return buf;
+}
+
+# Read the whole IMA log from an already-open `fd` into a fresh NUL-terminated buffer
+# (`fl_alloc`; the caller may fl_free it). Returns Ok(buf) or Err. Does NOT close `fd`.
+# Growing to end-of-file rather than truncating: a busy system's log routinely exceeds 64 KB,
+# and a truncated log hides measurements from attestation. Refuses past a 32 MiB ceiling.
+fn _ima_read_log_fd(fd): i64 {
+    var nb[8];
+    var buf = _ima_read_all_fd(fd, &nb);
+    if (buf == 0) {
+        var e = load64(&nb);
+        if (e == 0 - 27) { return sigil_err_io(0, "IMA measurement log exceeds 32MB cap"); }
+        return sigil_err_io(0 - e, "Failed to read IMA measurements");
+    }
     return Ok(buf);
 }
 
-# Read + parse the kernel IMA measurement log. Returns Result (Err on Windows: the log path
-# is drive-relative there, so another local user could supply the "measurements").
-fn ima_read_measurements(): i64 {
+# Internal: a copy of the `n` bytes at `p` with a NUL after them, from Allocator `a`; 0 if
+# the allocation is refused.
+fn _ima_dup_a(a, p, n): i64 {
+    var s = alloc_via(a, n + 1);
+    if (s == 0) { return 0; }
+    memcpy(s, p, n);
+    store8(s + n, 0);
+    return s;
+}
+
+# Internal: `plen` bytes of `prefix` followed by the lowercase hex of the `n` bytes at `p`,
+# NUL-terminated, from Allocator `a`; 0 if the allocation is refused.
+fn _ima_hex_a(a, prefix, plen, p, n): i64 {
+    var s = alloc_via(a, plen + n * 2 + 1);
+    if (s == 0) { return 0; }
+    memcpy(s, prefix, plen);
+    var hx = "0123456789abcdef";
+    var i = 0;
+    while (i < n) {
+        var b = load8(p + i);
+        store8(s + plen + i * 2, load8(hx + (b >> 4)));
+        store8(s + plen + i * 2 + 1, load8(hx + (b & 15)));
+        i = i + 1;
+    }
+    store8(s + plen + n * 2, 0);
+    return s;
+}
+
+# Internal: 1 if every one of the `n` bytes at `p` is in a template name's alphabet
+# ([a-z0-9_-] and the '|' that separates a custom format's field ids), else 0.
+fn _ima_template_name_ok(p, n): bool {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        var ok = 0;
+        if (c >= 97 && c <= 122) { ok = 1; }
+        if (c >= 48 && c <= 57) { ok = 1; }
+        if (c == 95 || c == 45 || c == 124) { ok = 1; }
+        if (ok == 0) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# Internal: 1 if the `n` bytes at `p` equal the C string `lit`, else 0.
+fn _ima_span_is(p, n, lit): i64 {
+    if (strlen(lit) != n) { return 0; }
+    return memeq(p, lit, n);
+}
+
+# Internal: 1 if the template named by the `n` bytes at `p` is a built-in one whose first
+# field is the file digest in the algorithm-prefixed form (d-ng / d-ngv2) and whose second
+# is the event name (n-ng), else 0. Every built-in template but the legacy "ima" is.
+fn _ima_builtin_ng(p, n): i64 {
+    if (_ima_span_is(p, n, "ima-ng") == 1) { return 1; }
+    if (_ima_span_is(p, n, "ima-ngv2") == 1) { return 1; }
+    if (_ima_span_is(p, n, "ima-sig") == 1) { return 1; }
+    if (_ima_span_is(p, n, "ima-sigv2") == 1) { return 1; }
+    if (_ima_span_is(p, n, "ima-buf") == 1) { return 1; }
+    if (_ima_span_is(p, n, "ima-modsig") == 1) { return 1; }
+    if (_ima_span_is(p, n, "evm-sig") == 1) { return 1; }
+    return 0;
+}
+
+# Internal: 1 if the `n` bytes at `p` are the id of a file-digest or event-name template field
+# ("d", "d-ng", "d-ngv2", "n", "n-ng"), else 0. The kernel names a template set by
+# ima_template_fmt= after its format, so a custom format of ONE such field is a template name
+# with no '|' in it.
+fn _ima_digest_or_name_field(p, n): i64 {
+    if (_ima_span_is(p, n, "d") == 1 || _ima_span_is(p, n, "d-ng") == 1) { return 1; }
+    if (_ima_span_is(p, n, "d-ngv2") == 1) { return 1; }
+    if (_ima_span_is(p, n, "n") == 1 || _ima_span_is(p, n, "n-ng") == 1) { return 1; }
+    return 0;
+}
+
+# Internal: for a custom template format (a '|'-separated field-id list, the `n` bytes at
+# `p`), store into `out` (24 bytes) { field count, index of the digest field or -1, kind of
+# that digest (1 = algorithm-prefixed d-ng / d-ngv2, 0 = bare d) } and the index of the name
+# field (n-ng / n) at out+24 (-1 if none). Returns 0, or -1 for an empty field id.
+fn _ima_custom_fields(p, n, out): i64 {
+    store64(out, 0);
+    store64(out + 8, 0 - 1);
+    store64(out + 16, 0);
+    store64(out + 24, 0 - 1);
+    var count = 0;
+    var s = 0;
+    var i = 0;
+    while (i <= n) {
+        if (i == n || load8(p + i) == 124) {
+            var fl = i - s;
+            if (fl == 0) { return 0 - 1; }
+            var f = p + s;
+            if (load64(out + 8) < 0) {
+                if (_ima_span_is(f, fl, "d-ng") == 1 || _ima_span_is(f, fl, "d-ngv2") == 1) {
+                    store64(out + 8, count);
+                    store64(out + 16, 1);
+                } elif (_ima_span_is(f, fl, "d") == 1) {
+                    store64(out + 8, count);
+                    store64(out + 16, 0);
+                }
+            }
+            if (load64(out + 24) < 0) {
+                if (_ima_span_is(f, fl, "n-ng") == 1 || _ima_span_is(f, fl, "n") == 1) {
+                    store64(out + 24, count);
+                }
+            }
+            count = count + 1;
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    store64(out, count);
+    return 0;
+}
+
+# Internal: the file digest of one template field (`n` bytes at `p`) as the ascii log prints
+# it, from Allocator `a`. `prefixed` 1 = the d-ng / d-ngv2 form "<algo>:\0<digest>" (or
+# "<type>:<algo>:\0<digest>"), printed as "<algo>:<hex>"; 0 = a bare digest, printed as hex.
+# Returns 0 when a prefixed field is malformed (no NUL, a prefix not ending in ':' or outside
+# [a-z0-9:_-], a digest over 64 bytes) or the allocation is refused.
+fn _ima_digest_str_a(a, p, n, prefixed): i64 {
+    if (prefixed == 0) { return _ima_hex_a(a, "", 0, p, n); }
+    var z = 0;
+    while (z < n && load8(p + z) != 0) { z = z + 1; }
+    if (z == 0 || z >= n || z > 32) { return 0; }
+    if (load8(p + z - 1) != 58) { return 0; }   # ':'
+    var i = 0;
+    while (i < z) {
+        var c = load8(p + i);
+        var ok = 0;
+        if (c >= 97 && c <= 122) { ok = 1; }
+        if (c >= 48 && c <= 57) { ok = 1; }
+        if (c == 58 || c == 95 || c == 45) { ok = 1; }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    if (n - z - 1 > 64) { return 0; }
+    return _ima_hex_a(a, p, z, p + z + 1, n - z - 1);
+}
+
+# Internal: the event name of one template field (`n` bytes at `p`) — the bytes before its
+# first NUL, as the kernel's "%s" prints it; a newline in it stays a byte of the one name —
+# from Allocator `a` (0 if refused).
+fn _ima_name_str_a(a, p, n): i64 {
+    var z = 0;
+    while (z < n && load8(p + z) != 0) { z = z + 1; }
+    return _ima_dup_a(a, p, z);
+}
+
+# Internal: offset and length of template field `idx` within the template data [td, td+tdl)
+# of `buf` (each field a little-endian u32 length, then its bytes), stored at out+0 / out+8.
+# Returns 0, or -1 when there is no such field.
+fn _ima_field_at(buf, td, tdl, idx, out): i64 {
+    var q = td;
+    var end = td + tdl;
+    var k = 0;
+    while (q + 4 <= end) {
+        var fl = load32(buf + q) & 0xFFFFFFFF;
+        if (fl > end - q - 4) { return 0 - 1; }
+        if (k == idx) {
+            store64(out, q + 4);
+            store64(out + 8, fl);
+            return 0;
+        }
+        q = q + 4 + fl;
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+# Internal: 1 if the 32-byte template digest at `d` is all zero (the kernel records a
+# measurement VIOLATION that way: it is never hashed, and extends the PCR with 0xff..ff).
+fn _ima_digest_is_zero(d): bool {
+    var acc = 0;
+    var i = 0;
+    while (i < IMA_BIN_DIGEST_LEN) {
+        acc = acc | load8(d + i);
+        i = i + 1;
+    }
+    return acc == 0;
+}
+
+# Internal: 1 if the digest bytes of a file-digest field (`n` bytes at `p`; `prefixed` 1 = the
+# d-ng / d-ngv2 form, whose digest follows the first NUL) are all zero, else 0. The kernel
+# writes a violation record's file digest that way.
+fn _ima_field_digest_zero(p, n, prefixed): i64 {
+    var i = 0;
+    if (prefixed == 1) {
+        while (i < n && load8(p + i) != 0) { i = i + 1; }
+        i = i + 1;
+    }
+    var acc = 0;
+    while (i < n) {
+        acc = acc | load8(p + i);
+        i = i + 1;
+    }
+    return acc == 0;
+}
+
+# Internal: 1 if the 32 bytes at `x` equal the 32 bytes at `y` (OR-accumulated, no early
+# exit), else 0.
+fn _ima_eq32(x, y): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < 32) {
+        acc = acc | (load8(x + i) ^ load8(y + i));
+        i = i + 1;
+    }
+    return acc == 0;
+}
+
+# Parse the BINARY IMA measurement list of the SHA-256 bank — the bytes of
+# /sys/kernel/security/ima/binary_runtime_measurements_sha256 (`len` bytes at `buf`) — into
+# measurement records, every record's template hash RECOMPUTED with SHA-256 and checked.
+# Allocates the list and its strings from Allocator `a` (an arena a polling caller resets
+# between reads; ima_parse_binary_measurements_sha256 uses the default allocator).
+# Returns Ok(vec of ima_measurement) or Err: one malformed record, one template hash that does
+# not match its template data, or a refused allocation fails the WHOLE log (a partial list
+# would read as a complete one).
+#
+# Record (kernel ima_measurements_show, little-endian u32s): pcr | template digest (32) |
+# name length | template name | template data length | template data — the data being each
+# field as a u32 length and its bytes, and the template digest SHA-256 of exactly those data
+# bytes. The legacy "ima" template has no data length: a 20-byte digest and a u32-prefixed
+# name, hashed as the digest followed by the name zero-padded to 256 bytes. A record whose
+# digest is all zero is a VIOLATION entry (never hashed by the kernel): it is kept, and its
+# template_hash reads as zeros, as in the ascii log — which is how a caller tells one apart.
+# NO hash covers a violation record's fields: its filename (and every other field) is only
+# what the buffer says. Its file digest is checked to be all zero, as the kernel writes it,
+# so a forged "violation" cannot carry a file digest; one that does fails the log. A custom
+# format is read from the template name (the kernel names it by its format), including a
+# one-field format with no '|' ("n-ng", "d-ng"). Records hold the same strings the ascii
+# log prints (template_hash and filedata_hash as hex), but a filename is bounded by its length
+# field, so a newline in it stays inside one record (audit OSI-5).
+fn ima_parse_binary_measurements_sha256_a(a, buf, len): i64 {
+    if (len < 0 || (buf == 0 && len != 0)) {
+        return sigil_err_invalid_argument("IMA binary log: bad buffer");
+    }
+    var list = vec_new_a(a);
+    if (list == 0) { return sigil_err_io(ENOMEM, "IMA binary log: list"); }
+    var fld[16];
+    var cf[32];
+    var dig[32];
+    var bad = "IMA binary log: malformed record";
+    var vbad = "IMA binary log: violation record with a file digest";
+    var pos = 0;
+    while (pos < len) {
+        # pcr (4) + template digest (32) + name length (4)
+        if (len - pos < 40) { return sigil_err_invalid_argument(bad); }
+        var pcr = load32(buf + pos) & 0xFFFFFFFF;
+        if (pcr >= IMA_PCR_LIMIT) {
+            return sigil_err_invalid_argument("IMA binary log: PCR out of range");
+        }
+        var tdig = buf + pos + 4;
+        var nlen = load32(buf + pos + 36) & 0xFFFFFFFF;
+        if (nlen == 0 || nlen > IMA_EVENT_NAME_MAX || nlen > len - pos - 40) {
+            return sigil_err_invalid_argument("IMA binary log: bad template name length");
+        }
+        var tname = buf + pos + 40;
+        if (_ima_template_name_ok(tname, nlen) == 0) {
+            return sigil_err_invalid_argument("IMA binary log: bad template name");
+        }
+        var q = pos + 40 + nlen;
+        var violation = _ima_digest_is_zero(tdig);
+        var fd_str = 0;
+        var fn_str = 0;
+        if (_ima_span_is(tname, nlen, "ima") == 1) {
+            # Legacy: d (20 bytes, no length) | n (u32 strlen, then the name, no NUL).
+            if (len - q < 24) { return sigil_err_invalid_argument(bad); }
+            var olen = load32(buf + q + 20) & 0xFFFFFFFF;
+            if (olen > IMA_EVENT_NAME_MAX || olen > len - q - 24) {
+                return sigil_err_invalid_argument("IMA binary log: bad ima event name length");
+            }
+            if (violation == 0) {
+                var ctx[144];
+                var pad[256];
+                memset(&pad, 0, 256);
+                memcpy(&pad, buf + q + 24, olen);
+                sha256_init_into(&ctx);
+                sha256_update(&ctx, buf + q, 20);
+                sha256_update(&ctx, &pad, 256);
+                sha256_finalize(&ctx, &dig);
+                if (_ima_eq32(&dig, tdig) == 0) {
+                    return sigil_err_invalid_argument("IMA binary log: template hash mismatch");
+                }
+            }
+            if (violation == 1 && _ima_field_digest_zero(buf + q, 20, 0) == 0) {
+                return sigil_err_invalid_argument(vbad);
+            }
+            fd_str = _ima_digest_str_a(a, buf + q, 20, 0);
+            fn_str = _ima_dup_a(a, buf + q + 24, olen);
+            pos = q + 24 + olen;
+        } else {
+            if (len - q < 4) { return sigil_err_invalid_argument(bad); }
+            var tdl = load32(buf + q) & 0xFFFFFFFF;
+            var td = q + 4;
+            if (tdl > len - td) {
+                return sigil_err_invalid_argument("IMA binary log: template data overruns the log");
+            }
+            # The fields must tile the template data exactly.
+            var tend = td + tdl;
+            var f = td;
+            var nf = 0;
+            while (f < tend) {
+                if (tend - f < 4) { return sigil_err_invalid_argument(bad); }
+                var fl = load32(buf + f) & 0xFFFFFFFF;
+                if (fl > tend - f - 4) { return sigil_err_invalid_argument(bad); }
+                f = f + 4 + fl;
+                nf = nf + 1;
+            }
+            if (violation == 0) {
+                sha256(buf + td, tdl, &dig);
+                if (_ima_eq32(&dig, tdig) == 0) {
+                    return sigil_err_invalid_argument("IMA binary log: template hash mismatch");
+                }
+            }
+            # Which fields hold the file digest and the event name.
+            var di = 0 - 1;
+            var dk = 1;
+            var ni = 0 - 1;
+            if (_ima_builtin_ng(tname, nlen) == 1) {
+                if (nf < 2) { return sigil_err_invalid_argument(bad); }
+                di = 0;
+                ni = 1;
+            } elif (memchr(tname, 124, nlen) >= 0 || _ima_digest_or_name_field(tname, nlen) == 1) {
+                if (_ima_custom_fields(tname, nlen, &cf) < 0 || load64(&cf) != nf) {
+                    return sigil_err_invalid_argument(
+                      "IMA binary log: fields do not match the template format");
+                }
+                di = load64(&cf + 8);
+                dk = load64(&cf + 16);
+                ni = load64(&cf + 24);
+            }
+            if (di >= 0) {
+                if (_ima_field_at(buf, td, tdl, di, &fld) < 0) {
+                    return sigil_err_invalid_argument(bad);
+                }
+                fd_str = _ima_digest_str_a(a, buf + load64(&fld), load64(&fld + 8), dk);
+                if (fd_str == 0) {
+                    return sigil_err_invalid_argument("IMA binary log: bad file digest field");
+                }
+                if (violation == 1) {
+                    if (_ima_field_digest_zero(buf + load64(&fld), load64(&fld + 8), dk) == 0) {
+                        return sigil_err_invalid_argument(vbad);
+                    }
+                }
+            } else {
+                fd_str = _ima_dup_a(a, "", 0);
+            }
+            if (ni >= 0) {
+                if (_ima_field_at(buf, td, tdl, ni, &fld) < 0) {
+                    return sigil_err_invalid_argument(bad);
+                }
+                fn_str = _ima_name_str_a(a, buf + load64(&fld), load64(&fld + 8));
+            } else {
+                fn_str = _ima_dup_a(a, "", 0);
+            }
+            pos = tend;
+        }
+        var th_str = _ima_hex_a(a, "", 0, tdig, IMA_BIN_DIGEST_LEN);
+        var tn_str = _ima_dup_a(a, tname, nlen);
+        var m = alloc_via(a, 40);
+        if (fd_str == 0 || fn_str == 0 || th_str == 0 || tn_str == 0 || m == 0) {
+            return sigil_err_io(ENOMEM, "IMA binary log: record");
+        }
+        ima_measurement_set_pcr(m, pcr);
+        ima_measurement_set_template_hash(m, th_str);
+        ima_measurement_set_template_name(m, tn_str);
+        ima_measurement_set_filedata_hash(m, fd_str);
+        ima_measurement_set_filename(m, fn_str);
+        if (vec_push_a(a, list, m) < 0) { return sigil_err_io(ENOMEM, "IMA binary log: list"); }
+    }
+    return Ok(list);
+}
+
+# ima_parse_binary_measurements_sha256_a over the default (bump) allocator: the list and its
+# strings belong to the caller for the life of the process. Returns Result.
+fn ima_parse_binary_measurements_sha256(buf, len): i64 {
+    return ima_parse_binary_measurements_sha256_a(default_alloc(), buf, len);
+}
+
+# Read and parse the kernel's binary SHA-256-bank IMA measurement list
+# (/sys/kernel/security/ima/binary_runtime_measurements_sha256) with
+# ima_parse_binary_measurements_sha256_a, the records allocated from Allocator `a`. The read
+# buffer itself is released before returning. Returns Result: Err on Windows (the path is
+# drive-relative there, so another local user could supply the "measurements"), when the
+# file is absent (a kernel without per-bank lists, or no SHA-256 bank: the SHA-1 list is not
+# read, as sigil has no SHA-1), or when any record fails to parse or verify.
+fn ima_read_measurements_a(a): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("IMA measurement log (no securityfs on windows)");
     }
-    var path = "/sys/kernel/security/ima/ascii_runtime_measurements";
+    #ifdef CYRIUS_TARGET_WIN
+    # Never reached (the guard above answers 1 on Windows). The body is compiled out there so
+    # a PE build that reaches this function — rooted_paths.tcyr's Windows half — does not
+    # need src/sha256.cyr for a parse that cannot run.
+    return sigil_err_not_supported("IMA measurement log (no securityfs on windows)");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var path = "/sys/kernel/security/ima/binary_runtime_measurements_sha256";
     var fd = file_open(path, O_RDONLY, 0);
     if (fd < 0) {
-        return sigil_err_io(0 - fd, "Failed to read IMA measurements");
+        return sigil_err_io(0 - fd, "Failed to read IMA measurements (binary_runtime_measurements_sha256)");
     }
-    # No `defer` (a value-form Result return skips it under cyrius 6.6.x): the
-    # fd is closed explicitly before either result is returned.
-    var rd_tag, rd = _ima_read_log_fd(fd);
+    # No `defer` (a value-form Result return skips it under cyrius 6.6.x): the fd and the
+    # buffer are released explicitly on every exit.
+    var nb[8];
+    var buf = _ima_read_all_fd(fd, &nb);
     file_close(fd);
-    if (is_err_result(rd_tag) == 1) { return Err(rd); }
-    return ima_parse_measurements(rd);
+    if (buf == 0) {
+        var e = load64(&nb);
+        if (e == 0 - 27) { return sigil_err_io(0, "IMA measurement log exceeds 32MB cap"); }
+        return sigil_err_io(0 - e, "Failed to read IMA measurements");
+    }
+    var pt, pv = ima_parse_binary_measurements_sha256_a(a, buf, load64(&nb));
+    fl_free(buf);
+    if (is_err_result(pt) == 1) { return Err(pv); }
+    return Ok(pv);
+    #endif
+}
+
+# Read + parse the kernel IMA measurement log: ima_read_measurements_a over the default
+# (bump) allocator. Returns Result (Err on Windows, and wherever the SHA-256-bank binary list
+# is absent).
+#
+# 3.14.1 (audit OSI-5): this parsed ascii_runtime_measurements, splitting on newlines — but
+# the kernel prints filenames unescaped, so any user who could get a file measured (running
+# it, under the default tcb policy) could name it "x\n10 <hash> ima-ng sha256:<good digest>
+# /usr/sbin/sshd" and add a well-formed forged record, and no template hash could be checked
+# from that form. It now reads the length-prefixed binary list and recomputes every template
+# hash.
+fn ima_read_measurements(): i64 {
+    return ima_read_measurements_a(default_alloc());
 }
 
 # ================================================================
@@ -594,6 +1170,7 @@ fn ima_write_policy(rules): i64 {
     # separating newline; the bound is still checked per line below (3.13.0 defence in depth).
     var policy_cap = count * IMA_POLICY_LINE_CAP;
     var policy_buf = alloc(policy_cap);
+    if (policy_buf == 0) { return sigil_err_io(ENOMEM, "IMA policy"); }
     var pos = 0;
 
     var ri = 0;
@@ -648,66 +1225,131 @@ fn ima_write_policy(rules): i64 {
 
 # ================================================================
 # Verify file integrity via xattr (security.ima)
-# Uses getfattr to read stored hash, computes sha256sum.
-# Returns Ok(1) if matches, Ok(0) if not.
+# Reads the stored digest with getfattr, hashes the file with sigil's SHA-256.
+# Returns Ok(1) if they match, Ok(0) if not.
 # ================================================================
 
-# Verify a file's integrity against its IMA measurement. Returns Result.
-fn ima_verify_file_integrity(path): i64 {
-    var acc = sys_access(path, 0);
-    if (acc < 0) {
+# The security.ima forms (kernel security/integrity/integrity.h, include/uapi/linux/
+# hash_info.h): byte 0 is the type, and IMA_XATTR_DIGEST_NG (4) is followed by the hash
+# algorithm (HASH_ALGO_SHA256 = 4) and the digest — 34 bytes for SHA-256.
+enum ImaXattr { IMA_XATTR_DIGEST_NG = 4; IMA_HASH_ALGO_SHA256 = 4; IMA_XATTR_SHA256_LEN = 34; }
+
+# Internal: compare a raw security.ima value (`xlen` bytes at `x`) with the file's SHA-256
+# (32 bytes at `digest`). 1 = an IMA_XATTR_DIGEST_NG SHA-256 value equal to it, 0 = one that
+# differs (compared without an early exit), -1 = a form this does not check (a signature —
+# EVM_IMA_XATTR_DIGSIG / IMA_VERITY_DIGSIG —, the SHA-1 IMA_XATTR_DIGEST, another algorithm),
+# -2 = a SHA-256 digest-ng value of the wrong length. Pure.
+fn _ima_xattr_check(x, xlen, digest): i64 {
+    if (xlen < 2) { return 0 - 2; }
+    if (load8(x) != IMA_XATTR_DIGEST_NG) { return 0 - 1; }
+    if (load8(x + 1) != IMA_HASH_ALGO_SHA256) { return 0 - 1; }
+    if (xlen != IMA_XATTR_SHA256_LEN) { return 0 - 2; }
+    return _ima_eq32(x + 2, digest);
+}
+
+# Internal: open `path` read-only without blocking on a FIFO. Windows and agnos declare no
+# O_NONBLOCK.
+fn _ima_open_ro_nb(path): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return file_open(path, O_RDONLY, 0);
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return file_open(path, O_RDONLY, 0);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    return file_open(path, O_RDONLY | O_NONBLOCK, 0);
+    #endif
+    #endif
+}
+
+# Internal: SHA-256 of the file at `path` into the 32 bytes at `out`, streamed through a
+# stack buffer with sigil's own SHA-256 (audit OSI-8: a sha256sum subprocess before 3.14.1).
+# Returns 0 or a negative errno.
+fn _ima_sha256_file(path, out): i64 {
+    var fd = _ima_open_ro_nb(path);
+    if (fd < 0) { return fd; }
+    var ctx[144];
+    var rb[4096];
+    sha256_init_into(&ctx);
+    while (1 == 1) {
+        var n = file_read(fd, &rb, 4096);
+        if (n < 0) {
+            file_close(fd);
+            return n;
+        }
+        if (n == 0) { break; }
+        sha256_update(&ctx, &rb, n);
+    }
+    file_close(fd);
+    sha256_finalize(&ctx, out);
+    return 0;
+}
+
+# Internal: the getfattr argv that dumps the RAW value of extended attribute `attr` of `path`
+# — the path after "--", so a path that starts with '-' is never read as an option (audit
+# SWEEP-10).
+fn _ima_getfattr_argv(attr, path): i64 {
+    var args = vec_new();
+    vec_push(args, "/usr/bin/getfattr");
+    vec_push(args, "-n");
+    vec_push(args, attr);
+    vec_push(args, "--only-values");
+    vec_push(args, "--dump");
+    vec_push(args, "--");
+    vec_push(args, path);
+    return args;
+}
+
+# Internal: ima_verify_file_integrity against extended attribute `attr` (the public entry
+# passes "security.ima"; a test can pass a user.* name it is allowed to set). Returns Result.
+fn _ima_verify_xattr(path, attr): i64 {
+    if (path == 0 || strlen(path) == 0) {
+        return sigil_err_invalid_argument("File path is empty");
+    }
+    # getfattr is a rooted tool path, drive-relative on Windows (and no tool runs there).
+    if (agnosys_rooted_paths_untrusted() == 1) {
+        return sigil_err_not_supported("IMA xattr check (no getfattr on windows)");
+    }
+    if (sys_access(path, 0) < 0) {
         return sigil_err_invalid_argument("File not found");
     }
 
-    # Read security.ima xattr via getfattr
-    var attr_args = vec_new();
-    vec_push(attr_args, "/usr/bin/getfattr");
-    vec_push(attr_args, "-n");
-    vec_push(attr_args, "security.ima");
-    vec_push(attr_args, "--only-values");
-    vec_push(attr_args, "--dump");
-    vec_push(attr_args, path);
-
+    # The stored value, as raw bytes (`an` of them: it is binary, so never strlen'd).
     var abuf[1024];
-    memset(&abuf, 0, 1024);
-    var an = agnosys_capture_n(attr_args, &abuf, 1023, 0);
+    var an = agnosys_capture_n(_ima_getfattr_argv(attr, path), &abuf, 1023, 0);
     if (an <= 0) {
         return sigil_err_unknown("File has no security.ima xattr or getfattr failed");
     }
-    store8(&abuf + an, 0);
 
-    # Compute sha256sum of the file
-    var sha_args = vec_new();
-    vec_push(sha_args, "/usr/bin/sha256sum");
-    vec_push(sha_args, path);
-
-    var sbuf[256];
-    memset(&sbuf, 0, 256);
-    var sn = agnosys_capture_n(sha_args, &sbuf, 255, 0);
-    if (sn <= 0) {
-        return sigil_err_unknown("sha256sum failed");
-    }
-    store8(&sbuf + sn, 0);
-
-    # sha256sum output: "<hex>  <filename>\n" — extract just the hex
-    var sha_len = 0;
-    while (sha_len < sn && load8(&sbuf + sha_len) != 32 && load8(&sbuf + sha_len) != 10) {
-        sha_len = sha_len + 1;
+    var digest[32];
+    var hr = _ima_sha256_file(path, &digest);
+    if (hr < 0) {
+        return sigil_err_io(0 - hr, "Failed to hash the file");
     }
 
-    # Compare: the xattr may be binary or hex; compare hex representation
-    # For simplicity, compare the stored value trimmed against computed hex
-    var stored_len = strlen(&abuf);
-    # Trim trailing whitespace from stored
-    while (stored_len > 0 &&
-      (load8(&abuf + stored_len - 1) == 10 ||
-        load8(&abuf + stored_len - 1) == 32)) {
-        stored_len = stored_len - 1;
+    var c = _ima_xattr_check(&abuf, an, &digest);
+    if (c == 0 - 1) {
+        return sigil_err_not_supported(
+          "security.ima form (only an IMA_XATTR_DIGEST_NG SHA-256 digest is checked)");
     }
-
-    if (stored_len == sha_len && memeq(&abuf, &sbuf, sha_len) == 1) {
-        return Ok(1);
+    if (c == 0 - 2) {
+        return sigil_err_invalid_argument("malformed security.ima value");
     }
+    return Ok(c);
+}
 
-    return Ok(0);
+# Verify a file against the digest IMA stored in its security.ima extended attribute.
+# Returns Result: Ok(1) when the value is an IMA_XATTR_DIGEST_NG SHA-256 digest equal to the
+# file's SHA-256, Ok(0) when it differs; Err when the path is empty or missing, the attribute
+# is absent or unreadable (or on Windows), the file cannot be read, the value is a form this
+# does not check (a signature, a SHA-1 digest, another algorithm: not_supported) or malformed.
+# This compares a digest only; it does not verify an IMA signature.
+#
+# 3.14.1 (audit OSI-8): the raw binary xattr (0x04 0x04 + 32 bytes) was strlen'd and compared
+# with sha256sum's 64-character hex, so it could never match and every correctly hashed file
+# came back Ok(0). It is now decoded, and the file is hashed in process instead of by
+# sha256sum.
+fn ima_verify_file_integrity(path): i64 {
+    return _ima_verify_xattr(path, "security.ima");
 }

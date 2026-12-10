@@ -1,0 +1,188 @@
+# fuzz_rsa_privkey.fcyr — rsa_privkey_from_der on mutated RSA private keys (3.14.1, audit
+# RSA-9 / RSA-10), and the signer on whatever still parses.
+#
+# The parser walks every element inside its parent since 3.14.1, and a parse that fails leaves
+# the whole RSAK_SIZE key struct zero. Invariants checked on every mutant, each copied into a
+# buffer sized EXACTLY to its bytes:
+#   - the answer is 0 or -1, never a crash or an abort;
+#   - on -1, every byte of the key struct (pre-filled with 0xAA) is zero;
+#   - on 0, every component length is within its slot;
+#   - a parsed mutant handed to rsa_pkcs1v15_sign_sha256 answers -1 or its modulus length
+#     (malformed CRT parameters must fall back or fail the verify-after-sign, never crash).
+# Seeds: two RSA-1024 keys (PKCS#1 and PKCS#8), a q > p key, and the malformed shapes of
+# tests/tcyr/rsa_sign_hardening.tcyr. Deterministic xorshift64 PRNG.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+
+var _rng_state = 0;
+
+fn rng_seed(s): i64 { _rng_state = s; return 0; }
+fn rng_next(): i64 {
+    var x = _rng_state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _rng_state = x;
+    return x;
+}
+# A value in 0 .. n-1.
+fn rng_below(n): i64 {
+    if (n <= 0) { return 0; }
+    var r = rng_next() % n;
+    if (r < 0) { r = 0 - r; }
+    return r;
+}
+
+# One mutation of src[0 .. n) into dst (capacity n + 16); returns the mutant's length.
+fn _mutate(src, n, dst): i64 {
+    memcpy(dst, src, n);
+    var m = n;
+    var kind = rng_below(7);
+    var rounds = 1 + rng_below(3);
+    var r = 0;
+    while (r < rounds) {
+        if (m == 0) { return 0; }
+        var at = rng_below(m);
+        if (kind == 0) { store8(dst + at, (load8(dst + at) & 0xFF) ^ (1 << rng_below(8))); }
+        if (kind == 1) { store8(dst + at, rng_below(256)); }
+        if (kind == 2) {
+            var pick = rng_below(6);
+            var v = 0x80 + pick;
+            if (pick == 4) { v = 0; }
+            if (pick == 5) { v = 0xFF; }
+            store8(dst + at, v);
+        }
+        if (kind == 3) { m = at; }
+        if (kind == 4) {
+            if (at + 1 < m) { memcpy(dst + at, dst + at + 1, m - at - 1); }
+            m = m - 1;
+        }
+        if (kind == 5) {
+            if (m < n + 15) {
+                var k = m;
+                while (k > at) {
+                    store8(dst + k, load8(dst + k - 1) & 0xFF);
+                    k = k - 1;
+                }
+                store8(dst + at, rng_below(256));
+                m = m + 1;
+            }
+        }
+        if (kind == 6) { store8(dst + at, 0x02); }   # INTEGER tag
+        r = r + 1;
+    }
+    return m;
+}
+
+# 1 if every one of the n bytes at p is zero.
+fn _all_zero(p, n): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < n) { acc = acc | (load8(p + i) & 0xFF); i = i + 1; }
+    if (acc == 0) { return 1; }
+    return 0;
+}
+
+var _parsed = 0;
+var _refused = 0;
+var _signed = 0;
+var _bad = 0;
+
+# Parse one exactly-sized mutant and check the invariants; sign some of those that parse.
+fn _drive(buf, n, key): i64 {
+    memset(key, 0xAA, RSAK_SIZE);
+    var rc = rsa_privkey_from_der(buf, n, key);
+    if (rc == 0 - 1) {
+        _refused = _refused + 1;
+        if (_all_zero(key, RSAK_SIZE) != 1) { _bad = _bad + 1; }
+        return 0;
+    }
+    if (rc != 0) { _bad = _bad + 1; return 0; }
+    _parsed = _parsed + 1;
+    if (load64(key + RSAK_NLEN) > 512) { _bad = _bad + 1; }
+    if (load64(key + RSAK_ELEN) > 16) { _bad = _bad + 1; }
+    if (load64(key + RSAK_DLEN) > 512) { _bad = _bad + 1; }
+    if (load64(key + RSAK_PLEN) > 256) { _bad = _bad + 1; }
+    if (load64(key + RSAK_QLEN) > 256) { _bad = _bad + 1; }
+    if (load64(key + RSAK_DPLEN) > 256) { _bad = _bad + 1; }
+    if (load64(key + RSAK_DQLEN) > 256) { _bad = _bad + 1; }
+    if (load64(key + RSAK_QINVLEN) > 256) { _bad = _bad + 1; }
+    if (_signed < 60) {
+        if ((_parsed % 8) == 1) {
+            var sig[512];
+            var nl = load64(key + RSAK_NLEN);
+            var src = rsa_pkcs1v15_sign_sha256(key, "fuzz", 4, &sig);
+            if (src != 0 - 1) { if (src != nl) { _bad = _bad + 1; } }
+            _signed = _signed + 1;
+        }
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(0x5EED0F5A11C0FFEE);
+    var seeds = vec_new();
+    var lens = vec_new();
+    vec_push(seeds, hex_decode("3082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1218)); vec_push(lens, 609);
+    vec_push(seeds, hex_decode("3082025b02010002818100a739f875a45df5de216bc996261207151f3d5838d3161dbfc3206ca4f13d7b8d0df5cc43db14107bc81c979754c1235305e30d1f21e1e289f7c232bfe9649a297177d11407bb64fdb3375cd5abd8246d5c4bed909bb9254404b799ec1a8576dbbf636a859004a2f1796a6d871a9d99041059fb14f02e585b1ed2f4af5b30a26d02030100010281807b410f102685daa24e9fd38507aa61edff88876ddaa78265c4bc3157a1375fc92770f38d4ffc09ea322460d6f9712148201ea99d38abf4fd1bcfd6f7fc5e5a00e056687e6590398f9177fee7306131cf61dddfda7e33ebd92f77175dd3c9e8c0b152533393d4e2e80829998db85d31ca7db20aca39d79e6e5518a1db6f15db41024100dac8944bd8936ce46894d3b6ab4b1ce4d3ba696312c13296af4c1c6448fe7a11aa5a17cbd3b00a2e61bfbea7e602836328318168eadbd08fcf678c47726f8643024100c3ac3906850fe441ef705591bc3ed5eca88d19092af017eb0162a2a52f043ffa0602f080097341dcba20b5df06969f0ae7aaee8a806fd37c58a01d413cb2218f02402bacdd05e31f531ea9ce0411b452535b4ef528b2b17cc5f794d911d5e7487ddfe6ed03511a5a4b3e051f7d151172b0fdeb792e875e53316874140cc9fa8b4ef702407fce1fb9287446cce24de73637547b7a066592b2b03efe005b79476ec914e78cb11c7e65c2c66b80767a2310b746ee3ebb2ea47c06840408b6026ed94b81b5f50240705cfd98332445c89db240fca50a1a6b5546d344390a73bb8f72809bdfa15efe0b0232e672cdc6e6aeaf2022a6d922f82931664f4bfff637d50d721d3bb82ed8", 1214)); vec_push(lens, 607);
+    vec_push(seeds, hex_decode("3082025c02010002818100841065cdc48c5d74769d1140e1393653641982f0dfb36d8b0ddd009124c5b50fda97f5b44e07511efbe62e53d102893dad5b6baa955c09c85fd174b12a385d9d9c5366fa22626d0ef8e73806858f8a3393ed814a8a1a58413fb18363198f51fe398a4d4100c4552baa0faf7da3ee6c23af43eb6ce77ee63e3fbac7a991dab8ef020301000102818021f5e988099422f0311460fc732e7836e795dbe33f536fc70370a295b0841af491bce41552bf74efe7cd207ab353d8a100b472b2722831e7d22415c2fd5d734d11f4b811bf747369d7b470347602cf39a6f832f6c49dd6c573adc9efa9bb9559d36cd488e551ec70c7513157a032e60f7e0385c72f29eda147818dede6940f7902410084fe52f3dbdf8cc0c99bdb5de01e0fc3269ac69cf96cd11aad867e924eb80d0a7651dd6312f55a265706ff810c3f555e6dab62e157693f55ab5ba30dce0a5cdb024100fe36039103b78ec67953b7c9419bfdf2dcb3246ad36def9bec64de6c545e75eb4a349ff691d1cf3f4b323cdcf556ad9e430dca1c43eb59b95dcfa2834d0ec67d02406026d7a68332eeba7b88796337a3c4559d558d7ef43e1e382178f98da1e823558b11c8f3d64318f85b372e0708e9c938ca257d09da7eb751a2e04fd4ad4084bd024100945f1c47c87e9b53963ed9b71a971c6a628c2086452f1639d088b315514cecd04eb85661088d07c46e743cf7ce2e30197e138f525e0600916382abdcacde21d502406e041767d3e58719c2c480bb0c4f49111316df2e20aebcccdd78a3ac70dc17280abd09f356d066cf332c361f80969acc6218feb9736b76349af047b3eb89a710", 1216)); vec_push(lens, 608);
+    vec_push(seeds, hex_decode("30820277020100300d06092a864886f70d0101010500048202613082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1270)); vec_push(lens, 635);
+    vec_push(seeds, hex_decode("3082000302010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1218)); vec_push(lens, 609);
+    vec_push(seeds, hex_decode("30820277020100300d06092a864886f70d0101010500048202573082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1270)); vec_push(lens, 635);
+    vec_push(seeds, hex_decode("3082025f02010102818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a3000", 1222)); vec_push(lens, 611);
+    var key = alloc(RSAK_SIZE);
+    test_group("seeds");
+    assert_eq(rsa_privkey_from_der(vec_get(seeds, 0), vec_get(lens, 0), key), 0, "RSA-1024 seed parses");
+    assert_eq(rsa_privkey_from_der(vec_get(seeds, 3), vec_get(lens, 3), key), 0, "PKCS#8 seed parses");
+
+    test_group("mutants");
+    var scratch = alloc(4096);
+    var it = 0;
+    while (it < 4000) {
+        var si = rng_below(vec_len(seeds));
+        var n = vec_get(lens, si);
+        var m = _mutate(vec_get(seeds, si), n, scratch);
+        var exact = alloc(m + 1);
+        memcpy(exact, scratch, m);
+        _drive(exact, m, key);
+        it = it + 1;
+    }
+    assert_eq(_bad, 0, "every mutant: 0 or -1, a refused parse leaves the key zero, lengths within slots, signing answers -1 or k");
+    assert(_parsed > 0, "some mutants still parse");
+    assert(_refused > 0, "some mutants are refused");
+    assert(_signed > 0, "some parsed mutants were signed with");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

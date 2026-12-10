@@ -10,10 +10,16 @@
 # leaked an fd per call. The fix removes every `defer` and releases explicitly.
 # Issue: docs/development/issues/archive/2026-09-22-luks-keyfile-left-in-tmp-defer-skipped.md
 #
+# 3.14.1 (OSI-1): luks_format / luks_open no longer stage the key in a file at all; it
+# reaches cryptsetup on stdin (`--key-file -`) through agnosys_run_checked_stdin. The
+# keyed-run groups below check that no keyfile of this process appears in /tmp and that
+# the command reads the whole key from its stdin. luks_write_keyfile is still public and
+# still covered here.
+#
 # Runs unprivileged on a host with no cryptsetup volume, no TPM tools and no
-# IMA: the LUKS keyfile lifecycle is driven through `_luks_run_with_keyfile` with
+# IMA: the LUKS keyed run is driven through `_luks_run_keyed` with
 # /bin/sh standing in for cryptsetup, `tpm_seal` is exercised up to the missing
-# (or failing) `tpm2_create`, and the write-failure paths are forced with an
+# (or failing) `tpm2_createprimary`, and the write-failure paths are forced with an
 # unreadable source buffer (write(2) -> -EFAULT). The IMA fds are on paths that
 # need /sys/kernel/security/ima and are covered by review, not by this file.
 #
@@ -182,10 +188,11 @@ fn main() {
     # directory there (tests/tcyr/rooted_paths.tcyr has the planted-drive rows).
     var wk_t, wk_v = luks_write_keyfile(key, 64);
     assert_eq(syserr_kind(wk_v), SIGIL_ERR_NOT_SUPPORTED, "Windows: luks_write_keyfile is not_supported");
-    var wr_t, wr_v = _luks_run_with_keyfile(vec_new(), vec_new(), key, 64);
-    assert_eq(syserr_kind(wr_v), SIGIL_ERR_NOT_SUPPORTED,
-      "Windows: a keyed run is refused before a keyfile is staged");
-    println("  SKIP: keyfile lifecycle rows (POSIX /tmp staging, /bin/sh as the command)");
+    var wargs = vec_new();
+    vec_push(wargs, "/bin/sh");
+    var wr_t, wr_v = _luks_run_keyed(wargs, key, 64);
+    assert_eq(syserr_kind(wr_v), SIGIL_ERR_NOT_SUPPORTED, "Windows: a keyed run is refused");
+    println("  SKIP: keyfile and keyed-run rows (POSIX /tmp staging, /bin/sh as the command)");
     #endif
     #ifndef CYRIUS_TARGET_WIN
     var own0 = count_own_keyfiles();
@@ -213,71 +220,61 @@ fn main() {
     assert_eq(lowest_free_fd(), base, "a failed key write leaks no fd");
 
     # ============================================================
-    # _luks_run_with_keyfile — the lifecycle luks_format / luks_open use.
-    # /bin/sh stands in for cryptsetup and records what it was handed:
-    # the keyfile path ($1), the bytes in it, and the first post-arg ($2).
+    # _luks_run_keyed — how luks_format / luks_open hand cryptsetup the key since
+    # 3.14.1 (OSI-1): on stdin (`--key-file -`), never through a file. /bin/sh stands
+    # in for cryptsetup and records what it was handed: its whole stdin and its argv.
     # ============================================================
-    test_group("luks keyfile lifecycle (command succeeds)");
-    var rec_path = tmp_name("kpath");
+    test_group("luks keyed run: the key on stdin, no keyfile (command succeeds)");
     var rec_body = tmp_name("kbody");
-    var rec_tail = tmp_name("ktail");
-    xunlink(rec_path);
+    var rec_args = tmp_name("kargs");
     xunlink(rec_body);
-    xunlink(rec_tail);
-    var script_ok = cat2(cat2(cat2(cat2(cat2(
-              "cat \"$1\" > '", rec_body), "' && printf %s \"$1\" > '"), rec_path),
-        "' && printf %s \"$2\" > '"), cat2(rec_tail, "'"));
-    var pre = vec_new();
-    vec_push(pre, "/bin/sh");
-    vec_push(pre, "-c");
-    vec_push(pre, script_ok);
-    vec_push(pre, "sh");
-    var post = vec_new();
-    vec_push(post, "tail-arg");
+    xunlink(rec_args);
+    var script_ok = cat2(cat2(cat2(cat2("printf %s \"$*\" > '", rec_args), "' && exec /bin/cat > '"),
+        rec_body), "'");
+    var args_ok = vec_new();
+    vec_push(args_ok, "/bin/sh");
+    vec_push(args_ok, "-c");
+    vec_push(args_ok, script_ok);
+    vec_push(args_ok, "sh");
+    vec_push(args_ok, "--key-file");
+    vec_push(args_ok, "-");
+    vec_push(args_ok, "--");
+    vec_push(args_ok, "tail-arg");
     base = lowest_free_fd();
-    var rt, rv = _luks_run_with_keyfile(pre, post, key, 64);
+    var rt, rv = _luks_run_keyed(args_ok, key, 64);
     assert_eq(is_err_result(rt), 0, "a successful keyed command is Ok");
-    var seen_len = 0;
-    var seen = slurp(rec_path, &seen_len);
-    assert(seen_len > 17, "the command was handed a keyfile path");
-    if (seen_len > 17) {
-        assert_eq(memeq(seen, "/tmp/.agnos-luks-", 17), 1, "the path is a staged LUKS keyfile");
-        assert_eq(file_exists(seen), 0, "the keyfile is GONE after a successful run");
-    }
     var body_len = 0;
     var body = slurp(rec_body, &body_len);
-    assert_eq(body_len, 64, "the command saw the whole key");
-    if (body_len == 64) { assert_eq(memeq(body, key, 64), 1, "byte for byte"); }
-    var tail_len = 0;
-    var tail = slurp(rec_tail, &tail_len);
-    assert_eq(tail_len, 8, "post-args follow the keyfile path");
-    if (tail_len == 8) { assert_eq(memeq(tail, "tail-arg", 8), 1, "in order"); }
-    assert_eq(count_own_keyfiles(), own0, "no keyfile of this process is left in /tmp");
+    assert_eq(body_len, 64, "the command read the whole key from its stdin, then EOF");
+    if (body_len == 64) { assert_eq(memeq(body, key, 64), 1, "byte for byte (a newline inside)"); }
+    var seen_len = 0;
+    var seen = slurp(rec_args, &seen_len);
+    assert_eq(seen_len, 24, "its argv is exactly what the caller built");
+    if (seen_len == 24) {
+        assert_eq(memeq(seen, "--key-file - -- tail-arg", 24), 1, "no keyfile path was inserted");
+    }
+    assert_eq(count_own_keyfiles(), own0, "no keyfile of this process was staged");
     assert_eq(lowest_free_fd(), base, "a keyed run leaks no fd");
 
-    test_group("luks keyfile lifecycle (command fails)");
-    xunlink(rec_path);
-    var script_fail = cat2(cat2("printf %s \"$1\" > '", rec_path), "'; exit 3");
-    var pre_f = vec_new();
-    vec_push(pre_f, "/bin/sh");
-    vec_push(pre_f, "-c");
-    vec_push(pre_f, script_fail);
-    vec_push(pre_f, "sh");
-    var post_f = vec_new();
-    base = lowest_free_fd();
-    var ft, fv = _luks_run_with_keyfile(pre_f, post_f, key, 64);
-    assert_eq(is_err_result(ft), 1, "a failing keyed command is Err");
-    var fseen_len = 0;
-    var fseen = slurp(rec_path, &fseen_len);
-    assert(fseen_len > 17, "the failing command was still handed a keyfile");
-    if (fseen_len > 17) {
-        assert_eq(file_exists(fseen), 0, "the keyfile is GONE after a FAILED run");
-    }
-    assert_eq(count_own_keyfiles(), own0, "no keyfile of this process is left in /tmp");
-    assert_eq(lowest_free_fd(), base, "a failed keyed run leaks no fd");
-    xunlink(rec_path);
+    test_group("luks keyed run: the key on stdin, no keyfile (command fails)");
     xunlink(rec_body);
-    xunlink(rec_tail);
+    var script_fail = cat2(cat2("/bin/cat > '", rec_body), "'; exit 3");
+    var args_f = vec_new();
+    vec_push(args_f, "/bin/sh");
+    vec_push(args_f, "-c");
+    vec_push(args_f, script_fail);
+    base = lowest_free_fd();
+    var ft, fv = _luks_run_keyed(args_f, key, 64);
+    assert_eq(is_err_result(ft), 1, "a failing keyed command is Err");
+    var fbody_len = 0;
+    var fbody = slurp(rec_body, &fbody_len);
+    assert_eq(fbody_len, 64, "the failing command was still handed the key on stdin");
+    assert_eq(count_own_keyfiles(), own0, "no keyfile of this process was staged");
+    assert_eq(lowest_free_fd(), base, "a failed keyed run leaks no fd");
+    var big_t, big_v = _luks_run_keyed(args_f, key, 4097);
+    assert_eq(syserr_kind(big_v), SIGIL_ERR_INVALID_ARGUMENT, "a key past 4096 bytes is refused");
+    xunlink(rec_body);
+    xunlink(rec_args);
     #endif
 
     # ============================================================
@@ -313,9 +310,12 @@ fn main() {
     xunlink(ev_short);
 
     # ============================================================
-    # tpm_seal — the staged PLAINTEXT is removed, a planted symlink is
-    # not followed, a failed write removes the partial file, and no fd
-    # leaks. On a host without tpm2-tools the call stops at tpm2_create.
+    # tpm_seal — since 3.14.1 (TPM-4) every seal works in a NEW 0700 directory of its own
+    # under output_dir, so nothing planted in output_dir (here a symlink at the old fixed
+    # staging name) is opened, followed or removed, a seal that cannot complete leaves
+    # nothing behind, and no fd leaks. On a host without tpm2-tools the call stops at
+    # tpm2_createprimary, before any plaintext is staged; the staging write, its failure
+    # path and the shred are driven through tpm2 stand-ins in tpm_hardening.tcyr.
     # ============================================================
     test_group("tpm_seal staging");
     #ifdef CYRIUS_TARGET_WIN
@@ -336,33 +336,36 @@ fn main() {
     xrmdir(sdir);
     assert_eq(xmkdir(sdir, 448), 0, "seal scratch dir created");   # 0700
     file_write_all(starget, "ORIGINAL", 8);
-    assert_eq(xsymlink(starget, sinput), 0, "a symlink is planted at the staging path");
+    assert_eq(xsymlink(starget, sinput), 0, "a symlink is planted at the old staging name");
     var vind = vec_new();
     vec_push(vind, 7);
     base = lowest_free_fd();
-    tpm_seal(TPM_SHA256, vind, "top-secret-plaintext", 20, sdir);
+    var sealed_ok = 0;
+    var s1_t, s1_v = tpm_seal(TPM_SHA256, vind, "top-secret-plaintext", 20, sdir);
+    if (is_err_result(s1_t) == 0) { sealed_ok = sealed_ok + 1; }   # a host with tpm2-tools
     var tgt_len = 0;
     var tgt = slurp(starget, &tgt_len);
     assert_eq(tgt_len, 8, "the symlink target was not overwritten");
     if (tgt_len == 8) { assert_eq(memeq(tgt, "ORIGINAL", 8), 1, "its bytes are untouched"); }
-    assert_eq(file_exists(sinput), 0, "the staged plaintext is removed");
+    assert_eq(vec_len(dir_list(str_from(sdir))), 2 + sealed_ok,
+      "output_dir holds the planted pair plus one directory per seal that completed");
 
     var wt, wv = tpm_seal(TPM_SHA256, vind, 1, 20, sdir);
-    assert_eq(is_err_result(wt), 1, "a failed staging write is Err");
-    assert_eq(file_exists(sinput), 0, "a failed staging write removes the partial file");
+    assert_eq(is_err_result(wt), 1, "a seal from an unreadable source is Err");
+    assert_eq(vec_len(dir_list(str_from(sdir))), 2 + sealed_ok, "and leaves nothing behind");
 
     i = 0;
     while (i < 4) {
-        tpm_seal(TPM_SHA256, vind, "top-secret-plaintext", 20, sdir);
+        var r_t, r_v = tpm_seal(TPM_SHA256, vind, "top-secret-plaintext", 20, sdir);
+        if (is_err_result(r_t) == 0) { sealed_ok = sealed_ok + 1; }
         i = i + 1;
     }
-    assert_eq(file_exists(sinput), 0, "no staged plaintext survives repeated seals");
+    assert_eq(vec_len(dir_list(str_from(sdir))), 2 + sealed_ok,
+      "no staged plaintext survives repeated seals");
     assert_eq(lowest_free_fd(), base, "6 seals leak no fd");
     xunlink(sinput);
     xunlink(starget);
-    xunlink(cat2(sdir, "/sealed.ctx"));
-    xunlink(cat2(sdir, "/sealed.pub"));
-    xunlink(cat2(sdir, "/sealed.priv"));
+    _scratch_rm_tree(sdir, 0);   # the sigil-seal-* directories of seals that completed (a TPM host)
     xrmdir(sdir);
     #endif
 

@@ -15,8 +15,10 @@
 # `content_hash` (either may be 0, not both: rl_add rejects that), with revoked_at = now and
 # revoked_after = 0 (unconditional). Strings are stored by pointer, not copied; `reason` and
 # `revoked_by` must be non-null for the JSONL writers. Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn revocation_entry_new(key_id, content_hash, reason, revoked_by): i64 {
     var e = fl_alloc(48);
+    if (e == 0) { return 0; }
     store64(e, key_id);
     store64(e + 8, content_hash);
     store64(e + 16, reason);
@@ -53,22 +55,120 @@ fn rev_set_after(e, v): i64 { store64(e + 40, v); return e; }
 
 # Allocates an empty 24-byte RevocationList (fl_alloc): an entry vec plus key-id and
 # content-hash lookup maps. Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn revocation_list_new(): i64 {
     var rl = fl_alloc(24);
+    if (rl == 0) { return 0; }
     store64(rl, vec_new());
     store64(rl + 8, map_new());
     store64(rl + 16, map_new());
+    if (load64(rl) == 0) { return 0; }
+    if (load64(rl + 8) == 0) { return 0; }
+    if (load64(rl + 16) == 0) { return 0; }
     return rl;
 }
 
+# Internal: the value of hex digit `c` (either case), or -1.
+fn _rev_hex_val(c): i64 {
+    if (c >= 48) { if (c <= 57) { return c - 48; } }
+    if (c >= 97) { if (c <= 102) { return c - 87; } }
+    if (c >= 65) { if (c <= 70) { return c - 55; } }
+    return 0 - 1;
+}
+
+# Internal: checks the content hash at `h` — exactly 64, 96 or 128 hex digits in either case (a
+# SHA-256, SHA-384 or SHA-512 digest), ended by a NUL when `n` < 0, or `n` bytes long when `n` >= 0
+# — in one pass, writing it lowercased plus a NUL to `out` (room for 129 bytes). Stores 1 in *chg
+# (unless `chg` is 0) when a digit was uppercase, else 0. Returns the length, or -1 (a null `h`
+# included). Reads at most 129 bytes of `h`.
+fn _rev_hash_norm(h, n, out, chg): i64 {
+    if (chg != 0) { store64(chg, 0); }
+    if (h == 0) { return 0 - 1; }
+    var lim = n;
+    if (lim < 0) { lim = 129; }
+    if (lim > 128) {
+        if (n >= 0) { return 0 - 1; }
+    }
+    var up = 0;
+    var i = 0;
+    while (i < lim) {
+        var c = load8(h + i) & 0xFF;
+        if (c == 0) {
+            if (n >= 0) { return 0 - 1; }
+            break;
+        }
+        if (c >= 97) {
+            if (c > 102) { return 0 - 1; }
+        } elif (c >= 65) {
+            if (c > 70) { return 0 - 1; }
+            c = c + 32;
+            up = 1;
+        } elif (c >= 48) {
+            if (c > 57) { return 0 - 1; }
+        } else { return 0 - 1; }
+        store8(out + i, c);
+        i = i + 1;
+    }
+    if (i != 64) {
+        if (i != 96) {
+            if (i != 128) { return 0 - 1; }
+        }
+    }
+    store8(out + i, 0);
+    if (chg != 0) { store64(chg, up); }
+    return i;
+}
+
+# Internal: a copy of entry `e` that revokes its key alone (content hash 0; same reason, times and
+# revoker), or 0 if `e` names no key or memory runs out. The loaders, rl_merge and crl_apply_to
+# use it for an entry whose content hash is malformed: the hash can match nothing, but the key
+# beside it must still be revoked (3.14.1 — refusing the whole entry un-revoked the key).
+fn _rev_key_only(e): i64 {
+    var kid = load64(e);
+    if (kid == 0) { return 0; }
+    if ((load8(kid) & 0xFF) == 0) { return 0; }
+    var k = revocation_entry_new(kid, 0, load64(e + 16), load64(e + 32));
+    if (k == 0) { return 0; }
+    store64(k + 24, load64(e + 24));
+    store64(k + 40, load64(e + 40));
+    return k;
+}
+
 # Appends `entry` to `rl` and indexes its key ID and/or content hash (by pointer). Returns
-# SIGIL_ERR_NONE, or SIGIL_ERR_INVALID_INPUT (nothing added) if the entry names neither.
-# No duplicate check (rl_merge dedupes).
+# SIGIL_ERR_NONE, or SIGIL_ERR_INVALID_INPUT (nothing added) if the entry names neither, or names
+# a content hash that is not exactly 64, 96 or 128 hex digits (a SHA-256 / SHA-384 / SHA-512
+# digest). The hash is matched lowercase, as hash_file and hash_file_into write it: one with
+# uppercase digits is replaced in the entry by a lowercase copy before it is indexed. 3.14.1
+# (VT-2, POLSYS-3): any string was indexed as given, so an uppercase digest (Get-FileHash and
+# certutil print one) or a "sha256:" prefix was accepted, counted, audited — and never matched.
+# An empty hash ("") means none, as in the JSONL format: the entry's field is set to 0. Key IDs
+# are caller-chosen names and stay exact. No duplicate check (rl_merge dedupes). Check the
+# result: an entry refused for its hash does not revoke the key it names either (the loaders,
+# rl_merge and crl_apply_to add that key on its own).
 fn rl_add(rl, entry): i64 {
     var kid = load64(entry);
     var chash = load64(entry + 8);
+    if (chash != 0) {
+        if ((load8(chash) & 0xFF) == 0) {
+            store64(entry + 8, 0);
+            chash = 0;
+        }
+    }
     if (kid == 0) {
         if (chash == 0) { return SIGIL_ERR_INVALID_INPUT; }
+    }
+    if (chash != 0) {
+        var lb[136];
+        var up = 0;
+        var hn = _rev_hash_norm(chash, 0 - 1, &lb, &up);
+        if (hn < 0) { return SIGIL_ERR_INVALID_INPUT; }
+        if (up == 1) {
+            var lc = alloc(hn + 1);
+            if (lc == 0) { return SIGIL_ERR_INVALID_INPUT; }
+            memcpy(lc, &lb, hn + 1);
+            store64(entry + 8, lc);
+            chash = lc;
+        }
     }
     if (kid != 0) {
         map_set(load64(rl + 8), kid, 1);
@@ -82,16 +182,16 @@ fn rl_add(rl, entry): i64 {
 
 # Returns 1 if `rl` holds any revocation entry for `key_id`, else 0. Untimed: revoked_after
 # is ignored, so a conditional entry counts even before it takes effect.
-fn rl_is_key_revoked(rl, key_id): i64 {
+fn rl_is_key_revoked(rl, key_id): bool {
     return rl_is_key_revoked_at(rl, key_id, 0);
 }
 
 # Returns 1 if `key_id` is revoked as of epoch time `at` (some entry for it has revoked_after
 # 0 = unconditional, or revoked_after <= `at`), else 0. `at` = 0 is untimed: any entry counts.
-fn rl_is_key_revoked_at(rl, key_id, at): i64 {
+fn rl_is_key_revoked_at(rl, key_id, at): bool {
     var keys = load64(rl + 8);
-    if (map_get(keys, key_id) == 0) { return 0; }
-    if (at == 0) { return 1; }
+    if (map_get(keys, key_id) == 0) { return false; }
+    if (at == 0) { return true; }
     # Check entries for revoked_after semantics
     var entries = load64(rl);
     var elen = vec_len(entries);
@@ -102,27 +202,31 @@ fn rl_is_key_revoked_at(rl, key_id, at): i64 {
         if (ekid != 0) {
             if (streq(ekid, key_id) == 1) {
                 var after = load64(e + 40);
-                if (after == 0) { return 1; }
-                if (at >= after) { return 1; }
+                if (after == 0) { return true; }
+                if (at >= after) { return true; }
             }
         }
         i = i + 1;
     }
-    return 0;
+    return false;
 }
 
-# Returns 1 if `rl` holds any revocation entry for `content_hash`, else 0. Untimed, like
-# rl_is_key_revoked: revoked_after is ignored.
-fn rl_is_artifact_revoked(rl, content_hash): i64 {
+# Returns 1 if `rl` holds any revocation entry for `content_hash` (64, 96 or 128 hex digits,
+# either case), else 0. Untimed, like rl_is_key_revoked: revoked_after is ignored.
+fn rl_is_artifact_revoked(rl, content_hash): bool {
     return rl_is_artifact_revoked_at(rl, content_hash, 0);
 }
 
 # Returns 1 if `content_hash` is revoked as of epoch time `at` (some entry for it has
-# revoked_after 0 = unconditional, or revoked_after <= `at`), else 0. `at` = 0 is untimed.
-fn rl_is_artifact_revoked_at(rl, content_hash, at): i64 {
+# revoked_after 0 = unconditional, or revoked_after <= `at`), else 0. `at` = 0 is untimed. The
+# query is matched lowercase, as rl_add stores every hash; one that is not 64, 96 or 128 hex
+# digits matches nothing (rl_add refuses every such hash).
+fn rl_is_artifact_revoked_at(rl, content_hash, at): bool {
+    var q[136];
+    if (_rev_hash_norm(content_hash, 0 - 1, &q, 0) < 0) { return false; }
     var hashes = load64(rl + 16);
-    if (map_get(hashes, content_hash) == 0) { return 0; }
-    if (at == 0) { return 1; }
+    if (map_get(hashes, &q) == 0) { return false; }
+    if (at == 0) { return true; }
     var entries = load64(rl);
     var elen = vec_len(entries);
     var i = 0;
@@ -130,57 +234,87 @@ fn rl_is_artifact_revoked_at(rl, content_hash, at): i64 {
         var e = vec_get(entries, i);
         var ehash = load64(e + 8);
         if (ehash != 0) {
-            if (streq(ehash, content_hash) == 1) {
+            if (streq(ehash, &q) == 1) {
                 var after = load64(e + 40);
-                if (after == 0) { return 1; }
-                if (at >= after) { return 1; }
+                if (after == 0) { return true; }
+                if (at >= after) { return true; }
             }
         }
         i = i + 1;
     }
-    return 0;
+    return false;
 }
 
 # Returns the number of entries in `rl` (not the number of distinct keys or hashes).
 fn rl_len(rl): i64 { return vec_len(load64(rl)); }
 # Returns 1 if `rl` has no entries, else 0.
-fn rl_is_empty(rl): i64 { if (rl_len(rl) == 0) { return 1; } return 0; }
+fn rl_is_empty(rl): bool { if (rl_len(rl) == 0) { return true; } return false; }
 
 # Adds each entry of `other` not already in `rl` (via rl_add, shared by pointer); returns
-# the count added. Duplicate = same key ID, content hash (0 matches 0) AND revoked_after, so
+# the count added — an entry with a malformed content hash adds its key's revocation alone, and is
+# skipped, not counted, when it names no key.
+# Duplicate = same key ID, content hash (0 matches 0; compared lowercase) AND revoked_after, so
 # a same-target entry with a different cutoff — e.g. an unconditional revocation next to a
 # conditional one — is added (3.13.1; revoked_after was not compared, so the _at queries
-# could miss the earlier cutoff).
+# could miss the earlier cutoff). An incoming entry whose key ID or content hash is not in
+# `rl`'s index cannot be a duplicate and is added without a scan, and a scan stops at the first
+# duplicate (3.14.1, POLSYS-12: every incoming entry was compared with every existing one, so
+# merging 5,000 new entries into 5,000 took 1.5 s). An incoming entry whose key ID and hash are
+# both indexed still scans `rl`.
 fn rl_merge(rl, other): i64 {
     var other_entries = load64(other);
     var olen = vec_len(other_entries);
+    var keys = load64(rl + 8);
+    var hashes = load64(rl + 16);
+    var q[136];
     var added = 0;
     var i = 0;
     while (i < olen) {
         var e = vec_get(other_entries, i);
-        # Check for duplicate
-        var dup = 0;
-        var our_entries = load64(rl);
-        var ulen = vec_len(our_entries);
-        var j = 0;
-        while (j < ulen) {
-            var oe = vec_get(our_entries, j);
-            var kid_match = 0;
-            var hash_match = 0;
-            if (load64(e) == 0) { if (load64(oe) == 0) { kid_match = 1; } }
-            else { if (load64(oe) != 0) { if (streq(load64(e), load64(oe)) == 1) { kid_match = 1; } } }
-            if (load64(e + 8) == 0) { if (load64(oe + 8) == 0) { hash_match = 1; } }
-            else { if (load64(oe + 8) != 0) { if (streq(load64(e + 8), load64(oe + 8)) == 1) { hash_match = 1; } } }
-            if (kid_match == 1) {
-                if (hash_match == 1) {
-                    if (load64(e + 40) == load64(oe + 40)) { dup = 1; }
+        var ekid = load64(e);
+        var ehash = load64(e + 8);
+        var hq = 0;                     # e's content hash lowercased (in q), or 0 for none
+        var ok = 1;
+        if (ehash != 0) {
+            if ((load8(ehash) & 0xFF) == 0) { ehash = 0; }   # "" = none (rl_add)
+        }
+        if (ehash != 0) {
+            if (_rev_hash_norm(ehash, 0 - 1, &q, 0) < 0) {
+                e = _rev_key_only(e);           # the key's revocation still counts
+                if (e == 0) { ok = 0; }
+            }
+            else { hq = &q; }
+        }
+        if (ok == 1) {
+            var scan = 1;
+            if (ekid != 0) { if (map_get(keys, ekid) == 0) { scan = 0; } }
+            if (hq != 0) { if (map_get(hashes, hq) == 0) { scan = 0; } }
+            var dup = 0;
+            if (scan == 1) {
+                var our_entries = load64(rl);
+                var ulen = vec_len(our_entries);
+                var j = 0;
+                while (j < ulen) {
+                    var oe = vec_get(our_entries, j);
+                    var okid = load64(oe);
+                    var ohash = load64(oe + 8);
+                    var kid_match = 0;
+                    var hash_match = 0;
+                    if (ekid == 0) { if (okid == 0) { kid_match = 1; } }
+                    else { if (okid != 0) { if (streq(ekid, okid) == 1) { kid_match = 1; } } }
+                    if (hq == 0) { if (ohash == 0) { hash_match = 1; } }
+                    else { if (ohash != 0) { if (streq(hq, ohash) == 1) { hash_match = 1; } } }
+                    if (kid_match == 1) {
+                        if (hash_match == 1) {
+                            if (load64(e + 40) == load64(oe + 40)) { dup = 1; break; }
+                        }
+                    }
+                    j = j + 1;
                 }
             }
-            j = j + 1;
-        }
-        if (dup == 0) {
-            rl_add(rl, e);
-            added = added + 1;
+            if (dup == 0) {
+                if (rl_add(rl, e) == SIGIL_ERR_NONE) { added = added + 1; }
+            }
         }
         i = i + 1;
     }
@@ -199,13 +333,16 @@ fn rl_merge(rl, other): i64 {
 
 # Allocates a 40-byte Crl (fl_alloc) with `version` and `issuer` (non-null C-string, stored
 # by pointer), issued_at = now, no next_update (0) and an empty entry vec. Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn crl_new(version, issuer): i64 {
     var c = fl_alloc(40);
+    if (c == 0) { return 0; }
     store64(c, version);
     store64(c + 8, issuer);
     store64(c + 16, clock_epoch_secs());
     store64(c + 24, 0);
     store64(c + 32, vec_new());
+    if (load64(c + 32) == 0) { return 0; }
     return c;
 }
 
@@ -230,17 +367,28 @@ fn crl_add_entry(c, entry): i64 {
     return c;
 }
 
-# Returns 1 if CRL `c` has a next_update and the current time is past it, else 0 (a CRL
-# with no next_update is never stale).
-fn crl_is_stale(c): i64 {
+# Internal: crl_is_stale at epoch time `now`. A CRL with no next_update is never stale; one with
+# a next_update is stale when `now` is past it, or when `now` <= 0 — the time is unknown (agnos's
+# clock_epoch_secs answers 0 when the RTC cannot be read), and an unknown time fails closed.
+fn _crl_is_stale_at(c, now): bool {
     var next = load64(c + 24);
-    if (next == 0) { return 0; }
-    if (clock_epoch_secs() > next) { return 1; }
-    return 0;
+    if (next == 0) { return false; }
+    if (now <= 0) { return true; }
+    if (now > next) { return true; }
+    return false;
+}
+
+# Returns 1 if CRL `c` has a next_update and the current time is past it, or is unknown
+# (clock_epoch_secs() <= 0: an unreadable RTC on agnos), else 0 (a CRL with no next_update is
+# never stale). 3.14.1 (SWEEP-12): an unknown time read as "not stale", so on a host with a dead
+# RTC a months-old CRL was reported fresh.
+fn crl_is_stale(c): bool {
+    return _crl_is_stale_at(c, clock_epoch_secs());
 }
 
 # Adds every entry of CRL `c` to revocation list `rl` via rl_add; returns the count
-# accepted (entries naming neither key nor hash are rejected). No dedupe or staleness check.
+# accepted (an entry naming neither key nor hash, or only a malformed hash, is rejected; one with a
+# key and a malformed hash revokes the key). No dedupe or staleness check.
 fn crl_apply_to(c, rl): i64 {
     var entries = load64(c + 32);
     var elen = vec_len(entries);
@@ -249,6 +397,10 @@ fn crl_apply_to(c, rl): i64 {
     while (i < elen) {
         var e = vec_get(entries, i);
         var result = rl_add(rl, e);
+        if (result != SIGIL_ERR_NONE) {
+            var ko = _rev_key_only(e);          # a malformed hash: still revoke the key
+            if (ko != 0) { result = rl_add(rl, ko); }
+        }
         if (result == SIGIL_ERR_NONE) { added = added + 1; }
         i = i + 1;
     }
@@ -269,51 +421,108 @@ fn crl_apply_to(c, rl): i64 {
 # empty, and missing fields as 0 (C-string null ptr).
 # ================================================================
 
-# Internal: emit one entry as a JSONL line into a str_builder.
-fn _rev_entry_to_jsonl(sb, e): i64 {
-    str_builder_add_cstr(sb, "{\"key_id\":");
-    if (rev_key_id(e) != 0) {
-        str_builder_add_cstr(sb, "\"");
-        _json_escape_cstr(sb, rev_key_id(e));
-        str_builder_add_cstr(sb, "\"");
-    } else {
-        str_builder_add_cstr(sb, "null");
-    }
-    str_builder_add_cstr(sb, ",\"content_hash\":");
-    if (rev_content_hash(e) != 0) {
-        str_builder_add_cstr(sb, "\"");
-        _json_escape_cstr(sb, rev_content_hash(e));
-        str_builder_add_cstr(sb, "\"");
-    } else {
-        str_builder_add_cstr(sb, "null");
-    }
-    str_builder_add_cstr(sb, ",\"reason\":\"");
-    _json_escape_cstr(sb, rev_reason(e));
-    str_builder_add_cstr(sb, "\",\"revoked_at\":");
-    str_builder_add_int(sb, rev_at(e));
-    str_builder_add_cstr(sb, ",\"revoked_by\":\"");
-    _json_escape_cstr(sb, rev_by(e));
-    str_builder_add_cstr(sb, "\",\"revoked_after\":");
-    str_builder_add_int(sb, rev_after(e));
-    str_builder_add_cstr(sb, "}\n");
-    return 0;
+# Internal: the JSONL writers below emit through these three helpers. Each takes the output
+# buffer `dst` and offset `pos` and returns the offset after what it appended; with `dst` = 0 it
+# only measures, so a writer runs once to size its buffer and once to fill it, and allocates
+# exactly once (3.14.1, POLSYS-7: they built in a str_builder, whose doubling buffers and the
+# final copy left ~4x the output on the never-freed bump heap on every save).
+
+# Internal: appends the C-string literal `lit` at dst[pos] (see above).
+fn _rj_emit_lit(dst, pos, lit): i64 {
+    var n = strlen(lit);
+    if (dst != 0) { memcpy(dst + pos, lit, n); }
+    return pos + n;
 }
 
-# Serialize a RevocationList to a JSONL C-string. Caller owns the
-# returned pointer (alloc'd). Returns 0 on OOM (not expected).
-fn rl_to_jsonl(rl): i64 {
-    var sb = str_builder_new();
-    var entries = load64(rl);
+# Internal: appends C-string `s` (0 = nothing) JSON-escaped at dst[pos] — the RFC 8259 set
+# _json_escape_cstr writes: `"`, `\`, \n \r \t \b \f, any other byte below 0x20 as \u00XX
+# (lowercase hex); every other byte verbatim.
+fn _rj_emit_esc(dst, pos, s): i64 {
+    if (s == 0) { return pos; }
+    var i = 0;
+    var c = load8(s) & 0xFF;
+    while (c != 0) {
+        var e = 0;
+        if (c == 34) { e = 34; }
+        elif (c == 92) { e = 92; }
+        elif (c == 10) { e = 110; }
+        elif (c == 13) { e = 114; }
+        elif (c == 9) { e = 116; }
+        elif (c == 8) { e = 98; }
+        elif (c == 12) { e = 102; }
+        if (e != 0) {
+            if (dst != 0) { store8(dst + pos, 92); store8(dst + pos + 1, e); }
+            pos = pos + 2;
+        } elif (c < 32) {
+            if (dst != 0) {
+                var hx = "0123456789abcdef";
+                memcpy(dst + pos, "\\u00", 4);
+                store8(dst + pos + 4, load8(hx + (c >> 4)));
+                store8(dst + pos + 5, load8(hx + (c & 15)));
+            }
+            pos = pos + 6;
+        } else {
+            if (dst != 0) { store8(dst + pos, c); }
+            pos = pos + 1;
+        }
+        i = i + 1;
+        c = load8(s + i) & 0xFF;
+    }
+    return pos;
+}
+
+# Internal: appends `v` in decimal (a leading '-' when negative, i64 min included) at dst[pos].
+fn _rj_emit_int(dst, pos, v): i64 {
+    var tmp[24];
+    var n = fmt_int_buf(v, &tmp);
+    if (dst != 0) { memcpy(dst + pos, &tmp, n); }
+    return pos + n;
+}
+
+# Internal: appends C-string `s` at dst[pos] as a quoted, escaped JSON string, or `null` for 0.
+fn _rj_emit_str_or_null(dst, pos, s): i64 {
+    if (s == 0) { return _rj_emit_lit(dst, pos, "null"); }
+    pos = _rj_emit_lit(dst, pos, "\"");
+    pos = _rj_emit_esc(dst, pos, s);
+    return _rj_emit_lit(dst, pos, "\"");
+}
+
+# Internal: appends entry `e` as one JSONL line at dst[pos] (dst = 0 measures; see above).
+fn _rev_entry_emit(dst, pos, e): i64 {
+    pos = _rj_emit_lit(dst, pos, "{\"key_id\":");
+    pos = _rj_emit_str_or_null(dst, pos, rev_key_id(e));
+    pos = _rj_emit_lit(dst, pos, ",\"content_hash\":");
+    pos = _rj_emit_str_or_null(dst, pos, rev_content_hash(e));
+    pos = _rj_emit_lit(dst, pos, ",\"reason\":\"");
+    pos = _rj_emit_esc(dst, pos, rev_reason(e));
+    pos = _rj_emit_lit(dst, pos, "\",\"revoked_at\":");
+    pos = _rj_emit_int(dst, pos, rev_at(e));
+    pos = _rj_emit_lit(dst, pos, ",\"revoked_by\":\"");
+    pos = _rj_emit_esc(dst, pos, rev_by(e));
+    pos = _rj_emit_lit(dst, pos, "\",\"revoked_after\":");
+    pos = _rj_emit_int(dst, pos, rev_after(e));
+    return _rj_emit_lit(dst, pos, "}\n");
+}
+
+# Internal: appends every entry of the vec `entries` at dst[pos], one line each.
+fn _rev_entries_emit(dst, pos, entries): i64 {
     var elen = vec_len(entries);
     var i = 0;
     while (i < elen) {
-        _rev_entry_to_jsonl(sb, vec_get(entries, i));
+        pos = _rev_entry_emit(dst, pos, vec_get(entries, i));
         i = i + 1;
     }
-    # Return C-string: copy builder's underlying buf + terminator.
-    var total = load64(sb + 8);
+    return pos;
+}
+
+# Serialize a RevocationList to a JSONL C-string, one line per entry. Caller owns the
+# returned pointer (alloc'd, sized exactly). Returns 0 if the allocation fails.
+fn rl_to_jsonl(rl): i64 {
+    var entries = load64(rl);
+    var total = _rev_entries_emit(0, 0, entries);
     var out = alloc(total + 1);
-    memcpy(out, load64(sb), total);
+    if (out == 0) { return 0; }
+    _rev_entries_emit(out, 0, entries);
     store8(out + total, 0);
     return out;
 }
@@ -322,99 +531,209 @@ fn rl_to_jsonl(rl): i64 {
 # stack `var rjb[32]` per parse), not in module globals, so concurrent parses cannot
 # overwrite each other's results (3.13.1; through 3.13.0 these were globals):
 #   rj+0   the string the last _rj_parse_string produced (fresh alloc'd C-string, or 0)
-#   rj+8   1 if that string's closing quote was found (a line cut mid-string must be
-#          rejected, not loaded with a truncated value), else 0
+#   rj+8   1 if that string was closed and well formed (a line cut mid-string, or a string
+#          holding a malformed escape, must be rejected, not loaded), else 0
 #   rj+16  1 if the last _rj_member_end / _rj_object_open reached the object's '}'
 #   rj+24  the value of the last successful _rj_parse_int
 
-# Internal: parse the quoted value at data[pos] (the opening quote). Returns the offset
-# just past the closing quote. Writes a fresh C-string copy of the contents to rj+0; sets
-# rj+0 to 0 and returns pos unchanged if data[pos] is not a quote. Never reads at or past
-# `end`: a backslash that is the last byte ends the scan with the string unclosed.
+# Internal: the value of the four hex digits at data[p .. p + 4), or -1 if any is not one.
+fn _rj_hex4(data, p): i64 {
+    var v = 0;
+    var k = 0;
+    while (k < 4) {
+        var d = _rev_hex_val(load8(data + p + k) & 0xFF);
+        if (d < 0) { return 0 - 1; }
+        v = (v << 4) | d;
+        k = k + 1;
+    }
+    return v;
+}
+
+# Internal: scans the JSON string whose opening quote is at data[pos] (the caller has checked
+# that byte), checking every escape against RFC 8259: \" \\ \/ \b \f \n \r \t, or \u and exactly
+# four hex digits naming a code point other than U+0000, where a high surrogate must be followed
+# by a \u low surrogate and a lone low surrogate is refused. A raw byte below 0x20 is refused too
+# (JSON requires it escaped). Stores 1 in *st for a closed, well-formed string, 0 when no
+# closing quote comes before `end`, -1 for a closed string holding anything refused. Returns the
+# offset just past the closing quote, or `end` if there is none. Never reads at or past `end`.
+# 3.14.1 (POLSYS-8): a malformed \u was decoded anyway — non-hex digits as 0, a short one as a
+# NUL that cut the string, a code point to its low byte — so distinct strings aliased.
+fn _rj_scan_string(data, pos, end, st): i64 {
+    store64(st, 0);
+    var bad = 0;
+    var p = pos + 1;
+    while (p < end) {
+        var c = load8(data + p) & 0xFF;
+        if (c == 34) {
+            if (bad == 0) { store64(st, 1); }
+            else { store64(st, 0 - 1); }
+            return p + 1;
+        }
+        if (c < 32) { bad = 1; p = p + 1; }
+        elif (c != 92) { p = p + 1; }
+        else {
+            # A backslash as the last byte has no next char: the string is unclosed (3.13.1 —
+            # this read one byte past `end`).
+            if (p + 1 >= end) { return end; }
+            var e = load8(data + p + 1) & 0xFF;
+            if (e == 117) {
+                var v = 0 - 1;
+                if (p + 6 <= end) { v = _rj_hex4(data, p + 2); }
+                if (v <= 0) { bad = 1; p = p + 2; }
+                elif (v >= 0xDC00) {
+                    if (v <= 0xDFFF) { bad = 1; }     # a lone low surrogate
+                    p = p + 6;
+                } elif (v >= 0xD800) {
+                    # A high surrogate: a \u low surrogate must follow.
+                    var lo = 0 - 1;
+                    if (p + 12 <= end) {
+                        if ((load8(data + p + 6) & 0xFF) == 92) {
+                            if ((load8(data + p + 7) & 0xFF) == 117) { lo = _rj_hex4(data, p + 8); }
+                        }
+                    }
+                    if (lo >= 0xDC00) {
+                        if (lo <= 0xDFFF) { p = p + 12; }
+                        else { bad = 1; p = p + 6; }
+                    } else { bad = 1; p = p + 6; }
+                } else { p = p + 6; }
+            } else {
+                var okc = 0;
+                if (e == 34) { okc = 1; }
+                elif (e == 92) { okc = 1; }
+                elif (e == 47) { okc = 1; }
+                elif (e == 98) { okc = 1; }
+                elif (e == 102) { okc = 1; }
+                elif (e == 110) { okc = 1; }
+                elif (e == 114) { okc = 1; }
+                elif (e == 116) { okc = 1; }
+                if (okc == 0) { bad = 1; }
+                p = p + 2;
+            }
+        }
+    }
+    return end;
+}
+
+# Internal: writes code point `v` (U+0001 .. U+10FFFF, no surrogate) as UTF-8 at `out`; returns
+# the byte count (1 to 4).
+fn _rj_put_utf8(out, v): i64 {
+    if (v < 0x80) { store8(out, v); return 1; }
+    if (v < 0x800) {
+        store8(out, 0xC0 | (v >> 6));
+        store8(out + 1, 0x80 | (v & 0x3F));
+        return 2;
+    }
+    if (v < 0x10000) {
+        store8(out, 0xE0 | (v >> 12));
+        store8(out + 1, 0x80 | ((v >> 6) & 0x3F));
+        store8(out + 2, 0x80 | (v & 0x3F));
+        return 3;
+    }
+    store8(out, 0xF0 | (v >> 18));
+    store8(out + 1, 0x80 | ((v >> 12) & 0x3F));
+    store8(out + 2, 0x80 | ((v >> 6) & 0x3F));
+    store8(out + 3, 0x80 | (v & 0x3F));
+    return 4;
+}
+
+# Internal: decodes the content of a string _rj_scan_string accepted (st = 1) —
+# data[start .. start + raw_len), between the quotes — into `out` and NUL-terminates it. `out`
+# needs raw_len + 1 bytes: no escape decodes longer than it is spelled. A \u escape becomes the
+# code point's UTF-8, a surrogate pair one 4-byte sequence. Returns the decoded length.
+fn _rj_decode_into(data, start, raw_len, out): i64 {
+    var w = 0;
+    var r = 0;
+    while (r < raw_len) {
+        var c = load8(data + start + r) & 0xFF;
+        if (c != 92) {
+            store8(out + w, c);
+            w = w + 1;
+            r = r + 1;
+        } else {
+            var e = load8(data + start + r + 1) & 0xFF;
+            if (e == 117) {
+                var v = _rj_hex4(data, start + r + 2);
+                r = r + 6;
+                if (v >= 0xD800) {
+                    if (v <= 0xDBFF) {
+                        var lo = _rj_hex4(data, start + r + 2);
+                        v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                        r = r + 6;
+                    }
+                }
+                w = w + _rj_put_utf8(out + w, v);
+            } else {
+                var b = e;                      # \" \\ \/
+                if (e == 110) { b = 10; }
+                elif (e == 114) { b = 13; }
+                elif (e == 116) { b = 9; }
+                elif (e == 98) { b = 8; }
+                elif (e == 102) { b = 12; }
+                store8(out + w, b);
+                w = w + 1;
+                r = r + 2;
+            }
+        }
+    }
+    store8(out + w, 0);
+    return w;
+}
+
+# Internal: a fresh alloc'd C-string of the decoded content of the string _rj_scan_string
+# accepted at data[start .. start + raw_len), or 0 if the allocation fails.
+fn _rj_copy_string(data, start, raw_len): i64 {
+    var out = alloc(raw_len + 1);
+    if (out == 0) { return 0; }
+    _rj_decode_into(data, start, raw_len, out);
+    return out;
+}
+
+# Internal: the member name whose quoted string starts at data[pos], decoded into the caller's
+# 128-byte stack buffer `kb` (no allocation: a name is only compared). Returns the offset just
+# past its closing quote, or -1 if it is no closed, well-formed string. A name of 128 raw bytes or
+# more is left as "" — it names no member any loader reads (each is at most 13 bytes, and an
+# escape spells one byte in at most 6).
+fn _rj_member_name(data, pos, end, kb): i64 {
+    store8(kb, 0);
+    if (pos >= end) { return 0 - 1; }
+    if ((load8(data + pos) & 0xFF) != 34) { return 0 - 1; }
+    var st = 0;
+    var e = _rj_scan_string(data, pos, end, &st);
+    if (st != 1) { return 0 - 1; }
+    var raw = e - pos - 2;
+    if (raw < 128) { _rj_decode_into(data, pos + 1, raw, kb); }
+    return e;
+}
+
+# Internal: parse the quoted value at data[pos] (the opening quote). Returns the offset just
+# past the closing quote (or `end` if there is none). Writes a fresh alloc'd C-string of the
+# decoded contents to rj+0 and 1 to rj+8 — only for a closed, well-formed string
+# (_rj_scan_string); otherwise both stay 0 and nothing is allocated. Returns pos unchanged, with
+# rj+0 = 0, if data[pos] is not a quote. Never reads at or past `end`. Used by verify.cyr's
+# trust-store loader and audit.cyr's journal loader; the policy loaders scan and decode with the
+# helpers above, so a name or ignored value is never copied.
 fn _rj_parse_string(rj, data, pos, end): i64 {
     store64(rj, 0);
     store64(rj + 8, 0);
     if (pos >= end) { return pos; }
     if ((load8(data + pos) & 0xFF) != 34) { return pos; }
-    pos = pos + 1;
-    # First pass: find closing quote, handling escapes (\" and \\)
-    # so an embedded quote does not end the string prematurely.
-    var start = pos;
-    while (pos < end) {
-        var c = load8(data + pos) & 0xFF;
-        if (c == 92) {
-            # Escape sequence — skip the next char (it's part of the value). A backslash
-            # as the last byte has no next char: stop at `end` (3.13.1 — this read one byte
-            # past `end`).
-            if (pos + 1 >= end) { pos = end; break; }
-            pos = pos + 2;
-        } elif (c == 34) {
-            break;
-        } else {
-            pos = pos + 1;
-        }
-    }
-    # Second pass: copy content, unescaping \x → x for \" \\ \n \r \t \b \f.
-    # \uXXXX is rejected as non-ASCII.  #skip-lint: \u-escape notation, not a deferral
-    # (The caller's writer only emits control chars as \uNNNN for bytes < 32;
-    # we decode those back to the raw byte.)
-    var raw_len = pos - start;
-    var out = alloc(raw_len + 1);
-    var w = 0;
-    var r = 0;
-    while (r < raw_len) {
-        var c = load8(data + start + r) & 0xFF;
-        if (c == 92) {
-            r = r + 1;
-            if (r >= raw_len) { break; }
-            var ec = load8(data + start + r) & 0xFF;
-            if (ec == 110) { store8(out + w, 10); }     # \n
-            elif (ec == 114) { store8(out + w, 13); }   # \r
-            elif (ec == 116) { store8(out + w, 9); }    # \t
-            elif (ec == 98)  { store8(out + w, 8); }    # \b
-            elif (ec == 102) { store8(out + w, 12); }   # \f
-            elif (ec == 117) {
-                # \uXXXX — read 4 hex digits, emit as byte if ≤ 0xFF  #skip-lint: \u-escape notation, not a deferral
-                if (r + 4 < raw_len) {
-                    var v = 0;
-                    var k = 1;
-                    while (k <= 4) {
-                        var h = load8(data + start + r + k) & 0xFF;
-                        var d = 0;
-                        if (h >= 48) { if (h <= 57) { d = h - 48; } }
-                        if (h >= 97) { if (h <= 102) { d = h - 87; } }
-                        if (h >= 65) { if (h <= 70)  { d = h - 55; } }
-                        v = (v << 4) | d;
-                        k = k + 1;
-                    }
-                    store8(out + w, v & 0xFF);
-                    r = r + 4;
-                }
-            } else {
-                # \" \\ / and any other → pass through the second char.
-                store8(out + w, ec);
-            }
-            r = r + 1;
-            w = w + 1;
-        } else {
-            store8(out + w, c);
-            r = r + 1;
-            w = w + 1;
-        }
-    }
-    store8(out + w, 0);
+    var st = 0;
+    var e = _rj_scan_string(data, pos, end, &st);
+    if (st != 1) { return e; }
+    var out = _rj_copy_string(data, pos + 1, e - pos - 2);
+    if (out == 0) { return e; }
     store64(rj, out);
-    if (pos < end) { pos = pos + 1; store64(rj + 8, 1); }   # skip closing quote
-    return pos;
+    store64(rj + 8, 1);
+    return e;
 }
 
 # Internal: 1 if byte `c` is JSON whitespace (space, tab, LF, CR), else 0.
-fn _rj_is_ws(c): i64 {
-    if (c == 32) { return 1; }
-    if (c == 9) { return 1; }
-    if (c == 10) { return 1; }
-    if (c == 13) { return 1; }
-    return 0;
+fn _rj_is_ws(c): bool {
+    if (c == 32) { return true; }
+    if (c == 9) { return true; }
+    if (c == 10) { return true; }
+    if (c == 13) { return true; }
+    return false;
 }
 
 # Internal: returns the first offset >= `pos` in data[..end) that is not JSON whitespace.
@@ -470,9 +789,9 @@ fn _rj_object_open(rj, data, end): i64 {
 
 # Internal: 1 if only JSON whitespace follows `pos` in data[..end) (the object was the
 # whole line), else 0.
-fn _rj_at_line_end(data, pos, end): i64 {
-    if (_rj_skip_ws(data, pos, end) == end) { return 1; }
-    return 0;
+fn _rj_at_line_end(data, pos, end): bool {
+    if (_rj_skip_ws(data, pos, end) == end) { return true; }
+    return false;
 }
 
 # Internal: after a key string ending at `pos`, skips JSON whitespace, requires ':', then
@@ -527,16 +846,18 @@ fn _rj_parse_int(rj, data, pos, end): i64 {
     return pos;
 }
 
-# Internal: skips one scalar JSON value at data[pos] — a closed string, null / true / false,
-# or a strict integer (_rj_parse_int) — for a field the caller does not read. Returns the
+# Internal: skips one scalar JSON value at data[pos] — a closed, well-formed string, null / true /
+# false, or a strict integer (_rj_parse_int) — for a field the caller does not read. Returns the
 # offset just past it (for an integer, of the ',' / '}' after it), or -1 if it is none of
-# those (nested objects / arrays are not accepted).
+# those (nested objects / arrays are not accepted). A string is scanned, never copied (3.14.1,
+# POLSYS-7: each skipped value was copied onto the never-freed bump heap).
 fn _rj_skip_value(rj, data, pos, end): i64 {
     if (pos >= end) { return 0 - 1; }
     if ((load8(data + pos) & 0xFF) == 34) {
-        pos = _rj_parse_string(rj, data, pos, end);
-        if (load64(rj + 8) == 0) { return 0 - 1; }
-        return pos;
+        var st = 0;
+        var e = _rj_scan_string(data, pos, end, &st);
+        if (st != 1) { return 0 - 1; }
+        return e;
     }
     var p = _rj_match_lit(data, pos, end, "null");
     if (p >= 0) { return p; }
@@ -550,50 +871,69 @@ fn _rj_skip_value(rj, data, pos, end): i64 {
 # Parse a single JSONL entry line into a fresh RevocationEntry.
 # Returns entry ptr, or 0 on malformed input. The line must be exactly one flat JSON object
 # ('{' "key": value, ... '}', JSON whitespace allowed between tokens, nothing after the
-# '}'), every string closed, and revoked_at / revoked_after strict i64 integers
-# (_rj_parse_int). A line cut short (a truncated file's last record) or carrying a junk,
-# fractional or overflowing number is therefore rejected, never loaded as an entry.
-fn _rev_entry_from_jsonl(line, llen): i64 {
+# '}'), every string closed and well formed (_rj_scan_string), revoked_at / revoked_after
+# strict i64 integers (_rj_parse_int), and a content_hash, when present, 64 / 96 / 128 hex
+# digits (stored lowercase; 3.14.1, VT-2). A line cut short (a truncated file's last record) or
+# carrying a junk, fractional or overflowing number or a malformed escape is therefore
+# rejected, never loaded as an entry. Nothing is allocated until the whole line has validated —
+# then only the four strings the entry keeps (3.14.1, POLSYS-7: every member name, ignored
+# value and rejected line was copied onto the never-freed bump heap).
+# 3.14.1: a line that names a key beside a malformed content hash loads as the key's revocation
+# alone, and *out_lost (unless 0) is set to 1 so the loader counts it bad — the key is revoked and
+# the operator still hears that the line was not loaded whole.
+fn _rev_entry_from_jsonl_ex(line, llen, out_lost): i64 {
     var rjb[32];
     memset(&rjb, 0, 32);
     var rj = &rjb;
+    var kb[128];
     # Six fields: key_id, content_hash, reason, revoked_at, revoked_by, revoked_after, in
     # any order. key_id / content_hash / reason / revoked_by take a string or null (null =
-    # 0 / ""); unknown fields take any scalar and are ignored.
-    var key_id = 0;
-    var chash = 0;
-    var reason = 0;
-    var revoked_by = 0;
+    # 0 / ""); unknown fields take any scalar and are ignored. A string field is recorded as
+    # its raw span (offset of the content, length) and copied only once the line validates;
+    # offset -1 = absent or null.
+    var kid_at = 0 - 1;
+    var kid_n = 0;
+    var hash_at = 0 - 1;
+    var hash_n = 0;
+    var reason_at = 0 - 1;
+    var reason_n = 0;
+    var by_at = 0 - 1;
+    var by_n = 0;
     var revoked_at = 0;
     var revoked_after = 0;
 
     var pos = _rj_object_open(rj, line, llen);
     if (pos < 0) { return 0; }
     while (load64(rj + 16) == 0) {
-        if (pos >= llen) { return 0; }
-        if ((load8(line + pos) & 0xFF) != 34) { return 0; }
-        pos = _rj_parse_string(rj, line, pos, llen);
-        var k = load64(rj);
-        if (load64(rj + 8) == 0) { return 0; }
+        pos = _rj_member_name(line, pos, llen, &kb);
+        if (pos < 0) { return 0; }
         pos = _rj_expect_colon(line, pos, llen);
         if (pos < 0) { return 0; }
-        if (streq(k, "revoked_at") == 1) {
+        if (streq(&kb, "revoked_at") == 1) {
             pos = _rj_parse_int(rj, line, pos, llen);
             if (pos < 0) { return 0; }
             revoked_at = load64(rj + 24);
-        } elif (streq(k, "revoked_after") == 1) {
+        } elif (streq(&kb, "revoked_after") == 1) {
             pos = _rj_parse_int(rj, line, pos, llen);
             if (pos < 0) { return 0; }
             revoked_after = load64(rj + 24);
         } elif ((load8(line + pos) & 0xFF) == 34) {
-            pos = _rj_parse_string(rj, line, pos, llen);
-            if (load64(rj + 8) == 0) { return 0; }
-            var v = load64(rj);
-            if (streq(k, "key_id") == 1) { key_id = v; }
-            elif (streq(k, "content_hash") == 1) { chash = v; }
-            elif (streq(k, "reason") == 1) { reason = v; }
-            elif (streq(k, "revoked_by") == 1) { revoked_by = v; }
+            var st = 0;
+            var e = _rj_scan_string(line, pos, llen, &st);
+            if (st != 1) { return 0; }
+            var vat = pos + 1;
+            var vn = e - pos - 2;
+            if (streq(&kb, "key_id") == 1) { kid_at = vat; kid_n = vn; }
+            elif (streq(&kb, "content_hash") == 1) { hash_at = vat; hash_n = vn; }
+            elif (streq(&kb, "reason") == 1) { reason_at = vat; reason_n = vn; }
+            elif (streq(&kb, "revoked_by") == 1) { by_at = vat; by_n = vn; }
+            pos = e;
         } else {
+            # A non-string value: null (a string field stays absent) or an ignored scalar.
+            if (streq(&kb, "key_id") == 1) { kid_at = 0 - 1; }
+            elif (streq(&kb, "content_hash") == 1) { hash_at = 0 - 1; }
+            elif (streq(&kb, "reason") == 1) { reason_at = 0 - 1; }
+            elif (streq(&kb, "revoked_by") == 1) { by_at = 0 - 1; }
             pos = _rj_skip_value(rj, line, pos, llen);
             if (pos < 0) { return 0; }
         }
@@ -602,33 +942,79 @@ fn _rev_entry_from_jsonl(line, llen): i64 {
     }
     if (_rj_at_line_end(line, pos, llen) == 0) { return 0; }
 
-    if (reason == 0) { reason = ""; }
-    if (revoked_by == 0) { revoked_by = ""; }
-    var e = revocation_entry_new(key_id, chash, reason, revoked_by);
-    store64(e + 24, revoked_at);
-    store64(e + 40, revoked_after);
-    return e;
+    # The content hash is checked before anything is copied, then copied lowercase. Spelled
+    # plainly it is checked in place; one spelled with escapes (an escape spells a digit in at
+    # most 6 bytes, and a valid hash is at most 128 digits) is decoded into a stack buffer first.
+    var chash = 0;
+    if (hash_n == 0) { hash_at = 0 - 1; }   # "" = no hash, like null
+    if (hash_at >= 0) {
+        var lh[136];
+        var hn = _rev_hash_norm(line + hash_at, hash_n, &lh, 0);
+        if (hn < 0) {
+            if (hash_n <= 768) {
+                var hb[776];
+                _rj_decode_into(line, hash_at, hash_n, &hb);
+                hn = _rev_hash_norm(&hb, 0 - 1, &lh, 0);
+            }
+        }
+        if (hn < 0) {
+            if (kid_at < 0 || kid_n <= 0) { return 0; }
+            if (out_lost != 0) { store64(out_lost, 1); }
+        } else {
+            chash = alloc(hn + 1);
+            if (chash == 0) { return 0; }
+            memcpy(chash, &lh, hn + 1);
+        }
+    }
+    var key_id = 0;
+    if (kid_at >= 0) {
+        key_id = _rj_copy_string(line, kid_at, kid_n);
+        if (key_id == 0) { return 0; }
+    }
+    var reason = "";
+    if (reason_at >= 0) {
+        reason = _rj_copy_string(line, reason_at, reason_n);
+        if (reason == 0) { return 0; }
+    }
+    var revoked_by = "";
+    if (by_at >= 0) {
+        revoked_by = _rj_copy_string(line, by_at, by_n);
+        if (revoked_by == 0) { return 0; }
+    }
+    var ent = revocation_entry_new(key_id, chash, reason, revoked_by);
+    if (ent == 0) { return 0; }
+    store64(ent + 24, revoked_at);
+    store64(ent + 40, revoked_after);
+    return ent;
 }
 
-# Load a RevocationList from JSONL content (rl_from_jsonl, below): always a list, never 0.
+# _rev_entry_from_jsonl_ex without the lost-hash flag.
+fn _rev_entry_from_jsonl(line, llen): i64 { return _rev_entry_from_jsonl_ex(line, llen, 0); }
+
+# Load a RevocationList from JSONL content (rl_from_jsonl, below): always a list, 0 only when
+# memory for the list itself cannot be allocated.
 # Invalid entries in the stream are skipped rather than aborting —
 # callers building a fresh list from a third-party CRL should not
 # be taken down by a single malformed line — and each rejected line
-# is counted, readable through rl_load_bad_count(). Well-formed
+# is counted, readable through rl_load_bad_count() (or, per call, the _ex variants). Well-formed
 # output from our own writer always round-trips cleanly.
 var _rl_load_bad = 0;
 
-# Returns how many lines the most recent rl_from_jsonl parse rejected (rl_load parses via
-# it). The count is taken per call and published when the parse finishes, so concurrent
-# parses cannot corrupt each other's count; this reports the one that finished last.
+# Returns how many lines the most recent rl_from_jsonl parse rejected (rl_load parses via it,
+# and the _ex variants publish here too). One process-wide value: a parse on another thread can
+# replace it before this thread reads it, so a multi-threaded caller takes the count from
+# rl_from_jsonl_ex / rl_load_ex instead (3.14.1, POLSYS-6).
 fn rl_load_bad_count(): i64 { return _rl_load_bad; }
 
 # Parses `content_len` bytes of JSONL into a new RevocationList (one entry per line, empty
-# lines skipped). Malformed or rl_add-rejected lines are skipped and counted (see
-# rl_load_bad_count). Returns the list, possibly empty.
-fn rl_from_jsonl(content, content_len): i64 {
+# lines skipped). Malformed or rl_add-rejected lines are skipped and counted: the count is
+# stored in *out_bad (unless `out_bad` is 0) — this call's own count, whatever other threads
+# load meanwhile (3.14.1, POLSYS-6) — and published to rl_load_bad_count. Returns the list,
+# possibly empty.
+fn rl_from_jsonl_ex(content, content_len, out_bad): i64 {
     var bad = 0;
     var rl = revocation_list_new();
+    if (rl == 0) { return 0; }
     var pos = 0;
     while (pos < content_len) {
         # Find end of line
@@ -639,23 +1025,50 @@ fn rl_from_jsonl(content, content_len): i64 {
         }
         var llen = pos - start;
         if (llen > 0) {
-            var e = _rev_entry_from_jsonl(content + start, llen);
+            var lost = 0;
+            var e = _rev_entry_from_jsonl_ex(content + start, llen, &lost);
             if (e == 0) { bad = bad + 1; }
             else {
-                if (rl_add(rl, e) != SIGIL_ERR_NONE) { bad = bad + 1; }
+                bad = bad + lost;
+                if (rl_add(rl, e) != SIGIL_ERR_NONE) {
+                    fl_free(e);
+                    bad = bad + 1;
+                }
             }
         }
         if (pos < content_len) { pos = pos + 1; }   # skip '\n'
     }
+    if (out_bad != 0) { store64(out_bad, bad); }
     _rl_load_bad = bad;
     return rl;
 }
 
-# File wrappers — idiomatic "save/load via path" shortcuts.
+# Parses `content_len` bytes of JSONL into a new RevocationList (one entry per line, empty
+# lines skipped). Malformed or rl_add-rejected lines are skipped and counted (see
+# rl_load_bad_count; rl_from_jsonl_ex returns the count per call). Returns the list, possibly
+# empty.
+fn rl_from_jsonl(content, content_len): i64 {
+    return rl_from_jsonl_ex(content, content_len, 0);
+}
+
+# Writes `rl` to `path` as JSONL (rl_to_jsonl's format), replacing the file atomically
+# (file_write_atomic: a sibling temp file, fsynced, then renamed over `path`, so a crash,
+# ENOSPC or RLIMIT_FSIZE mid-save leaves the previous list whole). An existing file keeps its
+# permission bits, a new one is 0644 less the umask, and a symlink at `path` is replaced by the
+# file rather than written through (as sv_save_trust_store and keyring_save do). The text is
+# built in one exactly-sized buffer that is freed afterwards. Returns SIGIL_ERR_NONE or
+# SIGIL_ERR_IO. 3.14.1 (POLSYS-2): the file was truncated before it was written, so a failed
+# save dropped every revocation past the cut from disk.
 fn rl_save(rl, path): i64 {
-    var jsonl = rl_to_jsonl(rl);
-    var n = file_write_all(path, jsonl, strlen(jsonl));
-    if (n < 0) { return SIGIL_ERR_IO; }
+    var entries = load64(rl);
+    var total = _rev_entries_emit(0, 0, entries);
+    var buf = fl_alloc(total + 1);
+    if (buf == 0) { return SIGIL_ERR_IO; }
+    _rev_entries_emit(buf, 0, entries);
+    store8(buf + total, 0);
+    var rc = file_write_atomic(path, buf, total);
+    fl_free(buf);
+    if (rc != 0) { return SIGIL_ERR_IO; }
     return SIGIL_ERR_NONE;
 }
 
@@ -665,12 +1078,14 @@ enum RjLimits { RJ_MAX_FILE_BYTES = 67108864; }   # 64 MiB
 
 # Reads the whole file at `path` into a fresh fl_alloc buffer — the caller fl_frees it once
 # parsed — and stores its length in *out_len. Returns 0 (length 0) if the file cannot be
-# opened or read (a read error is not end-of-file), is larger than RJ_MAX_FILE_BYTES, or
-# memory runs out. 3.13.1: the loaders used file_read_whole, whose bump-heap buffer is never
-# reclaimed (each load cost ~2x the file size for the life of the process) and had no cap.
+# opened or read (a read error is not end-of-file), is not a regular file, is larger than
+# RJ_MAX_FILE_BYTES, or memory runs out. 3.13.1: the loaders used file_read_whole, whose
+# bump-heap buffer is never reclaimed (each load cost ~2x the file size for the life of the
+# process) and had no cap. 3.14.1 (SWEEP-9): it opens through _trust_open_regular, so a FIFO at
+# the path is refused without blocking (a bare O_RDONLY open of one blocked forever).
 fn _rj_read_file(path, out_len): i64 {
     store64(out_len, 0);
-    var fd = file_open(path, O_RDONLY, 0);
+    var fd = _trust_open_regular(path);
     if (fd < 0) { return 0; }
     var cap = 4096;
     var buf = fl_alloc(cap + 1);
@@ -700,17 +1115,29 @@ fn _rj_read_file(path, out_len): i64 {
     return buf;
 }
 
-# Reads the whole file at `path` (up to RJ_MAX_FILE_BYTES; larger is an error, never
-# truncated) and parses it with rl_from_jsonl, so a cut or malformed final line is counted
-# in rl_load_bad_count, never loaded. Returns the new RevocationList, or 0 if the file cannot
-# be opened or read or is too large.
-fn rl_load(path): i64 {
+# Reads the whole file at `path` (a regular file of up to RJ_MAX_FILE_BYTES; larger is an
+# error, never truncated) and parses it with rl_from_jsonl_ex, so a cut or malformed final line
+# is counted, never loaded: the count goes to *out_bad (unless `out_bad` is 0; 0 when nothing
+# was parsed) and to rl_load_bad_count. Returns the new RevocationList, or 0 if the file cannot
+# be opened or read, is not a regular file (a FIFO is refused without blocking), or is too
+# large.
+fn rl_load_ex(path, out_bad): i64 {
+    if (out_bad != 0) { store64(out_bad, 0); }
     var n = 0;
     var buf = _rj_read_file(path, &n);
     if (buf == 0) { return 0; }
-    var rl = rl_from_jsonl(buf, n);
+    var rl = rl_from_jsonl_ex(buf, n, out_bad);
     fl_free(buf);
     return rl;
+}
+
+# Reads the whole file at `path` (a regular file of up to RJ_MAX_FILE_BYTES; larger is an
+# error, never truncated) and parses it with rl_from_jsonl, so a cut or malformed final line is
+# counted in rl_load_bad_count (rl_load_ex returns the count per call), never loaded. Returns
+# the new RevocationList, or 0 if the file cannot be opened or read, is not a regular file (a
+# FIFO is refused without blocking), or is too large.
+fn rl_load(path): i64 {
+    return rl_load_ex(path, 0);
 }
 
 # ================================================================
@@ -718,62 +1145,62 @@ fn rl_load(path): i64 {
 # entries in the same format as rl_to_jsonl.
 # ================================================================
 
+# Internal: appends CRL `c` as JSONL at dst[pos] (dst = 0 measures): the header line, then one
+# line per entry.
+fn _crl_emit(dst, pos, c): i64 {
+    pos = _rj_emit_lit(dst, pos, "{\"version\":");
+    pos = _rj_emit_int(dst, pos, crl_version(c));
+    pos = _rj_emit_lit(dst, pos, ",\"issuer\":\"");
+    pos = _rj_emit_esc(dst, pos, crl_issuer(c));
+    pos = _rj_emit_lit(dst, pos, "\",\"issued_at\":");
+    pos = _rj_emit_int(dst, pos, crl_issued_at(c));
+    pos = _rj_emit_lit(dst, pos, ",\"next_update\":");
+    pos = _rj_emit_int(dst, pos, crl_next_update(c));
+    pos = _rj_emit_lit(dst, pos, "}\n");
+    return _rev_entries_emit(dst, pos, crl_entries(c));
+}
+
 # Serializes CRL `c` to JSONL: a header line (version, issuer, issued_at, next_update), then
-# one line per entry as in rl_to_jsonl. Returns a freshly alloc'd NUL-terminated C-string.
+# one line per entry as in rl_to_jsonl. Returns a freshly alloc'd NUL-terminated C-string (sized
+# exactly), or 0 if the allocation fails.
 fn crl_to_jsonl(c): i64 {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "{\"version\":");
-    str_builder_add_int(sb, crl_version(c));
-    str_builder_add_cstr(sb, ",\"issuer\":\"");
-    _json_escape_cstr(sb, crl_issuer(c));
-    str_builder_add_cstr(sb, "\",\"issued_at\":");
-    str_builder_add_int(sb, crl_issued_at(c));
-    str_builder_add_cstr(sb, ",\"next_update\":");
-    str_builder_add_int(sb, crl_next_update(c));
-    str_builder_add_cstr(sb, "}\n");
-    var entries = crl_entries(c);
-    var elen = vec_len(entries);
-    var i = 0;
-    while (i < elen) {
-        _rev_entry_to_jsonl(sb, vec_get(entries, i));
-        i = i + 1;
-    }
-    var total = load64(sb + 8);
+    var total = _crl_emit(0, 0, c);
     var out = alloc(total + 1);
-    memcpy(out, load64(sb), total);
+    if (out == 0) { return 0; }
+    _crl_emit(out, 0, c);
     store8(out + total, 0);
     return out;
 }
 
 # Parse the CRL header line. Returns new Crl struct with the entries
 # vec initialized empty. Returns 0 on failure: the line must be one flat JSON object (as for
-# _rev_entry_from_jsonl), issuer a closed string, and version / issued_at / next_update
-# strict i64 integers (_rj_parse_int). Fails closed: a header whose next_update is junk,
-# fractional, overflowing, quoted or null yields no CRL at all rather than one that
+# _rev_entry_from_jsonl), issuer a closed, well-formed string, and version / issued_at /
+# next_update strict i64 integers (_rj_parse_int). Fails closed: a header whose next_update is
+# junk, fractional, overflowing, quoted or null yields no CRL at all rather than one that
 # crl_is_stale would report fresh. A missing field keeps its default (next_update 0 = none).
+# Only the issuer is copied, once the line has validated (3.14.1, POLSYS-7).
 fn _crl_parse_header(line, llen): i64 {
     var rjb[32];
     memset(&rjb, 0, 32);
     var rj = &rjb;
+    var kb[128];
     var version = 0;
-    var issuer = 0;
+    var issuer_at = 0 - 1;
+    var issuer_n = 0;
     var issued_at = 0;
     var next_update = 0;
 
     var pos = _rj_object_open(rj, line, llen);
     if (pos < 0) { return 0; }
     while (load64(rj + 16) == 0) {
-        if (pos >= llen) { return 0; }
-        if ((load8(line + pos) & 0xFF) != 34) { return 0; }
-        pos = _rj_parse_string(rj, line, pos, llen);
-        var k = load64(rj);
-        if (load64(rj + 8) == 0) { return 0; }
+        pos = _rj_member_name(line, pos, llen, &kb);
+        if (pos < 0) { return 0; }
         pos = _rj_expect_colon(line, pos, llen);
         if (pos < 0) { return 0; }
         var nf = 0;
-        if (streq(k, "version") == 1) { nf = 1; }
-        elif (streq(k, "issued_at") == 1) { nf = 2; }
-        elif (streq(k, "next_update") == 1) { nf = 3; }
+        if (streq(&kb, "version") == 1) { nf = 1; }
+        elif (streq(&kb, "issued_at") == 1) { nf = 2; }
+        elif (streq(&kb, "next_update") == 1) { nf = 3; }
         if (nf != 0) {
             pos = _rj_parse_int(rj, line, pos, llen);
             if (pos < 0) { return 0; }
@@ -781,10 +1208,16 @@ fn _crl_parse_header(line, llen): i64 {
             elif (nf == 2) { issued_at = load64(rj + 24); }
             else { next_update = load64(rj + 24); }
         } elif ((load8(line + pos) & 0xFF) == 34) {
-            pos = _rj_parse_string(rj, line, pos, llen);
-            if (load64(rj + 8) == 0) { return 0; }
-            if (streq(k, "issuer") == 1) { issuer = load64(rj); }
+            var st = 0;
+            var e = _rj_scan_string(line, pos, llen, &st);
+            if (st != 1) { return 0; }
+            if (streq(&kb, "issuer") == 1) {
+                issuer_at = pos + 1;
+                issuer_n = e - pos - 2;
+            }
+            pos = e;
         } else {
+            if (streq(&kb, "issuer") == 1) { issuer_at = 0 - 1; }
             pos = _rj_skip_value(rj, line, pos, llen);
             if (pos < 0) { return 0; }
         }
@@ -792,8 +1225,11 @@ fn _crl_parse_header(line, llen): i64 {
         if (pos < 0) { return 0; }
     }
     if (_rj_at_line_end(line, pos, llen) == 0) { return 0; }
+    if (issuer_at < 0) { return 0; }
+    var issuer = _rj_copy_string(line, issuer_at, issuer_n);
     if (issuer == 0) { return 0; }
     var c = crl_new(version, issuer);
+    if (c == 0) { return 0; }
     store64(c + 16, issued_at);
     store64(c + 24, next_update);
     return c;
@@ -803,23 +1239,29 @@ fn _crl_parse_header(line, llen): i64 {
 var _crl_load_bad = 0;
 
 # Returns how many entry lines the most recent crl_from_jsonl parse rejected (crl_load parses
-# via it) — each is one revocation the CRL meant to carry and the returned Crl lacks. Counted
-# per call and published when the parse finishes; 0 when the header itself was rejected.
+# via it, and the _ex variants publish here too) — each is one revocation the CRL meant to carry
+# and the returned Crl lacks; 0 when the header itself was rejected. One process-wide value: a
+# parse on another thread can replace it before this thread reads it, so a multi-threaded caller
+# takes the count from crl_from_jsonl_ex / crl_load_ex instead (3.14.1, POLSYS-6).
 fn crl_load_bad_count(): i64 { return _crl_load_bad; }
 
 # Parse CRL from JSONL content. First line = header, subsequent lines = revocation entries.
-# A malformed entry line is skipped and counted (crl_load_bad_count), not loaded.
-fn crl_from_jsonl(content, content_len): i64 {
-    _crl_load_bad = 0;
+# A malformed entry line — including a content hash that is not 64 / 96 / 128 hex digits — is
+# skipped and counted, not loaded: the count is stored in *out_bad (unless `out_bad` is 0) —
+# this call's own count, whatever other threads load meanwhile (3.14.1, POLSYS-6) — and published
+# to crl_load_bad_count; it is 0 when the header was rejected. Returns the Crl, or 0 if the
+# header line is missing or malformed (see _crl_parse_header).
+fn crl_from_jsonl_ex(content, content_len, out_bad): i64 {
+    if (out_bad != 0) { store64(out_bad, 0); }
     # Extract first line
     var hend = 0;
     while (hend < content_len) {
         if ((load8(content + hend) & 0xFF) == 10) { break; }
         hend = hend + 1;
     }
-    if (hend == 0) { return 0; }
+    if (hend == 0) { _crl_load_bad = 0; return 0; }
     var c = _crl_parse_header(content, hend);
-    if (c == 0) { return 0; }
+    if (c == 0) { _crl_load_bad = 0; return 0; }
     var bad = 0;
     # Entries start after the header newline
     var pos = hend + 1;
@@ -831,35 +1273,66 @@ fn crl_from_jsonl(content, content_len): i64 {
         }
         var llen = pos - start;
         if (llen > 0) {
-            var e = _rev_entry_from_jsonl(content + start, llen);
+            var lost = 0;
+            var e = _rev_entry_from_jsonl_ex(content + start, llen, &lost);
             if (e != 0) { crl_add_entry(c, e); }
             else { bad = bad + 1; }
+            bad = bad + lost;
         }
         if (pos < content_len) { pos = pos + 1; }
     }
+    if (out_bad != 0) { store64(out_bad, bad); }
     _crl_load_bad = bad;
     return c;
 }
 
-# Writes crl_to_jsonl(c) to `path` (created or truncated, mode 0644). Returns SIGIL_ERR_NONE
-# or SIGIL_ERR_IO. Not atomic: a failed write can leave `path` truncated.
+# Parse CRL from JSONL content. First line = header, subsequent lines = revocation entries.
+# A malformed entry line is skipped and counted (crl_load_bad_count; crl_from_jsonl_ex returns
+# the count per call), not loaded.
+fn crl_from_jsonl(content, content_len): i64 {
+    return crl_from_jsonl_ex(content, content_len, 0);
+}
+
+# Writes crl_to_jsonl(c)'s text to `path`, replacing the file atomically, as rl_save does
+# (file_write_atomic: a crash or a failed write mid-save leaves the previous CRL whole; an
+# existing file keeps its permission bits, a new one is 0644 less the umask, and a symlink at
+# `path` is replaced rather than written through), from one exactly-sized buffer freed
+# afterwards. Returns SIGIL_ERR_NONE or SIGIL_ERR_IO. 3.14.1 (POLSYS-2): the file was truncated
+# before it was written, so a failed save could leave it empty or cut.
 fn crl_save(c, path): i64 {
-    var jsonl = crl_to_jsonl(c);
-    var n = file_write_all(path, jsonl, strlen(jsonl));
-    if (n < 0) { return SIGIL_ERR_IO; }
+    var total = _crl_emit(0, 0, c);
+    var buf = fl_alloc(total + 1);
+    if (buf == 0) { return SIGIL_ERR_IO; }
+    _crl_emit(buf, 0, c);
+    store8(buf + total, 0);
+    var rc = file_write_atomic(path, buf, total);
+    fl_free(buf);
+    if (rc != 0) { return SIGIL_ERR_IO; }
     return SIGIL_ERR_NONE;
 }
 
-# Reads the whole file at `path` (up to RJ_MAX_FILE_BYTES; larger is an error, never
-# truncated) and parses it with crl_from_jsonl. Returns the new Crl, or 0 if the file cannot
-# be opened or read, is too large, or its header line is missing, malformed (including an
-# unparseable number) or lacks an issuer. Malformed entry lines are skipped and counted in
-# crl_load_bad_count.
-fn crl_load(path): i64 {
+# Reads the whole file at `path` (a regular file of up to RJ_MAX_FILE_BYTES; larger is an
+# error, never truncated) and parses it with crl_from_jsonl_ex, storing the count of rejected
+# entry lines in *out_bad (unless `out_bad` is 0; 0 when nothing was parsed). Returns the new
+# Crl, or 0 if the file cannot be opened or read, is not a regular file (a FIFO is refused
+# without blocking), is too large, or its header line is missing, malformed (including an
+# unparseable number) or lacks an issuer.
+fn crl_load_ex(path, out_bad): i64 {
+    if (out_bad != 0) { store64(out_bad, 0); }
     var n = 0;
     var buf = _rj_read_file(path, &n);
     if (buf == 0) { return 0; }
-    var c = crl_from_jsonl(buf, n);
+    var c = crl_from_jsonl_ex(buf, n, out_bad);
     fl_free(buf);
     return c;
+}
+
+# Reads the whole file at `path` (a regular file of up to RJ_MAX_FILE_BYTES; larger is an
+# error, never truncated) and parses it with crl_from_jsonl. Returns the new Crl, or 0 if the
+# file cannot be opened or read, is not a regular file (a FIFO is refused without blocking), is
+# too large, or its header line is missing, malformed (including an unparseable number) or
+# lacks an issuer. Malformed entry lines are skipped and counted in crl_load_bad_count
+# (crl_load_ex returns the count per call).
+fn crl_load(path): i64 {
+    return crl_load_ex(path, 0);
 }

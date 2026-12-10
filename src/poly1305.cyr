@@ -251,7 +251,14 @@ fn poly1305_verify(key, msg, msg_len, tag): i64 {
 # State layout (168 bytes): h0..h4 (i64 @0,8,16,24,32),
 # r0..r4 (@40,48,56,64,72), s1..s4=5·r (@80,88,96,104),
 # pad0..pad3 (@112,120,128,136), buf_len (@144), partial buf[16] (@152).
-var POLY1305_STATE_SIZE = 168;
+#
+# _P1305_STATE_BYTES is the size the code addresses; sigil sizes its own state blocks with it
+# (3.14.1, AEAD-9). POLY1305_STATE_SIZE is its public read-only mirror for callers sizing a
+# state of their own: through 3.14.0 poly1305_init fl_alloc'd POLY1305_STATE_SIZE bytes, so a
+# program that lowered the var under-sized the block that init / update / finalize write 168
+# bytes of. Writing the var changes nothing now.
+const _P1305_STATE_BYTES = 168;
+var POLY1305_STATE_SIZE = _P1305_STATE_BYTES;
 
 # Absorb one full 16-byte block at `mp` into the stream's accumulator.
 # `hibit` is 1<<24 for a real 16-byte block, 0 for the padded final
@@ -299,6 +306,12 @@ fn _p1305_absorb(st, mp, hibit): i64 {
     store64(st + 16, h2);
     store64(st + 24, h3);
     store64(st + 32, h4);
+    # Clear the key-derived scalars (3.14.1, AEAD-1). Helper frames and expression temporaries
+    # below this frame still hold some; the entry points' stack burn covers those.
+    r0 = 0; r1 = 0; r2 = 0; r3 = 0; r4 = 0;
+    s1 = 0; s2 = 0; s3 = 0; s4 = 0;
+    h0 = 0; h1 = 0; h2 = 0; h3 = 0; h4 = 0;
+    d0 = 0; d1 = 0; d2 = 0; d3 = 0; d4 = 0; c = 0;
     return 0;
 }
 
@@ -330,6 +343,8 @@ fn poly1305_init_into(st, key): i64 {
     store64(st + 0, 0); store64(st + 8, 0); store64(st + 16, 0);
     store64(st + 24, 0); store64(st + 32, 0);
     store64(st + 144, 0);   # buf_len
+    t0 = 0; t1 = 0; t2 = 0; t3 = 0;   # key-derived (3.14.1, AEAD-1)
+    r0 = 0; r1 = 0; r2 = 0; r3 = 0; r4 = 0;
     return 0;
 }
 
@@ -372,11 +387,9 @@ fn poly1305_update_into(st, ptr, len): i64 {
     return 0;
 }
 
-# Finish the stream on the caller-owned state `st`: pad and absorb any
-# buffered remainder, freeze the accumulator (constant-time, no branch on
-# the secret h), add s and write the 16-byte tag to `out`. Wipes all of
-# `st` (secret r/s/h and the buffered bytes) before return. Returns 0.
-fn poly1305_finalize_into(st, out): i64 {
+# poly1305_finalize_into without the stack burn: the AEAD (`_cp_tag`) calls this and burns once,
+# at its own entry point's exit. Wipes `st`. Returns 0.
+fn _p1305_finalize_core(st, out): i64 {
     var buf_len = load64(st + 144);
     var buf = st + 152;
     if (buf_len > 0) {
@@ -437,7 +450,26 @@ fn poly1305_finalize_into(st, out): i64 {
     _p1305_u32to8(out + 8,  h2);
     _p1305_u32to8(out + 12, h3);
 
-    memset(st, 0, 168);   # scrub the secret state (r/s/h + buffered bytes)
+    _sigil_wipe64(st, _P1305_STATE_BYTES);   # scrub the secret state (r/s/h + buffered bytes)
+    # Key-derived scalars (3.14.1, AEAD-1).
+    pad0 = 0; pad1 = 0; pad2 = 0; pad3 = 0; f = 0;
+    h0 = 0; h1 = 0; h2 = 0; h3 = 0; h4 = 0;
+    g0 = 0; g1 = 0; g2 = 0; g3 = 0; g4 = 0;
+    mask_g = 0; mask_h = 0; sign = 0; c = 0;
+    return 0;
+}
+
+# Finish the stream on the caller-owned state `st`: pad and absorb any
+# buffered remainder, freeze the accumulator (constant-time, no branch on
+# the secret h), add s and write the 16-byte tag to `out`. Wipes all of
+# `st` (secret r/s/h and the buffered bytes) before return, then burns the
+# 4 KB of stack below this frame, where the stream's calls (this one, and
+# poly1305_init_into / _update_into run from the same caller) left r, 5r and
+# s words that no scalar clear reaches (3.14.1, AEAD-1: 17 of them through
+# 3.14.0, three of the four s words among them). Returns 0.
+fn poly1305_finalize_into(st, out): i64 {
+    _p1305_finalize_core(st, out);
+    _sigil_stack_burn();
     return 0;
 }
 
@@ -445,12 +477,13 @@ fn poly1305_finalize_into(st, out): i64 {
 # The handle-less streaming API — poly1305_init / _update / _finalize
 # ================================================================
 # Kept for the callers of the 3.9.7 API. It has no state argument, so each
-# thread's open stream lives in a POLY1305_STATE_SIZE-byte block of its own,
+# thread's open stream lives in a 168-byte (_P1305_STATE_BYTES) block of its own,
 # `fl_alloc`'d by poly1305_init (fl_alloc is thread-safe since cyrius 6.5.19)
 # and found again through sigil's thread-local slot (src/crypto_scratch.cyr);
 # poly1305_finalize wipes it, frees it and clears the slot (3.14.0). Nothing
-# is shared between threads, so there is no ceiling and nothing to refuse
-# but an allocation failure.
+# is shared between threads, so there is no ceiling; poly1305_init refuses
+# only on an allocation failure, or when sigil got no thread-local slot (the
+# cyrius slot namespace was exhausted, 3.14.1).
 #
 # Through 3.13.15 the state was a slice of one process-global array per
 # crypto lane: through 3.13.13 two threads could share a lane, and a
@@ -460,6 +493,11 @@ fn poly1305_finalize_into(st, out): i64 {
 # never finishes its stream now leaks its 168 bytes, where it used to keep a
 # lane out of the pool. New code should own its state: `poly1305_init_into`.
 
+# THE STREAM BELONGS TO ONE OS THREAD. init, every update and finalize must run on the thread
+# that called init: a runtime that moves a task between threads in between (an async executor,
+# work stealing) leaves the stream on the first thread and finds none on the second. Code that
+# can migrate should use poly1305_init_into with a state it owns.
+
 # The calling thread's open stream state, or 0 when it has none.
 fn _p1305_stream(): i64 {
     return _sigil_slot_get();
@@ -468,13 +506,17 @@ fn _p1305_stream(): i64 {
 # Start a stream on a state of the calling thread's own (the handle-less form
 # of poly1305_init_into); a stream already open on this thread restarts.
 # `key` is the 32-byte one-time key. Returns 0, or -1 (nothing opened) when
-# the state cannot be allocated.
+# the state cannot be allocated or sigil has no thread-local slot (the
+# cyrius slot namespace is exhausted). Run update and finalize on this thread.
 fn poly1305_init(key): i64 {
     var st = _p1305_stream();
     if (st == 0) {
-        st = fl_alloc(POLY1305_STATE_SIZE);
+        st = fl_alloc(_P1305_STATE_BYTES);
         if (st == 0) { return 0 - 1; }
-        _sigil_slot_set(st);
+        if (_sigil_slot_set(st) != 0) {
+            fl_free(st);
+            return 0 - 1;
+        }
     }
     return poly1305_init_into(st, key);
 }
@@ -487,16 +529,45 @@ fn poly1305_update(ptr, len): i64 {
     return poly1305_update_into(st, ptr, len);
 }
 
+# Writes 16 bytes nobody can predict to `out`: the "tag" poly1305_finalize hands back when it has
+# no stream to finish (3.14.1, AEAD-7). Through 3.14.0 that was 16 zero bytes, the exact value of
+# the CYRIUS-2026-0040 forgery, so a caller that ignored the -1 and compared it against a
+# received tag accepted any message carrying an all-zero tag. Now the comparison fails. The bytes
+# come from the kernel CSPRNG through the stdlib's per-target sys_getrandom (not
+# _sigil_random_fill, so the chacha bundle stays self-contained; this is a fail-closed filler, not
+# a key or a nonce). Should that draw fail, a mix of this frame's and `out`'s addresses (ASLR) and
+# a per-process counter stands in: weaker, but neither zero nor fixed. Returns 0.
+var _p1305_fail_ctr = 0;
+fn _p1305_unguessable(out): i64 {
+    if (sys_getrandom(out, 16, 0) == 16) { return 0; }
+    var here[8];
+    var x = (&here) ^ (out << 17) ^ ((atomic_fetch_add(&_p1305_fail_ctr, 1) + 1) * 0x9E3779B97F4A7C15);
+    var i = 0;
+    while (i < 2) {
+        x = x + 0x9E3779B97F4A7C15;
+        var z = x;
+        z = (z ^ ((z >> 30) & 0x3FFFFFFFF)) * 0xBF58476D1CE4E5B9;
+        z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)) * 0x94D049BB133111EB;
+        z = z ^ ((z >> 31) & 0x1FFFFFFFF);
+        store64(out + i * 8, z | 1);
+        i = i + 1;
+    }
+    return 0;
+}
+
 # Finish the calling thread's stream: write the 16-byte tag to `out`, wipe
-# and free the stream state. Returns 0, or -1 with `out` zeroed when this
-# thread has no stream open.
+# and free the stream state. Returns 0, or -1 when this thread has no stream
+# open (init failed, was never called, finalize already ran, or init ran on
+# another thread). On -1, `out` holds 16 bytes an attacker cannot predict,
+# so a received tag compared against them fails (3.14.1; all zeros, which an
+# all-zero forged tag matched, through 3.14.0).
 fn poly1305_finalize(out): i64 {
     var st = _p1305_stream();
     if (st == 0) {
-        memset(out, 0, 16);
+        _p1305_unguessable(out);
         return 0 - 1;
     }
-    poly1305_finalize_into(st, out);   # wipes the state
+    poly1305_finalize_into(st, out);   # wipes the state, burns the stack below it
     _sigil_slot_set(0);
     fl_free(st);
     return 0;

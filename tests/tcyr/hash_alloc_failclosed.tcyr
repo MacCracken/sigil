@@ -1,0 +1,162 @@
+# hash_alloc_failclosed.tcyr — a refused allocation in the hash modules no longer faults at address 0 (3.14.1).
+#
+# HASHKDF-10. Through 3.14.0 the hash modules stored through allocator results they never checked.
+# Fixed in 3.14.1, and pinned here:
+#   - sha256_init / sha512_init / sha384_init / blake2b_init initialised fl_alloc()'s return
+#     unchecked; they return 0 now;
+#   - blake2b_init returned 0 for an out-of-range outlen without freeing the 224 bytes it took;
+#   - SHA-NI's probe word and byte-shuffle mask were lazily alloc()'d and stored through unchecked
+#     (now a stack slot and two immediates), and its K table too: a refused K table now leaves
+#     SHA-NI off and every SHA-256 on the software path;
+#   - BLAKE2b's IV / SIGMA tables: a refusal now fails blake2b and Argon2 closed
+#     (SIGIL_ERR_CRYPTO, output zeroed), releases the init-once claim, and the next call retries.
+#     Every caller of the BLAKE2b init checks its result, so a zeroed output cannot be used.
+# The SHA-256 and SHA-512 round-constant tables are static since 3.14.1, so they have no
+# allocation to refuse; tests/tcyr/alloc_refusal.tcyr covers their first use.
+#
+# How: the stdlib allocators are refused on purpose. fl_alloc's small path refuses when its arena
+# is exhausted and the refill mmap fails (`_fl_arena_pos` at the end, `FL_ARENA_SIZE` too large to
+# map); alloc() refuses every request above `ALLOC_MAX`. Both are restored before any assertion.
+# Order matters: the rows that need a fresh process (no table built, no freed 256-byte block on
+# the freelist) run first. On 3.14.0 the first row is SIGSEGV.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/hkdf.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/blake2b.cyr"
+include "src/argon2.cyr"
+
+var _af_msg = 0;
+var _af_out = 0;
+var _af_ref = 0;
+var _af_arena = 0;
+
+# 1 when the first n bytes at p are all zero.
+fn _af_zero(p, n): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < n) { acc = acc | (load8(p + i) & 0xFF); i = i + 1; }
+    if (acc == 0) { return 1; }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _af_msg = alloc(64);
+    _af_out = alloc(64);
+    _af_ref = alloc(64);
+    _af_arena = alloc(argon2_mem_bytes(64, 1));
+    memset(_af_msg, 0x61, 64);
+
+    # ---- fl_alloc refused: the allocating inits return 0 ----
+    var s_pos = _fl_arena_pos;
+    var s_size = FL_ARENA_SIZE;
+    _fl_arena_pos = _fl_arena_end;
+    FL_ARENA_SIZE = 1 << 50;
+    var c256 = sha256_init();
+    var c512 = sha512_init();
+    var c384 = sha384_init();
+    var cb2 = blake2b_init(32);
+    _fl_arena_pos = s_pos;
+    FL_ARENA_SIZE = s_size;
+    test_group("allocating inits return 0 when fl_alloc refuses");
+    assert_eq(c256, 0, "sha256_init returns 0");
+    assert_eq(c512, 0, "sha512_init returns 0");
+    assert_eq(c384, 0, "sha384_init returns 0");
+    assert_eq(cb2, 0, "blake2b_init returns 0");
+
+    # ---- alloc refused while SHA-NI probes: SHA-NI stays off, software hashes ----
+    var s_max = ALLOC_MAX;
+    ALLOC_MAX = 0;
+    var probe = sha_ni_available();
+    ALLOC_MAX = s_max;
+    test_group("a refused SHA-NI table leaves SHA-256 on the software path");
+    assert_eq(probe, 0, "sha_ni_available() is 0 when its K table was refused");
+    assert_eq(sha256(_af_msg, 3, _af_out), 0, "sha256 returns 0");
+    assert_streq(hex_encode(_af_out, 32),
+      "9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0", "sha256(\"aaa\")");
+    # Forcing the SHA-NI path means something only on a CPU that has it (CPUID leaf 7 EBX bit
+    # 29): there the probe ran the table build that was refused. Elsewhere it never ran, and the
+    # forced path would run the empty non-x86 compress.
+    var cpu[8];
+    store64(&cpu, 0);
+    _sha_ni_cpuid_probe(&cpu);
+    if (((load64(&cpu) >> 29) & 1) == 1) {
+        var natural = _sha_ni_cache;
+        _sha_ni_cache = 1;
+        sha256(_af_msg, 3, _af_out);
+        assert_streq(hex_encode(_af_out, 32),
+          "9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0",
+          "forcing the SHA-NI path without its table falls back to software");
+        var tctx[144];
+        sha256_init_into(&tctx);
+        assert_eq(sha256_transform_ni(&tctx), 0 - 1, "sha256_transform_ni refuses without its table");
+        _sha_ni_cache = natural;
+    }
+    sha512(_af_msg, 3, _af_out);   # build SHA-512's table before alloc() is refused again
+
+    # ---- alloc refused on BLAKE2b's first use: blake2b and Argon2 fail closed ----
+    ALLOC_MAX = 0;
+    memset(_af_out, 0xAB, 64);
+    var rb = blake2b(_af_msg, 3, _af_out, 32);
+    var zb = _af_zero(_af_out, 32);
+    var ib = blake2b_init_into(_af_ref, 32);
+    var ra = argon2id_into(_af_arena, "pw", 2, "saltsalt", 8, 1, 64, 1, _af_out, 32);
+    ALLOC_MAX = s_max;
+    test_group("refused BLAKE2b tables fail blake2b and Argon2 closed");
+    assert_eq(rb, SIGIL_ERR_CRYPTO, "blake2b returns SIGIL_ERR_CRYPTO");
+    assert_eq(zb, 1, "blake2b zeroes the digest");
+    assert_eq(ib, 0, "blake2b_init_into returns 0");
+    assert_eq(ra, SIGIL_ERR_CRYPTO, "argon2id_into returns SIGIL_ERR_CRYPTO");
+
+    # ---- the claim was released: the next call builds the tables ----
+    test_group("the next call retries and succeeds");
+    assert_eq(blake2b(_af_msg, 3, _af_out, 32), SIGIL_ERR_NONE, "blake2b succeeds once alloc does");
+    assert_streq(hex_encode(_af_out, 32),
+      "c8ed3cbe4acb99aeb94515ad89a6228f3f5d8f82dec429df135adafcea639416", "blake2b-256(\"aaa\")");
+    assert_eq(argon2id_into(_af_arena, "pw", 2, "saltsalt", 8, 1, 64, 1, _af_out, 32), SIGIL_ERR_NONE,
+      "argon2id_into succeeds once alloc does");
+    assert_streq(hex_encode(_af_out, 32),
+      "85d38291f6074e3d229d39a1b90868665550dcdfd49d0e728e46b0590688640a", "argon2id t=1 m=64 p=1");
+
+    # ---- blake2b_init frees its block on a bad outlen ----
+    test_group("blake2b_init does not leak on a bad outlen");
+    var w = blake2b_init(0);
+    var a0 = _fl_arena;
+    var p0 = _fl_arena_pos;
+    var i = 0;
+    while (i < 10000) {
+        w = w | blake2b_init(0);
+        w = w | blake2b_init(65);
+        i = i + 1;
+    }
+    assert_eq(w, 0, "blake2b_init(0) / blake2b_init(65) return 0");
+    assert_eq(_fl_arena == a0, 1, "20,000 refused inits took no new freelist arena");
+    assert_eq(_fl_arena_pos - p0, 0, "20,000 refused inits took no freelist block");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

@@ -1,0 +1,86 @@
+# key_rotation_verify.tcyr — VT-3 end to end (3.14.1): what sv_verify_artifact accepts after
+# keyring_rotate_key.
+#
+# Rotation rewrote the old version's signed valid_until with the overlap end, so rotate(..., 0) —
+# "no overlap" — set it to 0, which means "never expires": artifacts signed by the retired (maybe
+# compromised) key kept verifying for good, and an already-expired key verified again after a
+# rotation with an overlap. The retirement is now an unsigned retired_after that only ever ends a
+# version sooner. trust_hardening.tcyr covers the keyring side.
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+
+fn _kr_write(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 384);
+    if (fd < 0) { return 0 - 1; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    ed25519_init();
+    assert(scratch_init("krv") != 0, "scratch directory created");
+    var fa = scratch_path("artifact.bin");
+    assert_eq(_kr_write(fa, "artifact signed by the old key\n"), 0, "artifact written");
+
+    test_group("VT-3: rotate with no overlap stops the old key verifying");
+    var sk[64];
+    var pk[32];
+    var kid = generate_keypair(&sk, &pk);
+    var kr = keyring_new(0);
+    var kv = key_version_new(kid, hex_encode(&pk, 32));
+    kv_set_valid_from(kv, clock_epoch_secs() - 100);
+    keyring_add_key(kr, kv);
+    var sv = sigil_verifier_new(kr, trust_policy_new());
+    assert(sv_sign_artifact(sv, fa, &sk, kid, ARTIFACT_SYSTEM_BINARY) != 0, "signed by the old key");
+    assert_eq(vresult_passed(sv_verify_artifact(sv, fa, ARTIFACT_SYSTEM_BINARY)), 1, "verifies before the rotation");
+    var nsk[64];
+    var npk[32];
+    generate_keypair(&nsk, &npk);
+    keyring_rotate_key(kr, kid, hex_encode(&npk, 32), 0);
+    assert_eq(vresult_passed(sv_verify_artifact(sv, fa, ARTIFACT_SYSTEM_BINARY)), 0,
+      "rotate(..., 0): the old key's signature no longer verifies (it never expired before)");
+
+    test_group("VT-3: an expired key stays expired through a rotation with an overlap");
+    var sk2[64];
+    var pk2[32];
+    var kid2 = generate_keypair(&sk2, &pk2);
+    var kr2 = keyring_new(0);
+    var kv2 = key_version_new(kid2, hex_encode(&pk2, 32));
+    kv_set_valid_from(kv2, clock_epoch_secs() - 100);
+    keyring_add_key(kr2, kv2);
+    var sv2 = sigil_verifier_new(kr2, trust_policy_new());
+    assert(sv_sign_artifact(sv2, fa, &sk2, kid2, ARTIFACT_SYSTEM_BINARY) != 0, "signed");
+    kv_set_valid_until(kv2, clock_epoch_secs() - 50);
+    assert_eq(vresult_passed(sv_verify_artifact(sv2, fa, ARTIFACT_SYSTEM_BINARY)), 0, "expired: rejected");
+    var n2sk[64];
+    var n2pk[32];
+    generate_keypair(&n2sk, &n2pk);
+    keyring_rotate_key(kr2, kid2, hex_encode(&n2pk, 32), clock_epoch_secs() + 3600);
+    assert_eq(vresult_passed(sv_verify_artifact(sv2, fa, ARTIFACT_SYSTEM_BINARY)), 0,
+      "still rejected after rotate(..., now + 3600): the rotation does not revive it");
+
+    test_group("VT-3: an overlap still accepts the old key inside its window");
+    var sk3[64];
+    var pk3[32];
+    var kid3 = generate_keypair(&sk3, &pk3);
+    var kr3 = keyring_new(0);
+    var kv3 = key_version_new(kid3, hex_encode(&pk3, 32));
+    kv_set_valid_from(kv3, clock_epoch_secs() - 100);
+    keyring_add_key(kr3, kv3);
+    var sv3 = sigil_verifier_new(kr3, trust_policy_new());
+    assert(sv_sign_artifact(sv3, fa, &sk3, kid3, ARTIFACT_SYSTEM_BINARY) != 0, "signed");
+    var n3sk[64];
+    var n3pk[32];
+    generate_keypair(&n3sk, &n3pk);
+    keyring_rotate_key(kr3, kid3, hex_encode(&n3pk, 32), clock_epoch_secs() + 3600);
+    assert_eq(vresult_passed(sv_verify_artifact(sv3, fa, ARTIFACT_SYSTEM_BINARY)), 1, "inside the overlap: accepted");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

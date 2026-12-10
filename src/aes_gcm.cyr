@@ -12,8 +12,10 @@
 #     transform, GHASH, CTR mode, and GCM framing are shared and
 #     parametrized on the round count.
 #   - GHASH under GF(2^128) with reduction polynomial
-#     x^128 + x^7 + x^2 + x + 1, bit-serial multiply over two 64-bit
-#     words with masked (branch-free) accumulate and reduce.
+#     x^128 + x^7 + x^2 + x + 1: a PCLMULQDQ carry-less multiply where
+#     the CPU has it (runtime CPUID probe plus a self-test against the
+#     software path, 3.14.1), otherwise a bit-serial multiply over two
+#     64-bit words with masked (branch-free) accumulate and reduce.
 #   - GCM encrypt / decrypt over 12-byte (96-bit) IVs (the RFC fast
 #     path: J0 = IV || 0^31 || 1) AND arbitrary-length IVs (3.7.2, via
 #     the GHASH-based J0 of SP 800-38D §7.1) — the `*_iv` entry points.
@@ -31,9 +33,13 @@
 #   - Residual (accepted by the 3.5.7 audit, single-tenant threat
 #     model): the software path's S-box is a 256-byte table indexed by
 #     secret state, so it is cache-timing sensitive on non-AES-NI hosts.
-#   - Round-key buffers and the GHASH subkey H are zeroized
-#     before free after every encrypt / decrypt call.
-#   - Input lengths validated at the GCM boundary.
+#   - Round-key buffers, the GHASH subkey H and every derived block
+#     are per-call stack locals, wiped before every encrypt / decrypt
+#     returns (nothing is heap-allocated or freed since 3.14.0).
+#   - Input lengths validated at the GCM boundary, including SP 800-38D
+#     §5.2.1.1's limits (3.14.1): past 2^36 - 32 bytes of plaintext the
+#     32-bit counter wraps onto J0 and the keystream repeats the tag mask.
+#   - Decrypt writes nothing but zeros to pt_out until the tag verifies.
 #
 # Working state: per-call function locals. The pre-3.3 module-
 # global pattern was a cycc 3 local-clobbering workaround that
@@ -106,33 +112,27 @@ fn _aes_decode_hex(buf, hex_str, byte_len): i64 {
     return 0;
 }
 
-# Lazily allocates (bump `alloc`) and decodes the read-only AES tables: the
+# The S-box and Rcon storage: static, so there is no allocation that can be refused (3.14.1,
+# audit SWEEP-11: both bump allocs were unchecked, inside the one-time build).
+var _aes_sbox_t[256];
+var _aes_rcon_t[16];
+
+# Lazily decodes the read-only AES tables: the
 # 256-byte forward S-box (FIPS 197 Fig. 7) and Rcon[0..10]. Idempotent and thread-safe
-# (3.13.1): the first caller builds the tables under an atomic 0 -> 1 CAS and publishes them
+# (3.13.1): the first caller builds the tables under an atomic 0 -> 1 claim and publishes them
 # (state 2); racing first callers wait. The flag was a plain int, so a concurrent first call
-# could read a half-filled table. Returns 0.
+# could read a half-filled table. Since 3.14.1 it uses the project's `_sigil_once_*` protocol
+# (src/crypto_scratch.cyr) rather than a hand-rolled copy of it; the fast path, run by every key
+# expansion and every AES-GCM call, is one atomic load plus the acquire fence aarch64 needs.
+# Returns 0.
 fn aes_gcm_global_init(): i64 {
-    if (atomic_load(&_aes_inited) == 2) {
-        # Acquire: the table reads that follow must not pass this flag read. x86 (TSO) never
-        # reorders loads with loads, so the fence is needed on aarch64 only — this fast path
-        # runs on every field op (fp_add / fp_sub / fp_neg call _init_ed_p each time).
-        #ifdef CYRIUS_ARCH_AARCH64
-        atomic_fence();
-        #endif
-        return 0;
-    }
-    if (atomic_cas(&_aes_inited, 0, 1) == 1) {
-        _aes_sbox = alloc(256);
-        _aes_rcon = alloc(16);
-        _aes_decode_hex(_aes_sbox, _aes_sbox_hex(), 256);
-        _aes_decode_hex(_aes_rcon, _aes_rcon_hex(), 11);
-        atomic_fence();
-        atomic_store(&_aes_inited, 2);
-        return 0;
-    }
-    # Another thread is building the tables: wait for it to publish them.
-    while (atomic_load(&_aes_inited) != 2) { }
-    atomic_fence();
+    if (atomic_load(&_aes_inited) == 2) { return _sigil_once_acquired(); }
+    if (_sigil_once_claim(&_aes_inited) == 0) { return 0; }
+    _aes_sbox = &_aes_sbox_t;
+    _aes_rcon = &_aes_rcon_t;
+    _aes_decode_hex(_aes_sbox, _aes_sbox_hex(), 256);
+    _aes_decode_hex(_aes_rcon, _aes_rcon_hex(), 11);
+    _sigil_once_publish(&_aes_inited);
     return 0;
 }
 
@@ -365,6 +365,10 @@ fn _aes_mix_columns(state): i64 {
         store8(state + c * 4 + 1, n1);
         store8(state + c * 4 + 2, n2);
         store8(state + c * 4 + 3, n3);
+        # The column's state bytes do not outlive the call (3.14.1).
+        a0 = 0; a1 = 0; a2 = 0; a3 = 0;
+        x0 = 0; x1 = 0; x2 = 0; x3 = 0;
+        n0 = 0; n1 = 0; n2 = 0; n3 = 0;
         c = c + 1;
     }
     return 0;
@@ -401,6 +405,10 @@ fn _aes_encrypt_block_sw(round_keys, in_block, out_block, nr): i64 {
     _aes_add_round_key(sb, round_keys, nr);
 
     memcpy(out_block, sb, 16);
+    # 3.14.1 (AEAD-3): the state is the output block, which under GCM is E_K(J0) (the tag mask)
+    # or a keystream block. Through 3.14.0 it stayed in dead stack, 8 bytes of it found after an
+    # aarch64 encrypt / decrypt; the AES-NI path scrubs xmm0 for the same reason.
+    _sigil_wipe64(sb, 16);
     return 0;
 }
 
@@ -408,7 +416,8 @@ fn _aes_encrypt_block_sw(round_keys, in_block, out_block, nr): i64 {
 # The PXOR / AESENC memory-operand forms used by the _ni variants
 # require the round_keys pointer to be 16-byte aligned (#GP
 # otherwise). Cyrius 5.5.21 guarantees 16-alignment for array globals
-# `var rk[240]` / `var rk[176]`, and `fl_alloc(N)` returns 16-aligned
+# `var rk[240]` / `var rk[176]`, 6.3.15 for function-scope array locals
+# (the GCM drivers' `var rkbuf[240]`), and `fl_alloc(N)` returns 16-aligned
 # pointers because the block header is a multiple of 16.
 # Bump-`alloc(N)` is only 8-byte aligned, so callers using that path
 # bypass the NI branch here and run the software fallback — matches
@@ -479,7 +488,8 @@ fn _aes_block_enc(round_keys, in_block, out_block, nr): i64 {
 # The former byte-array code branched on every bit of X (the
 # H-dependent GHASH accumulator) and on V's LSbit (V starts as H and
 # evolves as H * x^j), which leaks H — and a known H forges GCM tags.
-# There is no CLMUL path, so this runs on every host.
+# This is the software path: every host without PCLMULQDQ, and the
+# reference the CLMUL multiply below is self-tested against (3.14.1).
 #
 # V, Z and X are held as two 64-bit words each: hi = bytes 0..7 and
 # lo = bytes 8..15, both big-endian, so GCM bit 0 is bit 63 of hi and
@@ -551,11 +561,209 @@ fn _ghash_mul(z, x, h): i64 {
     return 0;
 }
 
+# ================================================================
+# GHASH with PCLMULQDQ (3.14.1, AEAD-11)
+# ================================================================
+# Measured at cyrius 6.7.18 on an AES-NI host, the software multiply above cost ~830 ns a block
+# against ~22 ns for an AES-NI block, about 80% of an AES-GCM record. This is the same
+# multiply as one leaf asm block: the carry-less 128 x 128 product of four PCLMULQDQs, the
+# one-bit left shift that bit-reflected operands need, and the two-phase reduction modulo
+# x^128 + x^7 + x^2 + x + 1 (Gueron & Kounavis, "Intel Carry-Less Multiplication Instruction
+# and its Usage for Computing the GCM Mode", rev. 2.02, Figure 5 / Algorithm 5). The operands
+# are loaded through general registers and byte-swapped with BSWAP (no PSHUFB mask, so no
+# constant in memory and no SSSE3), so the only memory operands are the three 8-byte-aligned-
+# or-not pointers passed in, and no vector load needs 16-byte alignment.
+#
+# Constant time: no branch and no table in the asm; PCLMULQDQ's latency does not depend on its
+# operands. The asm ends by clearing every vector register it used (xmm0-xmm7: H, the
+# accumulator, the partial products) and rax / rcx (the byte-swapped result), so no register
+# carries H or GHASH state out of the block for a later spill to write to memory.
+#
+# Dispatch: _ghash_update picks the path once per call through _ghash_clmul_available(), which
+# runs the CPUID probe (leaf 1 ECX bit 1) and a self-test against the software multiply once,
+# race-free (_sigil_once_*). x86_64 only; elsewhere the probe answers 0.
+
+var _ghash_clmul_inited = 0;   # 0 / 1 probing / 2 published (_sigil_once_*)
+var _ghash_clmul_ok = 0;       # 1 = the CLMUL multiply is live (read once _inited is 2)
+
+# y = (y XOR blk) * h in GF(2^128), GCM bit order: one GHASH absorb step. y, blk and h are 16
+# bytes each; y is read in full before it is written. Only call when _ghash_clmul_available()
+# is 1. Returns 0.
+fn _ghash_clmul_absorb(y, blk, h): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        param_load(rdi, 0);                          # y (in / out)
+        param_load(rsi, 1);                          # blk
+        param_load(rdx, 2);                          # h
+        # A = byte-reversed (y XOR blk): hi = BE(bytes 0..7), lo = BE(bytes 8..15)
+        0x48; 0x8B; 0x07;                            # mov rax, [rdi]
+        0x48; 0x33; 0x06;                            # xor rax, [rsi]
+        0x48; 0x8B; 0x4F; 0x08;                      # mov rcx, [rdi+8]
+        0x48; 0x33; 0x4E; 0x08;                      # xor rcx, [rsi+8]
+        0x48; 0x0F; 0xC8;                            # bswap rax
+        0x48; 0x0F; 0xC9;                            # bswap rcx
+        0x66; 0x48; 0x0F; 0x6E; 0xC1;                # movq xmm0, rcx
+        0x66; 0x48; 0x0F; 0x6E; 0xD0;                # movq xmm2, rax
+        0x66; 0x0F; 0x6C; 0xC2;                      # punpcklqdq xmm0, xmm2   ; xmm0 = A
+        # B = byte-reversed h
+        0x48; 0x8B; 0x02;                            # mov rax, [rdx]
+        0x48; 0x8B; 0x4A; 0x08;                      # mov rcx, [rdx+8]
+        0x48; 0x0F; 0xC8;                            # bswap rax
+        0x48; 0x0F; 0xC9;                            # bswap rcx
+        0x66; 0x48; 0x0F; 0x6E; 0xC9;                # movq xmm1, rcx
+        0x66; 0x48; 0x0F; 0x6E; 0xD0;                # movq xmm2, rax
+        0x66; 0x0F; 0x6C; 0xCA;                      # punpcklqdq xmm1, xmm2   ; xmm1 = B
+        # 256-bit carry-less product <xmm6:xmm3>
+        0x66; 0x0F; 0x6F; 0xD8;                      # movdqa xmm3, xmm0
+        0x66; 0x0F; 0x3A; 0x44; 0xD9; 0x00;          # pclmulqdq xmm3, xmm1, 0x00  ; a0*b0
+        0x66; 0x0F; 0x6F; 0xE0;                      # movdqa xmm4, xmm0
+        0x66; 0x0F; 0x3A; 0x44; 0xE1; 0x10;          # pclmulqdq xmm4, xmm1, 0x10  ; a0*b1
+        0x66; 0x0F; 0x6F; 0xE8;                      # movdqa xmm5, xmm0
+        0x66; 0x0F; 0x3A; 0x44; 0xE9; 0x01;          # pclmulqdq xmm5, xmm1, 0x01  ; a1*b0
+        0x66; 0x0F; 0x6F; 0xF0;                      # movdqa xmm6, xmm0
+        0x66; 0x0F; 0x3A; 0x44; 0xF1; 0x11;          # pclmulqdq xmm6, xmm1, 0x11  ; a1*b1
+        0x66; 0x0F; 0xEF; 0xE5;                      # pxor xmm4, xmm5
+        0x66; 0x0F; 0x6F; 0xEC;                      # movdqa xmm5, xmm4
+        0x66; 0x0F; 0x73; 0xDC; 0x08;                # psrldq xmm4, 8
+        0x66; 0x0F; 0x73; 0xFD; 0x08;                # pslldq xmm5, 8
+        0x66; 0x0F; 0xEF; 0xDD;                      # pxor xmm3, xmm5
+        0x66; 0x0F; 0xEF; 0xF4;                      # pxor xmm6, xmm4
+        # shift <xmm6:xmm3> left by one bit (bit-reflected operands)
+        0x66; 0x0F; 0x6F; 0xFB;                      # movdqa xmm7, xmm3
+        0x66; 0x0F; 0x6F; 0xC6;                      # movdqa xmm0, xmm6
+        0x66; 0x0F; 0x72; 0xF3; 0x01;                # pslld xmm3, 1
+        0x66; 0x0F; 0x72; 0xF6; 0x01;                # pslld xmm6, 1
+        0x66; 0x0F; 0x72; 0xD7; 0x1F;                # psrld xmm7, 31
+        0x66; 0x0F; 0x72; 0xD0; 0x1F;                # psrld xmm0, 31
+        0x66; 0x0F; 0x6F; 0xCF;                      # movdqa xmm1, xmm7
+        0x66; 0x0F; 0x73; 0xF8; 0x04;                # pslldq xmm0, 4
+        0x66; 0x0F; 0x73; 0xFF; 0x04;                # pslldq xmm7, 4
+        0x66; 0x0F; 0x73; 0xD9; 0x0C;                # psrldq xmm1, 12
+        0x66; 0x0F; 0xEB; 0xDF;                      # por xmm3, xmm7
+        0x66; 0x0F; 0xEB; 0xF0;                      # por xmm6, xmm0
+        0x66; 0x0F; 0xEB; 0xF1;                      # por xmm6, xmm1
+        # reduction, first phase
+        0x66; 0x0F; 0x6F; 0xFB;                      # movdqa xmm7, xmm3
+        0x66; 0x0F; 0x6F; 0xC3;                      # movdqa xmm0, xmm3
+        0x66; 0x0F; 0x6F; 0xCB;                      # movdqa xmm1, xmm3
+        0x66; 0x0F; 0x72; 0xF7; 0x1F;                # pslld xmm7, 31
+        0x66; 0x0F; 0x72; 0xF0; 0x1E;                # pslld xmm0, 30
+        0x66; 0x0F; 0x72; 0xF1; 0x19;                # pslld xmm1, 25
+        0x66; 0x0F; 0xEF; 0xF8;                      # pxor xmm7, xmm0
+        0x66; 0x0F; 0xEF; 0xF9;                      # pxor xmm7, xmm1
+        0x66; 0x0F; 0x6F; 0xC7;                      # movdqa xmm0, xmm7
+        0x66; 0x0F; 0x73; 0xFF; 0x0C;                # pslldq xmm7, 12
+        0x66; 0x0F; 0x73; 0xD8; 0x04;                # psrldq xmm0, 4
+        0x66; 0x0F; 0xEF; 0xDF;                      # pxor xmm3, xmm7
+        # reduction, second phase
+        0x66; 0x0F; 0x6F; 0xD3;                      # movdqa xmm2, xmm3
+        0x66; 0x0F; 0x6F; 0xE3;                      # movdqa xmm4, xmm3
+        0x66; 0x0F; 0x6F; 0xEB;                      # movdqa xmm5, xmm3
+        0x66; 0x0F; 0x72; 0xD2; 0x01;                # psrld xmm2, 1
+        0x66; 0x0F; 0x72; 0xD4; 0x02;                # psrld xmm4, 2
+        0x66; 0x0F; 0x72; 0xD5; 0x07;                # psrld xmm5, 7
+        0x66; 0x0F; 0xEF; 0xD4;                      # pxor xmm2, xmm4
+        0x66; 0x0F; 0xEF; 0xD5;                      # pxor xmm2, xmm5
+        0x66; 0x0F; 0xEF; 0xD0;                      # pxor xmm2, xmm0
+        0x66; 0x0F; 0xEF; 0xDA;                      # pxor xmm3, xmm2
+        0x66; 0x0F; 0xEF; 0xF3;                      # pxor xmm6, xmm3     ; xmm6 = A * B
+        # y = byte-reversed xmm6
+        0x66; 0x48; 0x0F; 0x7E; 0xF0;                # movq rax, xmm6       ; lo
+        0x66; 0x0F; 0x70; 0xFE; 0x4E;                # pshufd xmm7, xmm6, 0x4E
+        0x66; 0x48; 0x0F; 0x7E; 0xF9;                # movq rcx, xmm7       ; hi
+        0x48; 0x0F; 0xC8;                            # bswap rax
+        0x48; 0x0F; 0xC9;                            # bswap rcx
+        0x48; 0x89; 0x0F;                            # mov [rdi], rcx
+        0x48; 0x89; 0x47; 0x08;                      # mov [rdi+8], rax
+        # clear every register that held H, the accumulator or a partial product
+        0x66; 0x0F; 0xEF; 0xC0;                      # pxor xmm0, xmm0
+        0x66; 0x0F; 0xEF; 0xC9;                      # pxor xmm1, xmm1
+        0x66; 0x0F; 0xEF; 0xD2;                      # pxor xmm2, xmm2
+        0x66; 0x0F; 0xEF; 0xDB;                      # pxor xmm3, xmm3
+        0x66; 0x0F; 0xEF; 0xE4;                      # pxor xmm4, xmm4
+        0x66; 0x0F; 0xEF; 0xED;                      # pxor xmm5, xmm5
+        0x66; 0x0F; 0xEF; 0xF6;                      # pxor xmm6, xmm6
+        0x66; 0x0F; 0xEF; 0xFF;                      # pxor xmm7, xmm7
+        0x31; 0xC0;                                  # xor eax, eax
+        0x31; 0xC9;                                  # xor ecx, ecx
+    }
+    #endif
+    return 0;
+}
+
+# 1 if the CPU reports PCLMULQDQ (CPUID leaf 1 ECX bit 1) AND the CLMUL multiply matches the
+# software one on the GCM spec's Test Case 2 vector and on four fixed operand pairs; else 0.
+fn _ghash_clmul_probe(): i64 {
+    var e[8];
+    store64(&e, 0);
+    _aes_ni_cpuid_probe(&e);
+    if (((load64(&e) >> 1) & 1) == 0) { return 0; }
+    var zero[16];
+    var x[16];
+    var h[16];
+    var y[16];
+    var ref[16];
+    memset(&zero, 0, 16);
+    # McGrew-Viega GCM spec Test Case 2: C * H.
+    _aes_decode_hex(&h, "66e94bd4ef8a2c3b884cfa59ca342b2e", 16);
+    _aes_decode_hex(&y, "0388dace60b6a392f328c2b971b2fe78", 16);
+    _aes_decode_hex(&ref, "5e2ec746917062882c85b0685353deb7", 16);
+    _ghash_clmul_absorb(&y, &zero, &h);
+    var diff = 0;
+    var i = 0;
+    while (i < 16) {
+        diff = diff | ((load8(&y + i) ^ load8(&ref + i)) & 0xFF);
+        i = i + 1;
+    }
+    # Four more pairs against the software multiply: x^0 * x^127, all-ones * all-ones, and two
+    # mixed patterns (every reduction step and both shift carries are exercised).
+    var k = 0;
+    while (k < 4) {
+        i = 0;
+        while (i < 16) {
+            store8(&x + i, ((i + 1) * (k * 53 + 29) + (k << 4)) & 0xFF);
+            store8(&h + i, ((i + 3) * (k * 97 + 13) ^ (0xA5 >> k)) & 0xFF);
+            i = i + 1;
+        }
+        if (k == 0) {
+            memset(&x, 0, 16); store8(&x, 0x80);
+            memset(&h, 0, 16); store8(&h + 15, 0x01);
+        }
+        if (k == 1) { memset(&x, 0xFF, 16); memset(&h, 0xFF, 16); }
+        _ghash_mul(&ref, &x, &h);
+        memcpy(&y, &x, 16);
+        _ghash_clmul_absorb(&y, &zero, &h);
+        i = 0;
+        while (i < 16) {
+            diff = diff | ((load8(&y + i) ^ load8(&ref + i)) & 0xFF);
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    if (diff != 0) { return 0; }
+    return 1;
+}
+
+# 1 if GHASH may use the PCLMULQDQ multiply on this CPU, else 0. Probed once, race-free.
+fn _ghash_clmul_available(): i64 {
+    if (atomic_load(&_ghash_clmul_inited) == 2) {
+        _sigil_once_acquired();
+        return _ghash_clmul_ok;
+    }
+    if (_sigil_once_claim(&_ghash_clmul_inited) == 1) {
+        _ghash_clmul_ok = _ghash_clmul_probe();
+        _sigil_once_publish(&_ghash_clmul_inited);
+    }
+    return _ghash_clmul_ok;
+}
+
 # GHASH over an arbitrary-length buffer: splits into 16-byte
 # blocks, zero-pads the tail, XOR-then-multiplies each block into
 # the running tag. Caller supplies the 16-byte output buffer `y`
 # initialized to zeros (for the outer GHASH call) or to the
-# running accumulator.
+# running accumulator. Uses the PCLMULQDQ multiply when
+# _ghash_clmul_available() (decided once per call), else the
+# software _ghash_mul; both give the same bytes.
 fn _ghash_update(y, h, data, len): i64 {
     # block holds plaintext / ciphertext bytes during GHASH absorb;
     # scratch / scratch2 hold the GF(2^128) product. All three are
@@ -564,7 +772,24 @@ fn _ghash_update(y, h, data, len): i64 {
     var block[16];    var blockb = &block;
     var scratch[16];  var scratchb = &scratch;
     var scratch2[16]; var scratch2b = &scratch2;
+    var clmul = _ghash_clmul_available();
     var pos = 0;
+    var remaining = 0;
+    if (clmul == 1) {
+        while (pos + 16 <= len) {
+            _ghash_clmul_absorb(y, data + pos, h);
+            pos = pos + 16;
+        }
+        remaining = len - pos;
+        if (remaining > 0) {
+            # Zero-padded tail block.
+            _sigil_wipe64(blockb, 16);
+            memcpy(blockb, data + pos, remaining);
+            _ghash_clmul_absorb(y, blockb, h);
+            _sigil_wipe64(blockb, 16);
+        }
+        return 0;
+    }
     while (pos + 16 <= len) {
         memcpy(blockb, data + pos, 16);
         _ghash_xor_16(y, blockb);
@@ -573,7 +798,7 @@ fn _ghash_update(y, h, data, len): i64 {
         memcpy(y, scratchb, 16);
         pos = pos + 16;
     }
-    var remaining = len - pos;
+    remaining = len - pos;
     if (remaining > 0) {
         # Re-zero block: only `remaining` bytes get copied in below;
         # the upper (16 - remaining) bytes must be zero for the
@@ -584,9 +809,9 @@ fn _ghash_update(y, h, data, len): i64 {
         _ghash_mul(scratch2b, y, h);
         memcpy(y, scratch2b, 16);
     }
-    memset(blockb, 0, 16);
-    memset(scratchb, 0, 16);
-    memset(scratch2b, 0, 16);
+    _sigil_wipe64(blockb, 16);
+    _sigil_wipe64(scratchb, 16);
+    _sigil_wipe64(scratch2b, 16);
     return 0;
 }
 
@@ -669,9 +894,32 @@ fn _aes_gcm_ctr_xor(round_keys, counter, src, dst, len, nr): i64 {
 # Outputs:
 #   ct_out   — ciphertext buffer, pt_len bytes (caller-allocated)
 #   tag_out  — 16-byte authentication tag (caller-allocated)
-# Returns 0 on success, non-zero on input-validation failure.
+# Returns SIGIL_ERR_NONE (0) on success, SIGIL_ERR_INVALID_INPUT on
+# input-validation failure (nothing written). It returned -1 for that
+# through 3.14.0 (3.14.1, AEAD-12: one code across both AEADs).
 #
-# Security: round-key buffer and H are zeroized before free.
+# Security: the round-key buffer, H and every derived block are per-call
+# stack locals, wiped before return.
+
+# SP 800-38D §5.2.1.1 limits (3.14.1, AEAD-5), in bytes. Plaintext: len(P) <= 2^39 - 256 bits.
+# Past it the 32-bit counter, which starts at inc32(J0), wraps onto J0 itself, and the keystream
+# block there is E_K(J0), the tag mask: known plaintext at that offset would hand out the mask,
+# then H from the tag, then universal forgery under the key. AAD and IV: len <= 2^64 - 1 bits,
+# which also keeps len * 8 within the 64-bit length block.
+const _GCM_MAX_MSG = 68719476704;
+const _GCM_MAX_AAD_IV = 2305843009213693951;
+
+# The GCM boundary checks shared by encrypt and decrypt. Returns SIGIL_ERR_NONE or
+# SIGIL_ERR_INVALID_INPUT.
+fn _gcm_check_lens(iv_len, aad_len, msg_len): i64 {
+    if (iv_len <= 0) { return SIGIL_ERR_INVALID_INPUT; }
+    if (iv_len > _GCM_MAX_AAD_IV) { return SIGIL_ERR_INVALID_INPUT; }
+    if (aad_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
+    if (aad_len > _GCM_MAX_AAD_IV) { return SIGIL_ERR_INVALID_INPUT; }
+    if (msg_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
+    if (msg_len > _GCM_MAX_MSG) { return SIGIL_ERR_INVALID_INPUT; }
+    return SIGIL_ERR_NONE;
+}
 
 # _gcm_compute_j0 — the GCM pre-counter block J0 (NIST SP 800-38D §7.1).
 # For a 96-bit (12-byte) IV the fast path is J0 = IV || 0^31 || 1; for any
@@ -706,9 +954,8 @@ fn _gcm_compute_j0(h, iv, iv_len, j0_out): i64 {
 }
 
 fn _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out, nr): i64 {
-    if (iv_len <= 0) { return (0 - 1); }
-    if (aad_len < 0) { return (0 - 1); }
-    if (pt_len < 0) { return (0 - 1); }
+    var vrc = _gcm_check_lens(iv_len, aad_len, pt_len);
+    if (vrc != SIGIL_ERR_NONE) { return vrc; }
 
     aes_gcm_global_init();
 
@@ -788,7 +1035,8 @@ fn _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_
 # aes_gcm_encrypt — AES-256-GCM AEAD encrypt (FIPS 197 + NIST SP
 # 800-38D). key is 32 bytes; iv is 12 bytes; aad/pt may be empty.
 # Writes pt_len ciphertext bytes to ct_out and a 16-byte tag to
-# tag_out. Returns 0 on success, non-zero on input-validation failure.
+# tag_out. Returns SIGIL_ERR_NONE (0) on success, SIGIL_ERR_INVALID_INPUT
+# (nothing written) on a negative length or one over SP 800-38D's limits.
 fn aes_gcm_encrypt(key, iv, aad, aad_len, pt, pt_len, ct_out, tag_out): i64 {
     return _aes_gcm_encrypt_impl(key, iv, 12, aad, aad_len, pt, pt_len, ct_out, tag_out, 14);
 }
@@ -796,7 +1044,8 @@ fn aes_gcm_encrypt(key, iv, aad, aad_len, pt, pt_len, ct_out, tag_out): i64 {
 # aes_gcm_encrypt_iv — AES-256-GCM encrypt with an arbitrary-length IV
 # (NIST SP 800-38D §7.1; iv_len in bytes, must be > 0). For iv_len == 12
 # this is identical to aes_gcm_encrypt; other lengths derive J0 via
-# GHASH. Returns 0 on success, non-zero on input-validation failure.
+# GHASH. Returns SIGIL_ERR_NONE (0) on success, SIGIL_ERR_INVALID_INPUT
+# (nothing written) on input-validation failure.
 fn aes_gcm_encrypt_iv(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out): i64 {
     return _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 14);
 }
@@ -805,14 +1054,16 @@ fn aes_gcm_encrypt_iv(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out
 # 800-38D). Identical contract to aes_gcm_encrypt but with a 16-byte
 # key (10-round schedule). Drives the TLS 1.3 TLS_AES_128_GCM_SHA256
 # (0x1301) ciphersuite and the TLS 1.2 *_WITH_AES_128_GCM_SHA256
-# suites. Returns 0 on success, non-zero on input-validation failure.
+# suites. Returns SIGIL_ERR_NONE (0) on success, SIGIL_ERR_INVALID_INPUT
+# (nothing written) on input-validation failure.
 fn aes_128_gcm_encrypt(key, iv, aad, aad_len, pt, pt_len, ct_out, tag_out): i64 {
     return _aes_gcm_encrypt_impl(key, iv, 12, aad, aad_len, pt, pt_len, ct_out, tag_out, 10);
 }
 
 # aes_128_gcm_encrypt_iv — AES-128-GCM encrypt with an arbitrary-length
 # IV (SP 800-38D §7.1; iv_len in bytes, > 0). 96-bit IVs match
-# aes_128_gcm_encrypt; other lengths derive J0 via GHASH.
+# aes_128_gcm_encrypt; other lengths derive J0 via GHASH. Same return
+# contract as aes_128_gcm_encrypt.
 fn aes_128_gcm_encrypt_iv(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out): i64 {
     return _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 10);
 }
@@ -834,17 +1085,17 @@ fn aes_128_gcm_encrypt_iv(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag
 #   pt_out   — plaintext, ct_len bytes (caller-allocated)
 # Returns:
 #   SIGIL_ERR_NONE on success
-#   SIGIL_ERR_INTEGRITY_MISMATCH on tag mismatch (pt_out NOT populated
-#       with real plaintext — it is zeroed on failure).
-#   SIGIL_ERR_INVALID_INPUT on length validation failure.
+#   SIGIL_ERR_INTEGRITY_MISMATCH on tag mismatch (pt_out zeroed; nothing
+#       but zeros is ever written to it).
+#   SIGIL_ERR_INVALID_INPUT (nothing written) on length validation
+#       failure, including SP 800-38D's limits (3.14.1).
 #
 # AEAD contract: plaintext MUST NOT be released until the tag is
 # verified. We compute & verify the tag first, then derive pt.
 
 fn _aes_gcm_decrypt_impl(key, iv, iv_len, aad, aad_len, ct, ct_len, tag, pt_out, nr): i64 {
-    if (iv_len <= 0) { return SIGIL_ERR_INVALID_INPUT; }
-    if (aad_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
-    if (ct_len < 0) { return SIGIL_ERR_INVALID_INPUT; }
+    var vrc = _gcm_check_lens(iv_len, aad_len, ct_len);
+    if (vrc != SIGIL_ERR_NONE) { return vrc; }
 
     aes_gcm_global_init();
 
@@ -897,29 +1148,31 @@ fn _aes_gcm_decrypt_impl(key, iv, iv_len, aad, aad_len, ct, ct_len, tag, pt_out,
 
     # Constant-time tag compare. ct_eq_bytes_lens loops the full
     # length even on first mismatch — no early exit on secret data.
-    # Lengths equal-by-construction (both 16 = poly1305 tag); could
+    # Lengths equal-by-construction (both 16 = the GCM tag); could
     # equivalently call ct_eq_bytes(_, _, 16) since the dual-length
     # form's mismatch-fast-path is unreachable here. Kept dual-length
     # for symmetry with the v5.9.20 sigil 3.0.2 migration shape.
     var ok = ct_eq_bytes_lens(etb, 16, tag, 16);
 
-    # Decrypt via CTR starting at inc32(J0) — we perform the CTR
-    # pass unconditionally to keep the work profile flat across
-    # valid and forged tag paths. If the tag failed, pt_out is
-    # zeroed *after* CTR so no real plaintext ever escapes.
-    memcpy(cnb, j0b, 16);
-    var ctr_val = _be32_load(cnb + 12);
-    ctr_val = (ctr_val + 1) & 0xFFFFFFFF;
-    _be32_store(cnb + 12, ctr_val);
-
-    if (ct_len > 0) {
-        _aes_gcm_ctr_xor(round_keys, cnb, ct, pt_out, ct_len, nr);
-    }
-
+    # Decrypt via CTR starting at inc32(J0), and only once the tag has
+    # verified (3.14.1, AEAD-2). Through 3.14.0 the CTR pass ran into
+    # pt_out first and the buffer was zeroed afterwards "to keep the work
+    # profile flat", but the verdict is the return code, so flatness hid
+    # nothing, while a forged record's C' XOR keystream (the keystream for
+    # that nonce) sat in pt_out for the whole pass, where a concurrent
+    # reader of the buffer (shared memory, a host reading enclave output)
+    # could take it. A forged record now costs no CTR pass and pt_out
+    # receives nothing but zeros.
     var rc = SIGIL_ERR_NONE;
-    if (ok != 1) {
-        # Overwrite the computed plaintext so the caller never
-        # observes pre-auth bytes. AEAD no-plaintext-leak contract.
+    if (ok == 1) {
+        memcpy(cnb, j0b, 16);
+        var ctr_val = _be32_load(cnb + 12);
+        ctr_val = (ctr_val + 1) & 0xFFFFFFFF;
+        _be32_store(cnb + 12, ctr_val);
+        if (ct_len > 0) {
+            _aes_gcm_ctr_xor(round_keys, cnb, ct, pt_out, ct_len, nr);
+        }
+    } else {
         if (ct_len > 0) {
             memset(pt_out, 0, ct_len);
         }

@@ -12,18 +12,30 @@
 # that back Ed25519. X25519 adds only the Montgomery ladder, the
 # RFC 7748 scalar clamp, and the constant-time conditional swap.
 #
-# CONSTANT-TIME: the ladder is the classic Montgomery double-and-
-# add with a `cswap` driven by an arithmetic mask, so the sequence
-# of field operations is independent of the secret scalar bits.
+# CONSTANT-TIME (3.14.1): the ladder is the classic Montgomery
+# double-and-add with a `cswap` driven by an arithmetic mask, so the
+# sequence of field operations is independent of the secret scalar bits,
+# and the field operations themselves (bigint_ext.cyr) branch on no operand
+# value and index no table with one. Through 3.14.0 this header claimed
+# constant time on the strength of the operation sequence alone, while
+# fp_add / fp_sub / u512_mod_p / u256_mul_full branched on the ladder state
+# after every cswap (3.14.1 audit EDX-1 / BIGX-3).
 #
-# ZEROIZATION: all working state — the clamped scalar and every
-# ladder field element — lives in a single `secret var` scratch
-# block (`W`), zeroized by the compiler on return. (One block, not
-# eighteen: Cyrius caps a function at 8 `secret`/`defer` blocks, and
-# a single sliced block is also the shape the v3.6 caller-scratch
-# cycle wants.) Named pointer locals slice W for readability. Cap
-# raise filed upstream:
-# https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-05-27-secret-defer-block-per-fn-cap.md
+# ZEROIZATION: the clamped scalar and every ladder field element live in
+# one per-call scratch block (`W`), wiped with memset before the worker
+# returns; the field operations' own temporaries (and the shared secret,
+# which the last fp_mul builds in u512_mod_p's frame) are cleared by the
+# dead-stack burn `x25519` ends with (_c25519_burn_stack, 3.14.1 EDX-3 /
+# X25519-6: through 3.14.0 the whole shared secret was found in the dead
+# stack after a call).
+#
+# LOW-ORDER PEER POINTS (3.14.1, SWEEP-6): a peer u-coordinate of small
+# order gives the all-zero shared secret. RFC 8446 §7.4.2 requires a TLS
+# peer to abort on it and RFC 7748 §6.1 recommends the check, so x25519
+# returns -1 then (`out` is all zero, as before); ecdh_p256_shared /
+# ecdh_p384_shared refuse the equivalent the same way. Until 3.14.1 it
+# returned 0, and only a caller that checked the bytes itself (cyrius's
+# lib/tls_native_hs13.cyr does) noticed.
 #
 # THREAD-SAFETY: `W` (and the public `ub`/`base` scratch) are
 # function-scope `var` arrays, per call and per thread since cyrius 6.3.15
@@ -51,13 +63,27 @@ fn _x25519_cswap(swap, a, b): i64 {
 # ================================================================
 # x25519 — scalar·u on Curve25519
 #   scalar — 32-byte little-endian secret scalar
-#   u_in   — 32-byte little-endian u-coordinate (peer public key)
+#   u_in   — 32-byte little-endian u-coordinate (peer public key); the top
+#            bit is ignored and a non-canonical value (>= p) is taken mod p
+#            (RFC 7748 §5)
 #   out    — 32-byte little-endian result u-coordinate
-# Returns 0.
+# Constant-time in the scalar and the peer point. Returns 0, or -1 when the
+# result is all zero (u_in is a point of small order: RFC 7748 §6.1, RFC 8446
+# §7.4.2) — `out` then holds 32 zero bytes. Burns the dead stack its work
+# used before returning. `out` may alias `scalar` or `u_in`.
 # ================================================================
 fn x25519(scalar, u_in, out): i64 {
-    # Single zeroized scratch block of 18 field-element slots: a per-call
-    # stack array (3.14.0; carved per crypto lane 3.8.0 to 3.13.x), wiped below.
+    var rc = _x25519_worker(scalar, u_in, out);
+    # The frames below here held the ladder state and the shared secret. This function holds no
+    # `secret var`, so nothing spills after the burn (architecture note 004).
+    _c25519_burn_stack(_C25519_BURN);
+    return rc;
+}
+
+# x25519's work. Returns 0, or -1 for the all-zero result.
+fn _x25519_worker(scalar, u_in, out): i64 {
+    # Single scratch block of 18 field-element slots: a per-call stack
+    # array, wiped below.
     var W[576];
     var Wb = &W;
     memset(Wb, 0, 576);
@@ -86,15 +112,18 @@ fn x25519(scalar, u_in, out): i64 {
     store8(k, load8(k) & 248);
     store8(k + 31, (load8(k + 31) & 127) | 64);
 
-    # Decode the u-coordinate: mask off the most significant bit,
-    # then load little-endian into limb form. (Plain `var` — public
-    # peer data, and arrays that aren't `secret`/`defer` don't count
-    # against the 8-block cap.)
+    # Decode the u-coordinate: mask off the most significant bit, load it
+    # little-endian into limb form, then reduce it mod p — a value in
+    # [p, 2^255) is processed as u - p (RFC 7748 §5). The field operations
+    # below take canonical inputs; fp_add with zero is one masked subtract of
+    # p, which is all a value below 2^255 needs.
     var ub[32];
     var ubb = &ub;
     memcpy(ubb, u_in, 32);
     store8(ubb + 31, load8(ubb + 31) & 127);
     u256_load_le(x_1, ubb);
+    memset(ubb, 0, 32);
+    fp_add(x_1, x_1, ubb);
 
     # Ladder state: (x_2,z_2) = (1,0), (x_3,z_3) = (u,1).
     store64(x_2, 1);
@@ -142,16 +171,23 @@ fn x25519(scalar, u_in, out): i64 {
     # Result = x_2 / z_2 = x_2 * z_2^(p-2).
     fp_inv(t0, z_2);
     fp_mul(t1, x_2, t0);
+    # All-zero test over the limbs, branch-free; only the verdict, which a
+    # peer that sent a small-order point already knows, is branched on.
+    var acc = load64(t1) | load64(t1 + 8) | load64(t1 + 16) | load64(t1 + 24);
+    var nonzero = (acc | (0 - acc)) >> 63;
     u256_store_le(out, t1);
     # Wipe the scratch block (holds the clamped secret scalar k + the full
     # ladder state).
     memset(Wb, 0, 576);
+    if (nonzero == 0) { return 0 - 1; }
     return 0;
 }
 
 # ================================================================
 # x25519_base — public key from a secret scalar: scalar · 9
-#   The Curve25519 base point has u-coordinate 9.
+#   The Curve25519 base point has u-coordinate 9. Constant-time in the
+#   scalar; returns x25519's result, which for the base point is always 0
+#   (a clamped scalar is never a multiple of the base point's order).
 # ================================================================
 fn x25519_base(scalar, out): i64 {
     var base[32];

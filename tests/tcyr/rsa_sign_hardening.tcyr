@@ -1,0 +1,218 @@
+# rsa_sign_hardening.tcyr -- the RSA signer's 3.14.1 repairs (audit RSA-5, RSA-7, RSA-8,
+# RSA-9, RSA-10), through the public API. Every key here is a valid RFC 8017 key made by a
+# pure-Python generator (seeded Miller-Rabin primes; d = e^-1 mod phi; e = 65537).
+#
+# Groups:
+#   1. RSA-5: a key whose second prime is the larger (q ~ 1.97 p; RFC 8017 does not order
+#      the primes). Through 3.14.0 Garner's subtraction wrapped whenever s2 > s1 + p, the CRT
+#      result was wrong mod p, and the Bellcore check turned about one signature in five
+#      into -1. All 40 must sign and verify.
+#   2. RSA-7: an RSA-2112 key (33 limbs, an odd limb count) and an RSA-2048 key with
+#      unbalanced primes (960 / 1088 bits). Through 3.14.0 the CRT took hl = limbs / 2,
+#      truncated a prime, and every signature failed. Keys without usable CRT parameters
+#      sign on the full-width ladder.
+#   3. RSA-8: no limb of d, p, q, dP, dQ or qInv is left in the 64 KB of dead stack below a
+#      signing call, or in a register a later spill writes there. The sign entry points burn
+#      RSA_SIGN_BURN bytes; the scan is twice that, so a call tree that outgrows the burn is
+#      caught.
+#   4. RSA-9: rsa_privkey_from_der refuses components outside their parent (outer SEQUENCE
+#      shortened; RSAPrivateKey overrunning its PKCS#8 OCTET STRING; trailing bytes after
+#      qInv in a version-0 key); a version-1 key closed by otherPrimeInfos still parses.
+#   5. RSA-10: a parse that fails late (qInv's tag corrupted) leaves every byte of the key
+#      struct zero.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+include "tests/regdump.cyr"
+
+# Signs `count` distinct messages with `key` (v1.5 SHA-256, and PSS SHA-384 every fourth)
+# and verifies each against the key's own modulus. Returns the number that failed either.
+fn _sign_many(key, count): i64 {
+    var nlen = load64(key + RSAK_NLEN);
+    var sig[512];
+    var msg[16];
+    var bad = 0;
+    var i = 0;
+    while (i < count) {
+        memset(&msg, 0, 16);
+        store64(&msg, 0x6d7367 + i * 0x10001);
+        var ok = 0;
+        if ((i % 4) == 3) {
+            if (rsa_pss_sign_sha384(key, &msg, 16, &sig) == nlen) {
+                ok = rsa_pss_verify_sha384(key + RSAK_N, nlen, key + RSAK_E,
+                    load64(key + RSAK_ELEN), &msg, 16, &sig, nlen);
+            }
+        } else {
+            if (rsa_pkcs1v15_sign_sha256(key, &msg, 16, &sig) == nlen) {
+                ok = rsa_pkcs1v15_verify_sha256(key + RSAK_N, nlen, key + RSAK_E,
+                    load64(key + RSAK_ELEN), &msg, 16, &sig, nlen);
+            }
+        }
+        if (ok != 1) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion), so the scanned
+# region is mapped and holds nothing from earlier calls. Returns 0.
+fn _dz_wipe(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _dz_wipe(lv - 1); }
+    return 0;
+}
+
+# Counts the 8-byte words in the n bytes of dead stack below this function's frame that
+# equal v.
+fn _dead_stack_count(v, n): i64 {
+    var mark[8];
+    var base = &mark - n;
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if (load64(base + i) == v) { c = c + 1; }
+        i = i + 8;
+    }
+    return c;
+}
+
+# How many full 64-bit limbs of the big-endian key component at key + off (length at
+# key + len_off) appear in the 64 KB of dead stack below.
+fn _comp_hits(key, off, len_off): i64 {
+    var L = load64(key + len_off);
+    var found = 0;
+    var i = 0;
+    while (i < L / 8) {
+        var limb = 0;
+        var j = 0;
+        while (j < 8) {
+            limb = (limb << 8) | (load8(key + off + L - 8 - i * 8 + j) & 0xFF);
+            j = j + 1;
+        }
+        if (limb != 0) { found = found + _dead_stack_count(limb, 65536); }
+        i = i + 1;
+    }
+    return found;
+}
+
+# Signs once (v1.5 SHA-256 when which == 0, PSS SHA-384 otherwise), spills the registers
+# into the region below, and counts the key-component limbs left there.
+fn _residue_after_sign(key, which): i64 {
+    var sig[512];
+    _dz_wipe(5);
+    if (which == 0) { rsa_pkcs1v15_sign_sha256(key, "residue", 7, &sig); }
+    else { rsa_pss_sign_sha384(key, "residue", 7, &sig); }
+    regdump_spill();
+    var found = _comp_hits(key, RSAK_D, RSAK_DLEN);
+    found = found + _comp_hits(key, RSAK_P, RSAK_PLEN);
+    found = found + _comp_hits(key, RSAK_Q, RSAK_QLEN);
+    found = found + _comp_hits(key, RSAK_DP, RSAK_DPLEN);
+    found = found + _comp_hits(key, RSAK_DQ, RSAK_DQLEN);
+    found = found + _comp_hits(key, RSAK_QINV, RSAK_QINVLEN);
+    return found;
+}
+
+# 1 if every one of the n bytes at p is zero, else 0.
+fn _all_zero(p, n): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < n) { acc = acc | (load8(p + i) & 0xFF); i = i + 1; }
+    if (acc == 0) { return 1; }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+
+    test_group("RSA-5: q > p (Garner independent of the primes' order)");
+    var ksw = alloc(2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025c02010002818100841065cdc48c5d74769d1140e1393653641982f0dfb36d8b0ddd009124c5b50fda97f5b44e07511efbe62e53d102893dad5b6baa955c09c85fd174b12a385d9d9c5366fa22626d0ef8e73806858f8a3393ed814a8a1a58413fb18363198f51fe398a4d4100c4552baa0faf7da3ee6c23af43eb6ce77ee63e3fbac7a991dab8ef020301000102818021f5e988099422f0311460fc732e7836e795dbe33f536fc70370a295b0841af491bce41552bf74efe7cd207ab353d8a100b472b2722831e7d22415c2fd5d734d11f4b811bf747369d7b470347602cf39a6f832f6c49dd6c573adc9efa9bb9559d36cd488e551ec70c7513157a032e60f7e0385c72f29eda147818dede6940f7902410084fe52f3dbdf8cc0c99bdb5de01e0fc3269ac69cf96cd11aad867e924eb80d0a7651dd6312f55a265706ff810c3f555e6dab62e157693f55ab5ba30dce0a5cdb024100fe36039103b78ec67953b7c9419bfdf2dcb3246ad36def9bec64de6c545e75eb4a349ff691d1cf3f4b323cdcf556ad9e430dca1c43eb59b95dcfa2834d0ec67d02406026d7a68332eeba7b88796337a3c4559d558d7ef43e1e382178f98da1e823558b11c8f3d64318f85b372e0708e9c938ca257d09da7eb751a2e04fd4ad4084bd024100945f1c47c87e9b53963ed9b71a971c6a628c2086452f1639d088b315514cecd04eb85661088d07c46e743cf7ce2e30197e138f525e0600916382abdcacde21d502406e041767d3e58719c2c480bb0c4f49111316df2e20aebcccdd78a3ac70dc17280abd09f356d066cf332c361f80969acc6218feb9736b76349af047b3eb89a710", 1216), 608, ksw), 0, "q > p key parses");
+    assert_eq(_sign_many(ksw, 40), 0, "q > p: 40 of 40 signatures sign and verify");
+
+    test_group("RSA-7: odd limb count, unbalanced primes");
+    var kod = alloc(2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("308204c80201000282010900bc269b1c364c561bb2814f5993e1a551f249752114b94938f92c9ef70e97dddec5b7dcea4c1ae15e2944e58392a60d1afc3eee96fb9dbd2a83bd0d17dc9f14ad9168e54aebe5422292e81ea8b3a302f5ee9d21554dbc2b31a9f1ef4dbbb0d41f711e4f71007987da985d4350d04401d4bc68ecb19c387a666e8bdc1f536cf569c18a9ec0e5134a0eb316473b63489f876651eb29f277e8431e84479dccdaf1e615d53cd597ab7abb97ff733b0de0116c96aee483d74291f923db6b1d26809a428d5ecba7d282f668f2ffeb801fe8089400dca4e742bc72c6cc25ed00a8417d359480f19fe879294a2d789fad06741c0e615bbdc63ef739dede79d362ed4e8deb504201a0b7be2481020301000102820108476e5cbb043e4cfeacf17cdfa44e298687f6ad7a46b4e580b4d0e4f524dc3146af47d39e3c1084794c2fb4f713c8e8f6d2c74dab92915b4cf5c0e364a8c4d883e0cdb3279391715f50e8c12309381d1aa361925321750bed09f9290218fcd43bafa57341928d912f43633cf844695d4c97cf39f5603aecf55088d6a429f716e0f4b29cfc3559136e33bf4b7961960dca0323ab1ba6fa85d9c1838ba188592c9fcb6fd8cddc99ddbd5fc93c3fd04daf877cb14e47553cc35b440c4fa97a2991ee8d187cdcbaffbe19aa0dc3686f794bab7fab49ee98f58e4ee6b22efb302c84a19ffe9b91f03cf945dcfe5f578bfe63b9eaf889897cb4c71639af7d256c4080537527e15507a05eb102818500f12d05ecd697bd0bd1096817a77d99d8b73d21beb999d1b282fe46fd4e2a6069423033ab8b3b392e9b73b50f2d7984deaa074f03210f49409fa2f8fe841da2afe82d95324212a50f98df5326bdf067b81aec8fb0f6223beeef6fce98f7f8c3e42236be49693eece679d4b4a405fc9ab398953a7f25bfda62ceb3c6d0a0a832c77eb565f502818500c7b7378923e50949f39b66e379ffd9068d974e542a809345d24959b03dcc80e53c496201cdf4d23b7b837b5a7f355d16448e3c6d5bdf977a156de6a743436c8df0ba77c8910eb848f7b3792d3ac95283b0dc1102b5704b8deb27dff4cab4db9c8f46ac1fa4172a43253576159975fe6efdb13c2e85a506aa46479881824e25ecd03ca0dd0281850093a9db5cdd2edea2a3843ce56eb96a3ed4426bacd8faa2f7c75864a2a6ff2f34833ffc02e62686a650ab918a0f6fbdb88f26166c760b63f05b4d6f627605a71c48edcfd18bbedaad280e645cee22897ea18d8194f9be902f850e51d23ad1672f00fbbf9a37043e0c074002b202b05d0fe53649309c2e5149fa00fc93b42a079d39a95b190281842ced6b81df604bc9a612a47fb1d73b643cfff7aff96bb935b0cbad707746850c8c965984dc6721d01dc6033ee57504bed8a742b2bb433e59496ed2bf77e3380d6a45186337369f8052b0be26cd9db2814b8d060a9cf4691ac0f6d46bc61a0f7955c5e93ca8f6491c97c7420c33dc96633390e65ff4d29e003a152b1a9f4ca33d75ceddc5028185009a39f5187109a25d134a35206d9aaaf3aed9598ac5be96c0f82b9455946a0114c6e5daefd1a2c2970892673d116ce60516cdebb4a22e0f9d0876cca0feb9c23293f5629ea3b32d6684033ac62fc9bbf622df1f3845a6285fa0867431b59a0c8966ac1466366238b767970415e6a30c02777a0ec43ae9d685e5a083f555130d9be433be83", 2456), 1228, kod), 0, "RSA-2112 key parses");
+    assert_eq(load64(kod + RSAK_NLEN), 264, "RSA-2112 modulus is 264 bytes (33 limbs)");
+    assert_eq(_sign_many(kod, 4), 0, "RSA-2112: 4 of 4 signatures sign and verify");
+    var kub = alloc(2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("308204990201000282010100b5eccc47f5ebf2c44f7ac812c1fd149d46efe7b6b572161a0b94abf7aaf8a1dd36b45e03547ddcc01d956158dd831a021dc49e0d92f25286caf043419239b21d85cafb946f0b10e4eab8472702d30373ca565e2ed162ac921bf14c2cd3411e0aa4da467d94cc83c76e9a0fdcee4258ef11707fe5a98c1fb87bec66da4cd5aabc42ff8aeaf26098782e97a45528b38759ac158032a805084ead3988a7517103381e7f9c29f735940ea706aeabc5a4f8a8f91d221d36ace32819695f6f4a8e900f28712fdc62b106cefa4f85ac9fc0212064289aeed005a6caef7f478359848b89ce5b7852a9002db46a6c880d6477883adf71d302a6eb78b2477a905d8c7757570203010001028201010086832cd434401e430a654553a13d88257612e26814a6e332a4c76b937745d920a057228021d3e209e695d1e18bff689691fe13c30398ca6e41d4fe559851b2a1e3901f0e3440a1603130c9e34d524a662e00482923c66ac4a98673855d39f3857938af10219a4a018684c11fe0c70bccd03f3741cf67fcf79d0578a0f5866b57d9cf1dc83726af6a20cc885b59e8b273b3b5485d94c9b8b2a202a5b711e7c29fda2882d93d3752658894a90076e0c814c90797298b8fd544c8cbca92f1d0236cae4deb6625237d2f3ac416934071ef152727ee7fa418cdbc739e2f709ae21c603245ead13b8acce8c21e21d9c51b6de8983ea08f13db4d514201b4934ae42ee1027900d090643c66dcb45556e986de59d81af641e9a96f0a44c3ca8763527c4de4f8f85d9b02640b43bee13ce41c3f9403fdd2fdad707e01764bc5f6d886baf6b23228c4589ebf571ca631b0ebfa28cae3ecade533bf1816bc986a145ddd7ad0d6901cd9db1e0e5eebc50786b7cbc0e8b9baa08c0a01130db2352702818900df4d5a42d047a21cafd58cca9ec8ce43b001c817db8fdf08a1dae7c7a0bf6af6a87e4ba1130506127da39a2544d9873bf31dad2c1ff4948f96296a72e095e211ceb2fb615379bb70bfcea23b06a062577bb84fe8d88c271f352c306522f927788d12bd6e189d060fde63e0eeafb31aab93a356ecc8ec0d0ea90f2fc622333c944226e7e741970a51027900bd2113248b0abd255e492a9a5bd2d2b0599930a29727407d5a44c13a23d0edcd1be54347c1c74f43255a9e1b317865267e1057a08c66dfd3c74316fa5857c390a06cd49822c0c21cf1992c22edc9be88fafdefde425007ceba655c40d13ca136e88001437ae446a9ca8ac5644c26908ca231384434f953a502818840f7654a49047e42b05985f3b14ca4ce06980e19fad419c48e2a7d02945efc84b4b2c1d8240b731fd013d815fdb8f7e256320d1ee8512523bd416169f8b342a981a48b045edfeccbb9d2295ad8ebb290d73ae16cd20bbc9a14c33d753f3e93e03bd2f6efe013571f28c99038813faf83b9996d01c8d6fc598690178b228a1b96dac42cf6181c147102785618a3145aecab78a8108bc5049337491a0415f3cf9971f43a536fe7bbcb620e00fc20483514eef7c8d210eaf6119c4c5874943c0ab46aaa15b4ec2b1ede331767991143ebce7d025f7b3d220c3251e0346c675564b0cec31555bd2da8d1427fca20915d5b224ebbaa6be2d111ea8ef620bdb2cf598b9b4b", 2362), 1181, kub), 0, "unbalanced RSA-2048 key parses");
+    assert_eq(load64(kub + RSAK_PLEN), 120, "unbalanced: p is 120 bytes");
+    assert_eq(load64(kub + RSAK_QLEN), 136, "unbalanced: q is 136 bytes");
+    assert_eq(_sign_many(kub, 4), 0, "unbalanced RSA-2048: 4 of 4 signatures sign and verify");
+    # No CRT parameters (p's length zeroed): the full-width ladder over d signs instead.
+    var kfw = alloc(2384);
+    memcpy(kfw, kub, 2384);
+    store64(kfw + RSAK_PLEN, 0);
+    assert_eq(_sign_many(kfw, 2), 0, "no CRT parameters: the full-width path signs and verifies");
+    # qInv wider than the primes' half width cannot be this key's: full-width fallback too.
+    memcpy(kfw, kod, 2384);
+    store64(kfw + RSAK_QINVLEN, 200);
+    assert_eq(_sign_many(kfw, 1), 0, "unusable CRT parameters: the full-width path signs and verifies");
+
+    test_group("RSA-8: no key limb left in dead stack after signing");
+    var kt1 = alloc(2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1218), 609, kt1), 0, "RSA-1024 key parses");
+    assert_eq(_residue_after_sign(kt1, 0), 0, "v1.5 sign (RSA-1024): 0 key limbs in 64 KB of dead stack");
+    assert_eq(_residue_after_sign(kt1, 1), 0, "PSS sign (RSA-1024): 0 key limbs in 64 KB of dead stack");
+    assert_eq(_residue_after_sign(kub, 0), 0, "v1.5 sign (RSA-2048): 0 key limbs in 64 KB of dead stack");
+    assert_eq(_residue_after_sign(kod, 1), 0, "PSS sign (RSA-2112): 0 key limbs in 64 KB of dead stack");
+
+    test_group("RSA-9: every element inside its parent");
+    var kp = alloc(2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("30820277020100300d06092a864886f70d0101010500048202613082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1270), 635, kp), 0, "valid PKCS#8 parses");
+    assert_eq(_sign_many(kp, 1), 0, "the PKCS#8 key signs");
+    assert_eq(rsa_privkey_from_der(hex_decode("3082000302010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1218), 609, kp), 0 - 1,
+        "outer SEQUENCE shortened (components outside it): REFUSED");
+    assert_eq(rsa_privkey_from_der(hex_decode("30820277020100300d06092a864886f70d0101010500048202573082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1270), 635, kp), 0 - 1,
+        "RSAPrivateKey overrunning its PKCS#8 OCTET STRING: REFUSED");
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025f02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a0500", 1222), 611, kp), 0 - 1,
+        "trailing bytes after qInv (version 0): REFUSED");
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025f02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a3000", 1222), 611, kp), 0 - 1,
+        "otherPrimeInfos in a version-0 key: REFUSED");
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025f02010102818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a3000", 1222), 611, kp), 0,
+        "version-1 key closed by otherPrimeInfos: still parses");
+
+    test_group("RSA-10: a failed parse leaves the key struct zero");
+    var kz = alloc(2384);
+    memset(kz, 0xAA, 2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261044100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a", 1218), 609, kz), 0 - 1, "corrupted qInv tag: -1");
+    assert_eq(_all_zero(kz, 2384), 1, "corrupted qInv tag: all RSAK_SIZE bytes zero");
+    memset(kz, 0xAA, 2384);
+    assert_eq(rsa_privkey_from_der(hex_decode("3082025f02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a0500", 1222), 611, kz), 0 - 1, "trailing bytes: -1");
+    assert_eq(_all_zero(kz, 2384), 1, "trailing bytes: all RSAK_SIZE bytes zero");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

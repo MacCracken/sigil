@@ -1,0 +1,348 @@
+# ec_verify_mont.tcyr — the ECDSA verify paths after the 3.14.1 speed-ups agree with the
+# independent references, edges included.
+#
+# 3.14.1 moved four things on the verify paths (2026-12-10 deep audit EC256-3 / -4 / -5,
+# EC384-2):
+#   - s^-1 mod n (both curves) and Z^-1 mod p (P-384) run on the constant-time engine's
+#     Montgomery contexts (src/ec_ct.cyr) instead of Fermat loops over the long-division /
+#     Solinas arithmetic, and verify keeps w = s^-1 in Montgomery form so u1, u2 fall out of
+#     one Montgomery product each;
+#   - the P-256 point arithmetic (comb, window, final add) runs in Montgomery form on the
+#     engine's field operations (_evm_* in src/ecdsa_p256.cyr);
+#   - the P-256 comb table is built in Montgomery form with batched inversion (4 inversions
+#     instead of 960);
+#   - a refused table allocation falls back to the window path instead of storing through 0.
+# None of these may change a single answer. The references here are the retained generic
+# Fermat inverses (_fn_p256_inv_generic, _fn_p384_inv_generic, _fp_p384_inv_generic), the
+# public ordinary-form Jacobian formulas (pt_add / pt_double, pt384_add / pt384_double) and the
+# public-scalar ladders (pt_scalarmul / pt384_scalarmul), none of which use the engine.
+# The verify edge cases are built so that the u1·G term is the identity, so that the final
+# addition is a doubling (u1·G == u2·Q), and so that R is the identity (must reject).
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+
+# A pseudo-random w-byte buffer from a counter (SHA-256 of the counter, repeated as needed).
+fn _rnd(out, w, ctr): i64 {
+    var c[8];
+    var h[32];
+    store64(&c, ctr);
+    sha256(&c, 8, &h);
+    memcpy(out, &h, 32);
+    if (w > 32) {
+        store64(&c, ctr + 7777777);
+        sha256(&c, 8, &h);
+        memcpy(out + 32, &h, w - 32);
+    }
+    return 0;
+}
+
+# 1 if the ordinary-form Jacobian points a and b (nl = 4) are the same point.
+fn _same256(a, b): i64 {
+    var ia = pt_is_infinity(a);
+    var ib = pt_is_infinity(b);
+    if (ia + ib == 2) { return 1; }
+    if (ia + ib == 1) { return 0; }
+    var za2[32]; var zb2[32]; var l[32]; var r[32]; var za3[32]; var zb3[32];
+    fp_p256_sq(&za2, a + 64);
+    fp_p256_sq(&zb2, b + 64);
+    fp_p256_mul(&l, a, &zb2);
+    fp_p256_mul(&r, b, &za2);
+    if (_sg_u256_eq(&l, &r) == 0) { return 0; }
+    fp_p256_mul(&za3, &za2, a + 64);
+    fp_p256_mul(&zb3, &zb2, b + 64);
+    fp_p256_mul(&l, a + 32, &zb3);
+    fp_p256_mul(&r, b + 32, &za3);
+    return _sg_u256_eq(&l, &r);
+}
+
+# The P-384 twin of _same256.
+fn _same384(a, b): i64 {
+    var ia = pt384_is_infinity(a);
+    var ib = pt384_is_infinity(b);
+    if (ia + ib == 2) { return 1; }
+    if (ia + ib == 1) { return 0; }
+    var za2[48]; var zb2[48]; var l[48]; var r[48]; var za3[48]; var zb3[48];
+    fp_p384_sq(&za2, a + 96);
+    fp_p384_sq(&zb2, b + 96);
+    fp_p384_mul(&l, a, &zb2);
+    fp_p384_mul(&r, b, &za2);
+    if (u384_eq(&l, &r) == 0) { return 0; }
+    fp_p384_mul(&za3, &za2, a + 96);
+    fp_p384_mul(&zb3, &zb2, b + 96);
+    fp_p384_mul(&l, a + 48, &zb3);
+    fp_p384_mul(&r, b + 48, &za3);
+    return u384_eq(&l, &r);
+}
+
+# The three verify edges on curve 256 or 384 (nl limbs, w bytes), signed with the engine's
+# signing core so the nonce can be chosen. pkG = G (d = 1), pkD = d·G.
+fn _verify_edges(c): i64 {
+    var nl = 4;
+    if (c == 384) { nl = 6; }
+    var w = nl * 8;
+    var f = _ect_fp256;   var nc = _ect_fn256;   var bm = _ect_b256;   var Gm = _ect_g256;
+    if (c == 384) { f = _ect_fp384;   nc = _ect_fn384;   bm = _ect_b384;   Gm = _ect_g384; }
+    var d_be[48]; var k_be[48]; var one_be[48];
+    memset(&d_be, 0, 48); memset(&k_be, 0, 48); memset(&one_be, 0, 48);
+    store8(&d_be + w - 1, 0x29); store8(&d_be + w - 9, 0x71);
+    store8(&k_be + w - 1, 0x45); store8(&k_be + w - 17, 0x13);
+    store8(&one_be + w - 1, 1);
+    var e[48]; var sig[96]; var dg[48]; var pkD[96]; var pkG[96];
+    # public keys
+    var kl[48]; var P[144]; var Gj[144];
+    if (c == 256) {
+        pt_from_affine(&Gj, _p256_gx, _p256_gy);
+        _ect_load_be(&kl, &d_be, 4);
+        pt_scalarmul_secret(&P, &kl, &Gj);
+        u256_store_be(&pkD, &P); u256_store_be(&pkD + 32, &P + 32);
+        u256_store_be(&pkG, _p256_gx); u256_store_be(&pkG + 32, _p256_gy);
+    } else {
+        pt384_from_affine(&Gj, _p384_gx, _p384_gy);
+        _ect_load_be(&kl, &d_be, 6);
+        pt384_scalarmul_secret(&P, &kl, &Gj);
+        u384_store_be(&pkD, &P); u384_store_be(&pkD + 48, &P + 48);
+        u384_store_be(&pkG, _p384_gx); u384_store_be(&pkG + 48, _p384_gy);
+    }
+    var vok = 0;
+    # (a) e = 0: u1 = 0, so u1·G is the identity and R = u2·Q.
+    memset(&e, 0, 48);
+    assert_eq(_ecs_sign_core(&d_be, &k_be, &e, &sig, nl, f, nc, bm, Gm), 0, "e = 0 signs");
+    memset(&dg, 0, 48);
+    if (c == 256) { vok = _ecdsa_p256_verify_digest(&pkD, &dg, 32, &sig); }
+    else { vok = _ecdsa_p384_verify_digest(&pkD, &dg, 48, &sig); }
+    assert_eq(vok, 1, "e = 0 (u1·G = O) verifies");
+    store8(&dg + w - 1, 1);
+    if (c == 256) { vok = _ecdsa_p256_verify_digest(&pkD, &dg, 32, &sig); }
+    else { vok = _ecdsa_p384_verify_digest(&pkD, &dg, 48, &sig); }
+    assert_eq(vok, 0, "e = 0 signature rejected for e = 1");
+    # (b) Q = G, e = r: u1 = u2 = k/2, so u1·G == u2·Q and the final addition doubles.
+    var R[144]; var rx[48]; var rr[48];
+    _ect_load_be(&kl, &k_be, nl);
+    if (c == 256) {
+        pt_scalarmul_secret(&R, &kl, &Gj);
+        fn_p256_reduce256(&rr, &R);
+    } else {
+        pt384_scalarmul_secret(&R, &kl, &Gj);
+        fn_p384_reduce384(&rr, &R);
+    }
+    memcpy(&e, &rr, w);                               # e = r (LE limbs, < n)
+    assert_eq(_ecs_sign_core(&one_be, &k_be, &e, &sig, nl, f, nc, bm, Gm), 0, "e = r, d = 1 signs");
+    _ect_store_be(&dg, &rr, nl);
+    if (c == 256) { vok = _ecdsa_p256_verify_digest(&pkG, &dg, 32, &sig); }
+    else { vok = _ecdsa_p384_verify_digest(&pkG, &dg, 48, &sig); }
+    assert_eq(vok, 1, "u1·G == u2·Q (final add doubles) verifies");
+    # (c) Q = G, e = n - r: u1 + u2 = (e + r) / s = 0 mod n, so R is the identity: reject.
+    var nmr[48];
+    memcpy(&nmr, nc + 16, w);
+    if (c == 256) { _sg_u256_sub(&nmr, &nmr, &rr); } else { u384_sub(&nmr, &nmr, &rr); }
+    _ect_store_be(&dg, &nmr, nl);
+    if (c == 256) { vok = _ecdsa_p256_verify_digest(&pkG, &dg, 32, &sig); }
+    else { vok = _ecdsa_p384_verify_digest(&pkG, &dg, 48, &sig); }
+    assert_eq(vok, 0, "u1·G == -u2·Q (R = O) is rejected");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _p256_init();
+    _p384_init();
+    _ect256_init();
+    _ect384_init();
+
+    # ============================================================
+    # Inverses on the engine == the retained generic Fermat oracles
+    # ============================================================
+    test_group("fn_p256_inv (engine) == _fn_p256_inv_generic at the edges");
+    var a = alloc(48); var x = alloc(48); var y = alloc(48); var t = alloc(48);
+    var bad = 0;
+    var ei = 0;
+    while (ei < 5) {
+        memset(a, 0, 48);
+        if (ei == 1) { store64(a, 1); }
+        if (ei == 2) { store64(a, 2); }
+        if (ei == 3) { _sg_u256_copy(a, _p256_n); store64(a, load64(a) - 1); }   # n - 1
+        if (ei == 4) { _sg_u256_copy(a, _p256_n); store64(a, load64(a) - 2); }   # n - 2
+        fn_p256_inv(x, a);
+        _fn_p256_inv_generic(y, a);
+        if (_sg_u256_eq(x, y) == 0) { bad = bad + 1; }
+        ei = ei + 1;
+    }
+    assert_eq(bad, 0, "0, 1, 2, n-1, n-2 agree (0 -> 0)");
+    memset(a, 0, 48); store64(a, 7);
+    fn_p256_inv(a, a);                                    # r aliases a
+    _sg_u256_copy(x, a);
+    memset(a, 0, 48); store64(a, 7);
+    _fn_p256_inv_generic(y, a);
+    assert_eq(_sg_u256_eq(x, y), 1, "fn_p256_inv in place (r == a)");
+
+    test_group("fn_p384_inv / fp_p384_inv (engine) == the generic Fermat oracles");
+    var bn = 0;
+    var bp = 0;
+    var one = alloc(48); memset(one, 0, 48); store64(one, 1);
+    var ri = 0;
+    while (ri < 22) {
+        memset(a, 0, 48);
+        if (ri == 1) { store64(a, 1); }
+        if (ri == 2) { store64(a, 2); }
+        if (ri == 3) { u384_copy(a, _p384_n); store64(a, load64(a) - 1); }
+        if (ri == 4) { u384_copy(a, _p384_p); store64(a, load64(a) - 1); }
+        if (ri >= 5) {
+            _rnd(a, 48, 1000 + ri);
+            if (u384_cmp(a, _p384_n) >= 0) { u384_sub(a, a, _p384_n); }
+        }
+        fn_p384_inv(x, a);
+        _fn_p384_inv_generic(y, a);
+        if (u384_eq(x, y) == 0) { bn = bn + 1; }
+        if (ri >= 5) {
+            fn_p384_mul(t, a, x);
+            if (u384_eq(t, one) == 0) { bn = bn + 1; }
+        }
+        fp_p384_inv(x, a);
+        _fp_p384_inv_generic(y, a);
+        if (u384_eq(x, y) == 0) { bp = bp + 1; }
+        if (ri >= 5) {
+            fp_p384_mul(t, a, x);
+            if (u384_eq(t, one) == 0) { bp = bp + 1; }
+        }
+        ri = ri + 1;
+    }
+    assert_eq(bn, 0, "fn_p384_inv: 0, 1, 2, n-1 and 17 random agree, a·a^-1 = 1 mod n");
+    assert_eq(bp, 0, "fp_p384_inv: 0, 1, 2, n-1, p-1 and 17 random agree, a·a^-1 = 1 mod p");
+
+    # ============================================================
+    # P-256 comb table: every one of the 960 entries
+    # ============================================================
+    # p256_scalarmul_base(j·16^i) reads exactly entry [i][j]; the reference walks
+    # B_i = 16^i·G with the ordinary-form pt_add / pt_double.
+    test_group("P-256 comb table (Montgomery, batch-inverted) == j·16^i·G for all 960 entries");
+    var G = pt_alloc();
+    pt_from_affine(G, _p256_gx, _p256_gy);
+    var Bi = pt_alloc(); var acc = pt_alloc(); var got = pt_alloc();
+    var kb = alloc(32);
+    pt_copy(Bi, G);
+    var tbad = 0;
+    var i = 0;
+    while (i < 64) {
+        pt_copy(acc, Bi);
+        var j = 1;
+        while (j < 16) {
+            if (j > 1) { pt_add(acc, acc, Bi); }
+            memset(kb, 0, 32);
+            store64(kb + (i / 16) * 8, j << ((i % 16) * 4));
+            p256_scalarmul_base(got, kb);
+            if (_same256(got, acc) == 0) { tbad = tbad + 1; }
+            j = j + 1;
+        }
+        pt_double(Bi, Bi); pt_double(Bi, Bi); pt_double(Bi, Bi); pt_double(Bi, Bi);
+        i = i + 1;
+    }
+    assert_eq(tbad, 0, "all 960 comb entries equal the reference");
+
+    test_group("P-256 p256_scalarmul_base / _var (Montgomery) == the ladder");
+    var k = alloc(32); var ref = pt_alloc();
+    var qx = alloc(32); var qy = alloc(32); var Q = pt_alloc();
+    var mbad = 0;
+    var si = 0;
+    while (si < 10) {
+        memset(k, 0, 32);
+        if (si == 1) { store64(k, 1); }
+        if (si == 2) { _sg_u256_copy(k, _p256_n); store64(k, load64(k) - 1); }   # n - 1
+        if (si == 3) { _sg_u256_copy(k, _p256_n); }                              # n -> O
+        if (si >= 4) { _rnd(k, 32, 5000 + si); }
+        pt_scalarmul(ref, k, G);
+        p256_scalarmul_base(got, k);
+        if (_same256(got, ref) == 0) { mbad = mbad + 1; }
+        # Q = (si + 3)·G, affine
+        var m = alloc(32); memset(m, 0, 32); store64(m, si * 11 + 3);
+        pt_scalarmul(Q, m, G);
+        pt_to_affine(qx, qy, Q);
+        pt_from_affine(Q, qx, qy);
+        pt_scalarmul(ref, k, Q);
+        p256_scalarmul_var(got, k, qx, qy);
+        if (_same256(got, ref) == 0) { mbad = mbad + 1; }
+        si = si + 1;
+    }
+    assert_eq(mbad, 0, "k = 0, 1, n-1, n and 6 random: base and window agree with the ladder");
+
+    # ============================================================
+    # Verify edges (both curves)
+    # ============================================================
+    test_group("P-256 verify edges: u1·G = O, final add doubling, R = O");
+    _verify_edges(256);
+    test_group("P-384 verify edges: u1·G = O, final add doubling, R = O");
+    _verify_edges(384);
+
+    # ============================================================
+    # A refused comb-table allocation falls back to the window path
+    # ============================================================
+    test_group("refused comb table: u1·G takes the window over G, answers unchanged");
+    var saved = _p256_G_table_aff;
+    _p256_G_table_aff = 0;                                # as if alloc(65536) had been refused
+    var fb = 0;
+    si = 0;
+    while (si < 4) {
+        _rnd(k, 32, 7000 + si);
+        pt_scalarmul(ref, k, G);
+        p256_scalarmul_base(got, k);
+        if (_same256(got, ref) == 0) { fb = fb + 1; }
+        si = si + 1;
+    }
+    assert_eq(fb, 0, "P-256 base mul without the table == the ladder");
+    _verify_edges(256);
+    _p256_G_table_aff = saved;
+    var saved6 = _p384_G_table;
+    _p384_G_table = 0;
+    var G6 = pt384_alloc(); var ref6 = pt384_alloc(); var got6 = pt384_alloc();
+    pt384_from_affine(G6, _p384_gx, _p384_gy);
+    var k6 = alloc(48);
+    fb = 0;
+    si = 0;
+    while (si < 3) {
+        _rnd(k6, 48, 8000 + si);
+        pt384_scalarmul(ref6, k6, G6);
+        p384_scalarmul_base(got6, k6);
+        if (_same384(got6, ref6) == 0) { fb = fb + 1; }
+        si = si + 1;
+    }
+    assert_eq(fb, 0, "P-384 base mul without the table == the ladder");
+    _verify_edges(384);
+    _p384_G_table = saved6;
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

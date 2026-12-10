@@ -1,0 +1,131 @@
+# ed25519_vartime.tcyr — verify's variable-time scalar multiplies agree with the constant-time
+# ones (3.14.1, EDX-6).
+#
+# ed25519_verify's inputs are all public, so 3.14.1 computes [h]A with a 4-bit window
+# (_ge_scalarmult_vartime) instead of the constant-time 1-bit ladder (ge_scalarmult, ~3/4 of a
+# verify), and [S]B by indexing the comb row directly (_ge_scalarmult_base_vartime) instead of
+# scanning all 16 entries. Both must give the same point as the constant-time forms — compared
+# by their RFC 8032 encodings — for random scalars, every edge of the digit decomposition and
+# random points. The RFC 8032 / strictness vectors (ed25519.tcyr, ed25519_strict.tcyr) cover
+# verify end to end.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/x25519.cyr"
+
+var _rng = 0x243F6A8885A308D3;
+fn _rand64(): i64 {
+    var x = _rng;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _rng = x;
+    return x;
+}
+
+# Scalar number idx: random, or an edge.
+fn _scalar(s, idx): i64 {
+    var e = idx % 10;
+    store64(s, _rand64());
+    store64(s + 8, _rand64());
+    store64(s + 16, _rand64());
+    store64(s + 24, _rand64());
+    if (e == 1) { memset(s, 0, 32); }                                 # 0
+    if (e == 2) { memset(s, 0, 32); store8(s, 1); }                   # 1
+    if (e == 3) { _sg_u256_copy(s, _ed_L); store8(s, load8(s) - 1); } # L - 1
+    if (e == 4) { memset(s, 0xFF, 32); store8(s + 31, 0x1F); }       # 2^253 - 1
+    if (e == 5) { memset(s, 0xFF, 32); }                              # every nibble 0xF
+    if (e == 6) { memset(s, 0, 32); store8(s + 31, 0x80); }          # only the top bit
+    if (e == 7) { memset(s, 0x10, 32); }                              # every low nibble 0
+    if (e == 8) { memset(s, 0x01, 32); }                              # every high nibble 0
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    ed25519_init();
+    var s = alloc(32);
+    var p = alloc(128);
+    var r1 = alloc(128);
+    var r2 = alloc(128);
+    var e1 = alloc(32);
+    var e2 = alloc(32);
+    var seed = alloc(32);
+    var sk = alloc(64);
+    var pk = alloc(32);
+
+    test_group("_ge_scalarmult_vartime == ge_scalarmult");
+    var bad = 0;
+    var i = 0;
+    while (i < 60) {
+        # a fresh point every 10 scalars: [k]B for a random seed's key, decoded from its encoding
+        if (i % 10 == 0) {
+            store64(seed, _rand64());
+            store64(seed + 8, _rand64());
+            store64(seed + 16, _rand64());
+            store64(seed + 24, _rand64());
+            ed25519_keypair(seed, sk, pk);
+            ge_from_bytes(p, pk);
+        }
+        _scalar(s, i);
+        _ge_scalarmult_vartime(r1, s, p);
+        ge_scalarmult(r2, s, p);
+        ge_to_bytes(e1, r1);
+        ge_to_bytes(e2, r2);
+        if (memeq(e1, e2, 32) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "60 scalars (random + 0, 1, L-1, 2^253-1, all-0xF, top bit, zero nibbles) x 6 points");
+
+    test_group("_ge_scalarmult_base_vartime == ge_scalarmult_base");
+    bad = 0;
+    i = 0;
+    while (i < 200) {
+        _scalar(s, i);
+        _ge_scalarmult_base_vartime(r1, s);
+        ge_scalarmult_base(r2, s);
+        ge_to_bytes(e1, r1);
+        ge_to_bytes(e2, r2);
+        if (memeq(e1, e2, 32) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "200 scalars (random + edges)");
+
+    test_group("scalar 0 gives the identity");
+    memset(s, 0, 32);
+    _ge_scalarmult_vartime(r1, s, p);
+    ge_to_bytes(e1, r1);
+    assert_streq(hex_encode(e1, 32), "0100000000000000000000000000000000000000000000000000000000000000", "[0]A encodes as the identity");
+    _ge_scalarmult_base_vartime(r1, s);
+    ge_to_bytes(e1, r1);
+    assert_streq(hex_encode(e1, 32), "0100000000000000000000000000000000000000000000000000000000000000", "[0]B encodes as the identity");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

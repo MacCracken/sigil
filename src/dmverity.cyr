@@ -75,8 +75,10 @@ struct dmverity_config {
 
 # New zeroed dmverity_config (64 B, bump `alloc` — never free() it): every field 0, so the
 # algorithm defaults to VERITY_SHA256 and salt to none.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn dmverity_config_alloc(): i64 {
     var c = alloc(64);
+    if (c == 0) { return 0; }
     memset(c, 0, 64);
     return c;
 }
@@ -111,8 +113,10 @@ struct dmverity_status { name; is_active; is_verified; corruption_detected; root
 
 # New dmverity_status (40 B, bump `alloc`) with all five fields set; string fields are
 # stored by reference.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn dmverity_status_new(name, is_active, is_verified, corruption_detected, root_hash): i64 {
     var s = alloc(40);
+    if (s == 0) { return 0; }
     dmverity_status_set_name(s, name);
     dmverity_status_set_is_active(s, is_active);
     dmverity_status_set_is_verified(s, is_verified);
@@ -145,7 +149,7 @@ fn dmverity_status_to_json(s, sb): i64 {
 
 # Check if a byte is a valid hex character.
 # Thin wrapper over the shared predicate (public API kept stable).
-fn dmverity_is_hex_char(ch): i64 {
+fn dmverity_is_hex_char(ch): bool {
     return agnosys_is_hex_char(ch);
 }
 
@@ -163,7 +167,7 @@ fn dmverity_validate_hex(s, label): i64 {
 }
 
 # Check if a byte is valid for a dm name (alphanum, dash, underscore)
-fn dmverity_is_name_char(ch): i64 {
+fn dmverity_is_name_char(ch): bool {
     return agnosys_is_name_char(ch);
 }
 
@@ -192,25 +196,30 @@ fn dmverity_validate_root_hash(hash, algorithm): i64 {
     return Ok(0);
 }
 
+# Ok(0) when `name` is a usable verity mapping name (agnosys_dm_name_check: 1..128 bytes of
+# [A-Za-z0-9_-], not starting with '-'), else Err(invalid_argument) saying why.
+fn _dmverity_check_name(name): i64 {
+    var why = agnosys_dm_name_check(name, VERITY_NAME_MAX_LEN);
+    if (why == 1) { return sigil_err_invalid_argument("Verity name cannot be empty"); }
+    if (why == 2) { return sigil_err_invalid_argument("Verity name too long (max 128)"); }
+    if (why == 3) { return sigil_err_invalid_argument("Verity name contains invalid characters"); }
+    if (why == 4) { return sigil_err_invalid_argument("Verity name must not start with '-'"); }
+    return Ok(0);
+}
+
 # Validate a VerityConfig. Returns Ok(0) or Err.
+# 3.14.1 (audit OSI-11): the name may not start with '-' ("--help" reached veritysetup as an
+# option), and the data and hash devices must be set.
 fn dmverity_config_validate(config): i64 {
-    var name = dmverity_config_name(config);
-    var namelen = strlen(name);
+    var nm_tag, nm = _dmverity_check_name(dmverity_config_name(config));
+    if (is_err_result(nm_tag) == 1) { return Err(nm); }
 
-    if (namelen == 0) {
-        return sigil_err_invalid_argument("Verity name cannot be empty");
-    }
-    if (namelen > VERITY_NAME_MAX_LEN) {
-        return sigil_err_invalid_argument("Verity name too long (max 128)");
-    }
-
-    var i = 0;
-    while (i < namelen) {
-        if (dmverity_is_name_char(load8(name + i)) == 0) {
-            return sigil_err_invalid_argument("Verity name contains invalid characters");
-        }
-        i = i + 1;
-    }
+    var dd = dmverity_config_data_device(config);
+    if (dd == 0) { return sigil_err_invalid_argument("Verity data device must be set"); }
+    if (strlen(dd) == 0) { return sigil_err_invalid_argument("Verity data device must be set"); }
+    var hd = dmverity_config_hash_device(config);
+    if (hd == 0) { return sigil_err_invalid_argument("Verity hash device must be set"); }
+    if (strlen(hd) == 0) { return sigil_err_invalid_argument("Verity hash device must be set"); }
 
     # Block sizes must be powers of 2
     var dbs = dmverity_config_data_block_size(config);
@@ -244,8 +253,9 @@ fn dmverity_config_validate(config): i64 {
 # ================================================================
 
 # Run a veritysetup argv vec via agnosys_run_capture, capturing stdout into buf[buflen].
-# Returns Ok(bytes_read) only when veritysetup exits 0 within the default bound,
-# else Err("veritysetup execution failed").
+# Returns Ok(bytes_read) only when veritysetup exits 0 within the default bound and its output
+# fit, else Err("veritysetup execution failed"). (No caller inside sigil since 3.14.1:
+# dmverity_format runs its capture under the long whole-device bound. Kept: public bundle API.)
 fn dmverity_run_capture(args, buf, buflen): i64 {
     return agnosys_run_capture(args, buf, buflen, "veritysetup execution failed");
 }
@@ -256,37 +266,73 @@ fn dmverity_run_checked(args): i64 {
     return agnosys_run_checked(args, "veritysetup command failed");
 }
 
+# 3.14.1 — WHOLE-DEVICE WORK GETS A WHOLE-DEVICE BOUND (audit OSI-6). `veritysetup format` and
+# `verify` hash every block of the data device, and ran under the 10 s probe bound: a valid
+# 5 GiB image whose verify took 12.9 s was SIGKILLed and reported NOT verified, and on an
+# SD-card board any rootfs past roughly 0.5-0.9 GB was; a killed format left a partly written
+# hash device. They now take AGNOSYS_LONG_OP_TIMEOUT_MS (30 min) unless the caller passes its
+# own bound to dmverity_format_timeout / dmverity_verify_timeout. open / close / status stay on
+# the probe bound: they hash nothing up front.
+fn _dmverity_long_tmo(timeout_ms): i64 {
+    if (timeout_ms <= 0) { return AGNOSYS_LONG_OP_TIMEOUT_MS; }
+    return timeout_ms;
+}
+
 # ================================================================
 # dm-verity operations
 # ================================================================
 
-# Format a data device for dm-verity, generating the hash tree.
-# Returns Ok(root_hash_ptr) — the computed root hash as a heap string.
+# The `veritysetup format` argv: options, then `--`, then the data and hash devices (3.14.1,
+# audit OSI-11: a path starting with '-' was read as an option). `salt` (0 = none) must already
+# be validated hex.
+fn _dmverity_format_argv(data_device, hash_device, algorithm, salt): i64 {
+    var args = vec_new();
+    vec_push(args, "/usr/sbin/veritysetup");
+    vec_push(args, "format");
+    vec_push(args, "--hash");
+    vec_push(args, dmverity_hash_algo_str(algorithm));
+    if (salt != 0) {
+        vec_push(args, "--salt");
+        vec_push(args, salt);
+    }
+    vec_push(args, "--");
+    vec_push(args, data_device);
+    vec_push(args, hash_device);
+    return args;
+}
+
+# Format a data device for dm-verity, generating the hash tree, under the long whole-device
+# bound (AGNOSYS_LONG_OP_TIMEOUT_MS). Returns Ok(root_hash_ptr) — the computed root hash as a
+# heap string — or Err. See dmverity_format_timeout.
 fn dmverity_format(data_device, hash_device, algorithm, salt): i64 {
+    return dmverity_format_timeout(data_device, hash_device, algorithm, salt, 0);
+}
+
+# Format a data device for dm-verity under a wall-clock bound of `timeout_ms`
+# (<= 0: AGNOSYS_LONG_OP_TIMEOUT_MS). `salt` is a hex string or 0 for none. Returns
+# Ok(root_hash_ptr) — the computed root hash as a heap string — or Err: a missing data device or
+# bad salt (invalid_argument), or a veritysetup that failed, timed out or printed no root hash.
+# A format the bound cut off can leave a partly written hash device; format it again.
+fn dmverity_format_timeout(data_device, hash_device, algorithm, salt, timeout_ms): i64 {
+    if (data_device == 0 || hash_device == 0) {
+        return sigil_err_invalid_argument("Data and hash devices must be set");
+    }
     # Verify data device exists
     var acc = sys_access(data_device, 0);
     if (acc < 0) {
         return sigil_err_invalid_argument("Data device not found");
     }
-
-    var args = vec_new();
-    vec_push(args, "/usr/sbin/veritysetup");
-    vec_push(args, "format");
-    vec_push(args, data_device);
-    vec_push(args, hash_device);
-    vec_push(args, "--hash");
-    vec_push(args, dmverity_hash_algo_str(algorithm));
-
     if (salt != 0) {
         var salt_res_tag, salt_res = dmverity_validate_hex(salt, "salt");
         if (is_err_result(salt_res_tag) == 1) { return Err(salt_res); }
-        vec_push(args, "--salt");
-        vec_push(args, salt);
     }
+
+    var args = _dmverity_format_argv(data_device, hash_device, algorithm, salt);
 
     var outbuf[4096];
     memset(&outbuf, 0, 4096);
-    var cap_res_tag, cap_res = dmverity_run_capture(args, &outbuf, 4095);
+    var cap_res_tag, cap_res = agnosys_run_capture_timeout(args, &outbuf, 4095,
+      _dmverity_long_tmo(timeout_ms), "veritysetup execution failed");
     if (is_err_result(cap_res_tag) == 1) { return Err(cap_res); }
     # F-9: defense-in-depth null-terminator (4095 max bytes from
     # capture, byte 4095 reserved as terminator for the strlen()
@@ -332,10 +378,37 @@ fn dmverity_format(data_device, hash_device, algorithm, salt): i64 {
 
     # Copy to heap
     var root_hash = alloc(hash_len + 1);
+    if (root_hash == 0) { return sigil_err_io(ENOMEM, "dm-verity root hash"); }
     memcpy(root_hash, &outbuf + hash_start, hash_len);
     store8(root_hash + hash_len, 0);
 
     return Ok(root_hash);
+}
+
+# The `veritysetup open` argv for a validated `config`: options (hash, salt), `--`, then the
+# operands in veritysetup's order, `open <data_device> <name> <hash_device> <root_hash>`.
+#
+# 3.14.1 (audit OSI-2): the operands went data, HASH, NAME, root, so veritysetup took the hash
+# device's path as the mapping name and refused it ("Name must not contain '/'") — every call
+# failed, and sigil's only per-read dm-verity API could never make a mapping. (format and verify
+# take <data> <hash> and were right.)
+fn _dmverity_open_argv(config): i64 {
+    var args = vec_new();
+    vec_push(args, "/usr/sbin/veritysetup");
+    vec_push(args, "open");
+    vec_push(args, "--hash");
+    vec_push(args, dmverity_hash_algo_str(dmverity_config_hash_algorithm(config)));
+    var salt = dmverity_config_salt(config);
+    if (salt != 0) {
+        vec_push(args, "--salt");
+        vec_push(args, salt);
+    }
+    vec_push(args, "--");
+    vec_push(args, dmverity_config_data_device(config));
+    vec_push(args, dmverity_config_name(config));
+    vec_push(args, dmverity_config_hash_device(config));
+    vec_push(args, dmverity_config_root_hash(config));
+    return args;
 }
 
 # Open (activate) a dm-verity volume.
@@ -345,51 +418,37 @@ fn dmverity_open(config): i64 {
     var res_tag, res = dmverity_config_validate(config);
     if (is_err_result(res_tag) == 1) { return Err(res); }
 
-    var args = vec_new();
-    vec_push(args, "/usr/sbin/veritysetup");
-    vec_push(args, "open");
-    vec_push(args, "--hash");
-    vec_push(args, dmverity_hash_algo_str(dmverity_config_hash_algorithm(config)));
-    vec_push(args, dmverity_config_data_device(config));
-    vec_push(args, dmverity_config_hash_device(config));
-    vec_push(args, dmverity_config_name(config));
-    vec_push(args, dmverity_config_root_hash(config));
-
-    var salt = dmverity_config_salt(config);
-    if (salt != 0) {
-        vec_push(args, "--salt");
-        vec_push(args, salt);
-    }
-
-    return dmverity_run_checked(args);
+    return dmverity_run_checked(_dmverity_open_argv(config));
 }
 
 # Close (deactivate) a dm-verity volume.
-# name: volume mapping name.
+# name: volume mapping name (checked as dmverity_config_validate checks it — 3.14.1, OSI-11).
 # Returns Ok(0) or Err.
 fn dmverity_close(name): i64 {
-    if (strlen(name) == 0) {
-        return sigil_err_invalid_argument("Verity name cannot be empty");
-    }
+    var nm_tag, nm = _dmverity_check_name(name);
+    if (is_err_result(nm_tag) == 1) { return Err(nm); }
 
     var args = vec_new();
     vec_push(args, "/usr/sbin/veritysetup");
     vec_push(args, "close");
+    vec_push(args, "--");
     vec_push(args, name);
 
     return dmverity_run_checked(args);
 }
 
 # Query the status of a dm-verity volume.
+# name: volume mapping name (checked as dmverity_config_validate checks it — 3.14.1, OSI-11:
+# "--help" printed veritysetup's help, which parsed as an inactive volume).
 # Returns Ok(verity_status_ptr) or Err.
 fn dmverity_status(name): i64 {
-    if (strlen(name) == 0) {
-        return sigil_err_invalid_argument("Verity name cannot be empty");
-    }
+    var nm_tag, nm = _dmverity_check_name(name);
+    if (is_err_result(nm_tag) == 1) { return Err(nm); }
 
     var args = vec_new();
     vec_push(args, "/usr/sbin/veritysetup");
     vec_push(args, "status");
+    vec_push(args, "--");
     vec_push(args, name);
 
     var outbuf[4096];
@@ -401,7 +460,9 @@ fn dmverity_status(name): i64 {
 
     if (n <= 0) {
         # Not active
-        return Ok(dmverity_status_new(name, 0, 0, 0, ""));
+        var off = dmverity_status_new(name, 0, 0, 0, "");
+        if (off == 0) { return sigil_err_io(ENOMEM, "dm-verity status"); }
+        return Ok(off);
     }
 
     var outlen = strlen(&outbuf);
@@ -450,6 +511,7 @@ fn dmverity_status(name): i64 {
             }
             var rlen = rpos - rstart;
             rhash = alloc(rlen + 1);
+            if (rhash == 0) { return sigil_err_io(ENOMEM, "dm-verity root hash"); }
             memcpy(rhash, &outbuf + rstart, rlen);
             store8(rhash + rlen, 0);
             rpos = outlen;  # break
@@ -458,12 +520,48 @@ fn dmverity_status(name): i64 {
         }
     }
 
-    return Ok(dmverity_status_new(name, is_active, is_verified, corruption, rhash));
+    var st = dmverity_status_new(name, is_active, is_verified, corruption, rhash);
+    if (st == 0) { return sigil_err_io(ENOMEM, "dm-verity status"); }
+    return Ok(st);
 }
 
-# Verify a dm-verity volume without activating it.
-# Returns Ok(1) if valid, Ok(0) if failed.
+# The `veritysetup verify` argv: `--`, then data device, hash device, root hash.
+fn _dmverity_verify_argv(data_device, hash_device, root_hash): i64 {
+    var args = vec_new();
+    vec_push(args, "/usr/sbin/veritysetup");
+    vec_push(args, "verify");
+    vec_push(args, "--");
+    vec_push(args, data_device);
+    vec_push(args, hash_device);
+    vec_push(args, root_hash);
+    return args;
+}
+
+# Run a verify argv under `timeout_ms` (<= 0: AGNOSYS_LONG_OP_TIMEOUT_MS). Ok(1) when it exited
+# 0 inside the bound, Ok(0) otherwise — see the note in dmverity_verify_timeout.
+fn _dmverity_run_verify(args, timeout_ms): i64 {
+    var vr_tag, vr = agnosys_run_checked_timeout(args, _dmverity_long_tmo(timeout_ms),
+      "veritysetup verify failed");
+    if (is_err_result(vr_tag) == 1) { return Ok(0); }
+    return Ok(1);
+}
+
+# Verify a dm-verity volume without activating it, under the long whole-device bound
+# (AGNOSYS_LONG_OP_TIMEOUT_MS). Returns Ok(1) if valid, Ok(0) if failed; Err for bad arguments.
+# See dmverity_verify_timeout.
 fn dmverity_verify(data_device, hash_device, root_hash): i64 {
+    return dmverity_verify_timeout(data_device, hash_device, root_hash, 0);
+}
+
+# Verify a dm-verity volume without activating it, under a wall-clock bound of `timeout_ms`
+# (<= 0: AGNOSYS_LONG_OP_TIMEOUT_MS — through 3.14.0 dmverity_verify ran under the 10 s probe
+# bound and reported a valid image that took longer NOT verified, audit OSI-6). Returns Ok(1) if
+# the image matches `root_hash`, Ok(0) if it does not OR the verify could not run or finish in
+# time; Err(invalid_argument) for a missing device or a root hash that is empty or not hex.
+fn dmverity_verify_timeout(data_device, hash_device, root_hash, timeout_ms): i64 {
+    if (data_device == 0 || hash_device == 0 || root_hash == 0) {
+        return sigil_err_invalid_argument("Data device, hash device and root hash must be set");
+    }
     # Validate inputs
     var acc1 = sys_access(data_device, 0);
     if (acc1 < 0) {
@@ -485,12 +583,7 @@ fn dmverity_verify(data_device, hash_device, root_hash): i64 {
         vi = vi + 1;
     }
 
-    var args = vec_new();
-    vec_push(args, "/usr/sbin/veritysetup");
-    vec_push(args, "verify");
-    vec_push(args, data_device);
-    vec_push(args, hash_device);
-    vec_push(args, root_hash);
+    var args = _dmverity_verify_argv(data_device, hash_device, root_hash);
 
     # ⚠ BOUNDED AND FAIL-CLOSED. 3.12.13.
     #
@@ -505,9 +598,7 @@ fn dmverity_verify(data_device, hash_device, root_hash): i64 {
     # timeout). Collapsing them is right for a boolean predicate — "I could not
     # establish that this matches" is not a pass — and a caller that needs to
     # tell the two apart should be using a call that returns the reason.
-    var vr_tag, vr = agnosys_run_checked_timeout(args, 0, "veritysetup verify failed");
-    if (is_err_result(vr_tag) == 1) { return Ok(0); }
-    return Ok(1);
+    return _dmverity_run_verify(args, timeout_ms);
 }
 
 # Check if dm-verity is supported on this system.

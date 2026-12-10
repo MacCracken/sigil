@@ -3,7 +3,8 @@
 #
 # Per-agent LUKS2-encrypted loopback volumes for encrypted-at-rest sandbox
 # storage. Shells out to `cryptsetup` (standard tool from the cryptsetup
-# package), `fallocate`, `losetup`, `mkfs.*`, `mount`, and `umount`.
+# package), `fallocate`, `mkfs.*`, `mount`, and `umount`. (3.14.1: no `losetup` — cryptsetup is
+# handed the backing file and manages its own autoclear loop device.)
 #
 # Requires: lib/syscalls.cyr, lib/io.cyr, lib/process.cyr, lib/string.cyr, lib/vec.cyr,
 #           lib/alloc.cyr, lib/fmt.cyr, src/error.cyr
@@ -67,8 +68,10 @@ struct luks_config {
 }
 
 # Allocate a zeroed 72-byte LuksConfig (9 fields; bump `alloc`, never freed).
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn luks_config_alloc(): i64 {
     var c = alloc(72);
+    if (c == 0) { return 0; }
     memset(c, 0, 72);
     return c;
 }
@@ -97,6 +100,7 @@ fn luks_config_set_crypto(c, cipher_algo, cipher_mode, key_size_bits, pbkdf): i6
 # Create a default config with sensible defaults (AES-XTS, 512-bit, Argon2id)
 fn luks_config_default(name, backing_path, mount_point): i64 {
     var c = luks_config_alloc();
+    if (c == 0) { return 0; }
     luks_config_set_core(c, name, backing_path, LUKS_DEFAULT_SIZE_MB, mount_point, LUKS_FS_EXT4);
     luks_config_set_crypto(c, "aes", "xts-plain64", LUKS_DEFAULT_KEY_BITS, LUKS_PBKDF_ARGON2ID);
     return c;
@@ -134,30 +138,40 @@ fn luks_pbkdf_as_str(pbkdf): i64 {
 # ================================================================
 
 # Check if a byte is alphanumeric, dash, or underscore
-fn luks_is_name_char(ch): i64 {
+fn luks_is_name_char(ch): bool {
     return agnosys_is_name_char(ch);
 }
 
+# Ok(0) when `name` is a usable LUKS mapping name (agnosys_dm_name_check: 1..128 bytes of
+# [A-Za-z0-9_-], not starting with '-'), else Err(invalid_argument) saying why.
+fn _luks_check_name(name): i64 {
+    var why = agnosys_dm_name_check(name, LUKS_NAME_MAX_LEN);
+    if (why == 1) { return sigil_err_invalid_argument("LUKS volume name cannot be empty"); }
+    if (why == 2) { return sigil_err_invalid_argument("LUKS volume name too long (max 128)"); }
+    if (why == 3) {
+        return sigil_err_invalid_argument("LUKS volume name contains invalid characters");
+    }
+    if (why == 4) {
+        return sigil_err_invalid_argument("LUKS volume name must not start with '-'");
+    }
+    return Ok(0);
+}
+
 # Validate a LuksConfig. Returns Ok(0) or Err.
+# 3.14.1 (audit OSI-11): the name may not start with '-' ("--test-passphrase" reached cryptsetup
+# as an option), the backing path must be absolute, and so must the mount point when one is set.
 fn luks_config_validate(config): i64 {
-    var name = luks_config_name(config);
-    var namelen = strlen(name);
+    var nm_tag, nm = _luks_check_name(luks_config_name(config));
+    if (is_err_result(nm_tag) == 1) { return Err(nm); }
 
-    if (namelen == 0) {
-        return sigil_err_invalid_argument("LUKS volume name cannot be empty");
+    if (agnosys_is_abs_path(luks_config_backing_path(config)) == 0) {
+        return sigil_err_invalid_argument("LUKS backing path must be an absolute path");
     }
-    if (namelen > LUKS_NAME_MAX_LEN) {
-        return sigil_err_invalid_argument("LUKS volume name too long (max 128)");
-    }
-
-    # Check name characters
-    var i = 0;
-    while (i < namelen) {
-        var ch = load8(name + i);
-        if (luks_is_name_char(ch) == 0) {
-            return sigil_err_invalid_argument("LUKS volume name contains invalid characters");
+    var mp = luks_config_mount_point(config);
+    if (mp != 0) {
+        if (agnosys_is_abs_path(mp) == 0) {
+            return sigil_err_invalid_argument("LUKS mount point must be an absolute path");
         }
-        i = i + 1;
     }
 
     var size = luks_config_size_mb(config);
@@ -200,6 +214,7 @@ fn luks_generate_key(size): i64 {
     }
 
     var buf = alloc(size);
+    if (buf == 0) { return sigil_err_syscall_failed(ENOMEM, "key buffer"); }
     memset(buf, 0, size);
 
     # v3.9.2: route through sigil's portable entropy boundary (per-target
@@ -230,20 +245,20 @@ fn luks_zeroize_key(key_ptr, size): i64 {
 # rejected. Reject is case-sensitive vs cryptsetup conventions; the redundant
 # "null" substring rejection catches case variants like "Null" / "NULL".
 
-fn _luks_algo_allowed(algo): i64 {
-    if (streq(algo, "aes") == 1) { return 1; }
-    if (streq(algo, "serpent") == 1) { return 1; }
-    if (streq(algo, "twofish") == 1) { return 1; }
-    if (streq(algo, "camellia") == 1) { return 1; }
-    return 0;
+fn _luks_algo_allowed(algo): bool {
+    if (streq(algo, "aes") == 1) { return true; }
+    if (streq(algo, "serpent") == 1) { return true; }
+    if (streq(algo, "twofish") == 1) { return true; }
+    if (streq(algo, "camellia") == 1) { return true; }
+    return false;
 }
 
-fn _luks_mode_allowed(mode): i64 {
-    if (streq(mode, "xts-plain64") == 1) { return 1; }
-    if (streq(mode, "cbc-plain64") == 1) { return 1; }
-    if (streq(mode, "xts-essiv:sha256") == 1) { return 1; }
-    if (streq(mode, "cbc-essiv:sha256") == 1) { return 1; }
-    return 0;
+fn _luks_mode_allowed(mode): bool {
+    if (streq(mode, "xts-plain64") == 1) { return true; }
+    if (streq(mode, "cbc-plain64") == 1) { return true; }
+    if (streq(mode, "xts-essiv:sha256") == 1) { return true; }
+    if (streq(mode, "cbc-essiv:sha256") == 1) { return true; }
+    return false;
 }
 
 # Case-insensitive substring search for "null" — catches null, Null, NULL,
@@ -303,6 +318,7 @@ fn luks_cipher_str(config): i64 {
     var mlen = strlen(mode);
     var total = alen + 1 + mlen + 1;
     var buf = alloc(total);
+    if (buf == 0) { return 0; }
     memcpy(buf, algo, alen);
     store8(buf + alen, 45);  # '-'
     memcpy(buf + alen + 1, mode, mlen);
@@ -313,6 +329,13 @@ fn luks_cipher_str(config): i64 {
 # ================================================================
 # Keyfile helpers — per-PID temp file for key material
 # ================================================================
+#
+# ⚠ 3.14.1 (audit OSI-1): luks_format and luks_open no longer stage the key in a file. It
+# reaches cryptsetup on stdin (`--key-file -`, `_luks_run_keyed`), so it never touches a
+# filesystem. `luks_keyfile_path` and `luks_write_keyfile` stay because they are public bundle
+# API; sigil itself does not call them any more. A caller that still stages a key through them
+# owns the file, and should remove it with `agnosys_shred_unlink`, not a bare unlink: where /tmp
+# is on a disk the unlinked key stays in its freed blocks.
 
 # Build a per-PID keyfile path with 8 random bytes appended.
 # Audit F-3 (2026-04-26): PID alone is enumerable; an attacker on the
@@ -341,6 +364,7 @@ fn luks_keyfile_path(): i64 {
     # Layout: <prefix><pid>-<16 hex chars><NUL>
     var total = prefix_len + pid_len + 1 + 16 + 1;
     var path = alloc(total);
+    if (path == 0) { return sigil_err_syscall_failed(ENOMEM, "keyfile path"); }
     memcpy(path, prefix, prefix_len);
     memcpy(path + prefix_len, &pid_buf, pid_len);
     store8(path + prefix_len + pid_len, 45);  # -
@@ -372,10 +396,11 @@ fn luks_keyfile_path(): i64 {
 # 2026-09-22-agnodrm-defer-skipped-on-value-form-result-return.md.
 # A write that fails OR comes up short removes the file this call created — a
 # truncated key must never reach cryptsetup, and a keyfile must never outlive a
-# failure. A create that FAILS removes nothing: under O_EXCL an existing path is
-# somebody else's (possibly a planted symlink), not ours to delete.
-# Returns Ok(keyfile_path) or Err. The caller owns the path and must remove it;
-# `_luks_run_with_keyfile` is the lifecycle that does.
+# failure. Since 3.14.1 that removal overwrites the key bytes first
+# (`agnosys_shred_unlink`). A create that FAILS removes nothing: under O_EXCL an existing path
+# is somebody else's (possibly a planted symlink), not ours to delete.
+# Returns Ok(keyfile_path) or Err. The caller owns the path and must remove it, with
+# `agnosys_shred_unlink` (see the note above: sigil's own LUKS calls no longer use this).
 fn luks_write_keyfile(key_ptr, key_len): i64 {
     var path_res_tag, path_res = luks_keyfile_path();
     if (is_err_result(path_res_tag) == 1) { return Err(path_res); }
@@ -397,56 +422,50 @@ fn luks_write_keyfile(key_ptr, key_len): i64 {
     var wret = agnosys_write_all(fd, key_ptr, key_len);
     var cret = file_close(fd);
     if (wret < 0) {
-        xunlink(keyfile);
+        agnosys_shred_unlink(keyfile, key_len);
         return sigil_err_syscall_failed(0 - wret, "write keyfile failed");
     }
     if (cret < 0) {
-        xunlink(keyfile);
+        agnosys_shred_unlink(keyfile, key_len);
         return sigil_err_syscall_failed(0 - cret, "close keyfile failed");
     }
     return Ok(keyfile);
 }
 
-# Run `pre ++ [keyfile] ++ post` (bounded, status-checked) with `key_ptr[0..key_len)`
-# staged in a fresh 0600 keyfile, and remove that keyfile on EVERY exit — a command
-# that succeeds, one that fails, and one that never ran. Returns the run's Result.
-#
-# ⛔ 3.13.0. This replaces the `defer { _sig_unlink(keyfile); }` that `luks_format`
-# and `luks_open` relied on. cyrius 6.6.x skips a `defer` on a value-form Result
-# return, and both fns return nothing else, so the key was left in /tmp after every
-# format and every open — on the success path and on the cryptsetup-failure path.
-# If the keyfile cannot be removed afterwards (anything but ENOENT) this reports Err
-# even when the command succeeded: key material still on disk is the failure this
-# exists to prevent, and it must not be reported as a clean success.
-fn _luks_run_with_keyfile(pre, post, key_ptr, key_len): i64 {
-    var kf_res_tag, kf_res = luks_write_keyfile(key_ptr, key_len);
-    if (is_err_result(kf_res_tag) == 1) { return Err(kf_res); }
-    var keyfile = kf_res;
-
-    var args = vec_new();
-    var ai = 0;
-    while (ai < vec_len(pre)) { vec_push(args, vec_get(pre, ai)); ai = ai + 1; }
-    vec_push(args, keyfile);
-    ai = 0;
-    while (ai < vec_len(post)) { vec_push(args, vec_get(post, ai)); ai = ai + 1; }
-
-    var run_tag, run = luks_run_checked(args);
-    var urm = xunlink(keyfile);
-    if (is_err_result(run_tag) == 1) { return Err(run); }
-    if (urm < 0) {
-        if (urm != 0 - 2) {   # ENOENT: already gone, which is the goal
-            return sigil_err_syscall_failed(0 - urm, "failed to remove LUKS keyfile");
-        }
+# Err(invalid_argument) unless `key_len` can travel on stdin (1..AGNOSYS_STDIN_MAX), else Ok(0).
+fn _luks_check_key_len(key_len): i64 {
+    if (key_len <= 0) { return sigil_err_invalid_argument("LUKS key cannot be empty"); }
+    if (key_len > AGNOSYS_STDIN_MAX) {
+        return sigil_err_invalid_argument("LUKS key too large for stdin (max 4096 bytes)");
     }
-    return Ok(run);
+    return Ok(0);
+}
+
+# Run argv `args` (bounded by AGNOSYS_LONG_OP_TIMEOUT_MS, status-checked) with
+# `key_ptr[0..key_len)` as the command's whole stdin. Returns the run's Result; Err
+# (invalid_argument) before anything runs when `key_len` is not 1..AGNOSYS_STDIN_MAX.
+#
+# 3.14.1 (audit OSI-1). Replaces `_luks_run_with_keyfile`, which staged the key in
+# /tmp/.agnos-luks-<pid>-<rnd> and only unlinked it afterwards: on a disk-backed /tmp the key
+# survived in freed blocks, and a crash during cryptsetup's Argon2id left the file whole. The
+# command is handed `--key-file -` and reads the key from stdin as binary until EOF, the same
+# bytes a keyfile held, so a volume formatted either way opens either way. The long bound
+# (audit OSI-6): luksFormat and open run Argon2id for seconds on a slow board, and the 10 s
+# probe default cut them off.
+fn _luks_run_keyed(args, key_ptr, key_len): i64 {
+    var kl_tag, kl = _luks_check_key_len(key_len);
+    if (is_err_result(kl_tag) == 1) { return Err(kl); }
+    return agnosys_run_checked_stdin(args, key_ptr, key_len, AGNOSYS_LONG_OP_TIMEOUT_MS,
+      "command failed with non-zero exit");
 }
 
 # ================================================================
-# LUKS operations — shells out to cryptsetup, losetup, etc.
+# LUKS operations — shells out to cryptsetup, fallocate, mkfs, mount
 # ================================================================
 
 # Helper: run argv vec via the bounded, status-checked agnosys_run_capture;
-# Ok(bytes_read) only on exit 0, else Err
+# Ok(bytes_read) only on exit 0, else Err. (No caller inside sigil since 3.14.1 — luks_format
+# and luks_open no longer run `losetup --find --show`; kept: public bundle API.)
 fn luks_run_capture(args, buf, buflen): i64 {
     return agnosys_run_capture(args, buf, buflen, "command execution failed");
 }
@@ -456,25 +475,70 @@ fn luks_run_checked(args): i64 {
     return agnosys_run_checked(args, "command failed with non-zero exit");
 }
 
-# Internal: best-effort `losetup -d <loop_dev>` on an error path. BOUNDED — an unbounded wait
-# on a detach that cannot complete would hang the error path of a function that is already
-# failing (3.12.13). Returns 0.
-fn _luks_detach_loop(loop_dev): i64 {
-    var det_args = vec_new();
-    vec_push(det_args, "/usr/sbin/losetup");
-    vec_push(det_args, "-d");
-    vec_push(det_args, loop_dev);
-    agnosys_run_checked_timeout(det_args, 0, "losetup -d failed");
-    return 0;
+# The cryptsetup luksFormat argv for `config`: the key on stdin (`--key-file -`), `--` ending the
+# options, and the BACKING FILE as the device — no loop device (3.14.1, audit OSI-12).
+fn _luks_format_argv(config): i64 {
+    var cipher = luks_cipher_str(config);
+    if (cipher == 0) { return 0; }
+    var kbuf = alloc(24);
+    if (kbuf == 0) { return 0; }
+    memset(kbuf, 0, 24);
+    fmt_int_buf(luks_config_key_size_bits(config), kbuf);
+    var args = vec_new();
+    vec_push(args, "/usr/sbin/cryptsetup");
+    vec_push(args, "luksFormat");
+    vec_push(args, "--type");
+    vec_push(args, "luks2");
+    vec_push(args, "--cipher");
+    vec_push(args, cipher);
+    vec_push(args, "--key-size");
+    vec_push(args, kbuf);
+    vec_push(args, "--pbkdf");
+    vec_push(args, luks_pbkdf_as_str(luks_config_pbkdf(config)));
+    vec_push(args, "--batch-mode");
+    vec_push(args, "--key-file");
+    vec_push(args, "-");
+    vec_push(args, "--");
+    vec_push(args, luks_config_backing_path(config));
+    return args;
+}
+
+# The cryptsetup open argv for `config`: the key on stdin, `--`, then the BACKING FILE and the
+# mapping name. cryptsetup attaches the file to a loop device of its own with autoclear set, so
+# `cryptsetup close` releases it (3.14.1, audit OSI-12).
+fn _luks_open_argv(config): i64 {
+    var args = vec_new();
+    vec_push(args, "/usr/sbin/cryptsetup");
+    vec_push(args, "open");
+    vec_push(args, "--type");
+    vec_push(args, "luks2");
+    vec_push(args, "--key-file");
+    vec_push(args, "-");
+    vec_push(args, "--");
+    vec_push(args, luks_config_backing_path(config));
+    vec_push(args, luks_config_name(config));
+    return args;
 }
 
 # Format a LUKS2 encrypted volume.
-# Steps: 1) fallocate backing file 2) losetup 3) cryptsetup luksFormat
-# key_ptr: pointer to key bytes, key_len: key length
-# Returns Ok(loop_device_str) or Err.
+# Steps: 1) fallocate the backing file 2) cryptsetup luksFormat on that file, the key on stdin.
+# key_ptr: pointer to key bytes, key_len: key length, 1..4096 (AGNOSYS_STDIN_MAX).
+# Returns Ok(device_str) — a fresh copy of the backing path, the device the LUKS2 header was
+# written to — or Err.
+#
+# 3.14.1 (audit OSI-12): this attached the backing file to a loop device (`losetup --find
+# --show`), formatted that, and returned the loop device STILL ATTACHED — nothing in the API
+# detached it, so every format leaked a /dev/loopN that pinned the file. cryptsetup formats a
+# regular file directly (and does so unprivileged), so no loop device is made. The answer was
+# the loop device's path; it is now the backing file's, which cryptsetup takes everywhere the
+# loop device was taken. Also 3.14.1: the key on stdin, never in a file (OSI-1); a key of more
+# than 4096 bytes is refused (a keyfile used to take up to cryptsetup's 8 MiB); the luksFormat
+# runs under AGNOSYS_LONG_OP_TIMEOUT_MS (OSI-6); `--` ends every tool's options (OSI-11).
 fn luks_format(config, key_ptr, key_len): i64 {
     var res_tag, res = luks_config_validate(config);
     if (is_err_result(res_tag) == 1) { return Err(res); }
+    var kl_tag, kl = _luks_check_key_len(key_len);
+    if (is_err_result(kl_tag) == 1) { return Err(kl); }
 
     var backing = luks_config_backing_path(config);
     var size_mb = luks_config_size_mb(config);
@@ -482,133 +546,57 @@ fn luks_format(config, key_ptr, key_len): i64 {
 
     # 1. fallocate backing file
     var size_buf[24];
-    var slen = fmt_int_buf(size_bytes, &size_buf);
+    memset(&size_buf, 0, 24);
+    fmt_int_buf(size_bytes, &size_buf);
 
     var fa_args = vec_new();
     vec_push(fa_args, "/usr/bin/fallocate");
     vec_push(fa_args, "-l");
     vec_push(fa_args, &size_buf);
+    vec_push(fa_args, "--");
     vec_push(fa_args, backing);
 
     var fa_res_tag, fa_res = luks_run_checked(fa_args);
     if (is_err_result(fa_res_tag) == 1) { return Err(fa_res); }
 
-    # 2. losetup --find --show <backing>
-    var lo_args = vec_new();
-    vec_push(lo_args, "/usr/sbin/losetup");
-    vec_push(lo_args, "--find");
-    vec_push(lo_args, "--show");
-    vec_push(lo_args, backing);
+    # 2. cryptsetup luksFormat ... --key-file - -- <backing>, the key on stdin.
+    var fargs = _luks_format_argv(config);
+    if (fargs == 0) { return sigil_err_syscall_failed(ENOMEM, "cryptsetup argv"); }
+    var cs_res_tag, cs_res = _luks_run_keyed(fargs, key_ptr, key_len);
+    if (is_err_result(cs_res_tag) == 1) { return Err(cs_res); }
 
-    var lobuf[256];
-    memset(&lobuf, 0, 256);
-    var lo_res_tag, lo_res = luks_run_capture(lo_args, &lobuf, 255);
-    if (is_err_result(lo_res_tag) == 1) { return Err(lo_res); }
-
-    # Trim trailing newline from loop device path
-    var lolen = strlen(&lobuf);
-    if (lolen > 0 && load8(&lobuf + lolen - 1) == 10) {
-        store8(&lobuf + lolen - 1, 0);
-        lolen = lolen - 1;
-    }
-
-    # Copy loop device path to heap
-    var loop_dev = alloc(lolen + 1);
-    memcpy(loop_dev, &lobuf, lolen + 1);
-
-    # 3. cryptsetup luksFormat
-    var cipher = luks_cipher_str(config);
-    var key_bits = luks_config_key_size_bits(config);
-    var kbuf[24];
-    var klen = fmt_int_buf(key_bits, &kbuf);
-    var pbkdf = luks_pbkdf_as_str(luks_config_pbkdf(config));
-
-    # cryptsetup luksFormat ... --key-file <keyfile> <loop_dev>. The key is staged in
-    # a per-PID-plus-random temp file that `_luks_run_with_keyfile` removes on every
-    # exit (3.13.0 — the `defer` that used to do it never ran; see that fn).
-    var cs_pre = vec_new();
-    vec_push(cs_pre, "/usr/sbin/cryptsetup");
-    vec_push(cs_pre, "luksFormat");
-    vec_push(cs_pre, "--type");
-    vec_push(cs_pre, "luks2");
-    vec_push(cs_pre, "--cipher");
-    vec_push(cs_pre, cipher);
-    vec_push(cs_pre, "--key-size");
-    vec_push(cs_pre, &kbuf);
-    vec_push(cs_pre, "--pbkdf");
-    vec_push(cs_pre, pbkdf);
-    vec_push(cs_pre, "--batch-mode");
-    vec_push(cs_pre, "--key-file");
-    var cs_post = vec_new();
-    vec_push(cs_post, loop_dev);
-
-    var cs_res_tag, cs_res = _luks_run_with_keyfile(cs_pre, cs_post, key_ptr, key_len);
-    if (is_err_result(cs_res_tag) == 1) {
-        # Detach loop on failure — including a keyfile that could not be written,
-        # which returned before detaching until 3.13.0.
-        _luks_detach_loop(loop_dev);
-        return Err(cs_res);
-    }
-
-    return Ok(loop_dev);
+    var blen = strlen(backing);
+    var dev = alloc(blen + 1);
+    if (dev == 0) { return sigil_err_syscall_failed(ENOMEM, "luks_format: out of memory"); }
+    memcpy(dev, backing, blen + 1);
+    return Ok(dev);
 }
 
 # Open (unlock) a LUKS volume. Maps to /dev/mapper/{name}.
-# key_ptr/key_len: key material.
+# key_ptr/key_len: key material, 1..4096 bytes (AGNOSYS_STDIN_MAX).
 # Returns Ok(mapper_path_ptr) or Err.
+# 3.14.1: cryptsetup is handed the backing FILE and makes its own autoclear loop device, which
+# `cryptsetup close` (luks_close) releases; through 3.14.0 this attached one with losetup that
+# nothing ever detached (audit OSI-12). The key goes on stdin (OSI-1), the open runs under the
+# long bound (OSI-6), and `--` ends cryptsetup's options (OSI-11).
 fn luks_open(config, key_ptr, key_len): i64 {
     var res_tag, res = luks_config_validate(config);
     if (is_err_result(res_tag) == 1) { return Err(res); }
+    var kl_tag, kl = _luks_check_key_len(key_len);
+    if (is_err_result(kl_tag) == 1) { return Err(kl); }
 
     var name = luks_config_name(config);
-    var backing = luks_config_backing_path(config);
 
-    # Find or attach loop device
-    var lo_args = vec_new();
-    vec_push(lo_args, "/usr/sbin/losetup");
-    vec_push(lo_args, "--find");
-    vec_push(lo_args, "--show");
-    vec_push(lo_args, backing);
-
-    var lobuf[256];
-    memset(&lobuf, 0, 256);
-    var lo_res_tag, lo_res = luks_run_capture(lo_args, &lobuf, 255);
-    if (is_err_result(lo_res_tag) == 1) { return Err(lo_res); }
-
-    var lolen = strlen(&lobuf);
-    if (lolen > 0 && load8(&lobuf + lolen - 1) == 10) {
-        store8(&lobuf + lolen - 1, 0);
-        lolen = lolen - 1;
-    }
-    var loop_dev = alloc(lolen + 1);
-    memcpy(loop_dev, &lobuf, lolen + 1);
-
-    # cryptsetup open --type luks2 --key-file <keyfile> <loop_dev> <name>. The key is
-    # staged in a temp file that `_luks_run_with_keyfile` removes on every exit
-    # (3.13.0 — the `defer` that used to do it never ran; see that fn).
-    var cs_pre = vec_new();
-    vec_push(cs_pre, "/usr/sbin/cryptsetup");
-    vec_push(cs_pre, "open");
-    vec_push(cs_pre, "--type");
-    vec_push(cs_pre, "luks2");
-    vec_push(cs_pre, "--key-file");
-    var cs_post = vec_new();
-    vec_push(cs_post, loop_dev);
-    vec_push(cs_post, name);
-
-    var cs_res_tag, cs_res = _luks_run_with_keyfile(cs_pre, cs_post, key_ptr, key_len);
-    if (is_err_result(cs_res_tag) == 1) {
-        # 3.13.1: detach the loop device this call attached (it stayed attached, as
-        # luks_format's did before 3.13.0).
-        _luks_detach_loop(loop_dev);
-        return Err(cs_res);
-    }
+    # cryptsetup open --type luks2 --key-file - -- <backing> <name>, the key on stdin.
+    var cs_res_tag, cs_res = _luks_run_keyed(_luks_open_argv(config), key_ptr, key_len);
+    if (is_err_result(cs_res_tag) == 1) { return Err(cs_res); }
 
     # Build /dev/mapper/<name>
     var prefix = "/dev/mapper/";
     var plen = strlen(prefix);
     var nlen = strlen(name);
     var mapper = alloc(plen + nlen + 1);
+    if (mapper == 0) { return sigil_err_syscall_failed(ENOMEM, "device mapper path"); }
     memcpy(mapper, prefix, plen);
     memcpy(mapper + plen, name, nlen);
     store8(mapper + plen + nlen, 0);
@@ -623,15 +611,17 @@ fn luks_close(name): i64 {
     if (agnosys_rooted_paths_untrusted() == 1) {
         return sigil_err_not_supported("LUKS close (no device mapper on windows)");
     }
-    if (strlen(name) == 0) {
-        return sigil_err_invalid_argument("Volume name cannot be empty");
-    }
+    # 3.14.1 (audit OSI-11): the same name check as luks_config_validate. Only an empty name was
+    # refused, so "../x" built /dev/mapper/../x and "--help" reached cryptsetup as an option.
+    var nm_tag, nm = _luks_check_name(name);
+    if (is_err_result(nm_tag) == 1) { return Err(nm); }
 
     # Check if /dev/mapper/<name> exists via sys_access
     var prefix = "/dev/mapper/";
     var plen = strlen(prefix);
     var nlen = strlen(name);
     var mapper = alloc(plen + nlen + 1);
+    if (mapper == 0) { return sigil_err_syscall_failed(ENOMEM, "device mapper path"); }
     memcpy(mapper, prefix, plen);
     memcpy(mapper + plen, name, nlen);
     store8(mapper + plen + nlen, 0);
@@ -645,16 +635,22 @@ fn luks_close(name): i64 {
     var args = vec_new();
     vec_push(args, "/usr/sbin/cryptsetup");
     vec_push(args, "close");
+    vec_push(args, "--");
     vec_push(args, name);
 
     return luks_run_checked(args);
 }
 
 # Create a filesystem on a device.
-# device: path to device (e.g., /dev/mapper/name)
+# device: absolute path to the device (e.g., /dev/mapper/name)
 # filesystem: LUKS_FS_EXT4 / LUKS_FS_XFS / LUKS_FS_BTRFS
-# Returns Ok(0) or Err.
+# Returns Ok(0) or Err (invalid_argument for a relative device path).
+# 3.14.1: mkfs writes the whole filesystem, so it runs under AGNOSYS_LONG_OP_TIMEOUT_MS, not the
+# 10 s probe bound (audit OSI-6); `--` ends its options and the device must be absolute (OSI-11).
 fn luks_mkfs(device, filesystem): i64 {
+    if (agnosys_is_abs_path(device) == 0) {
+        return sigil_err_invalid_argument("mkfs device must be an absolute path");
+    }
     var cmd = luks_fs_mkfs_cmd(filesystem);
 
     var args = vec_new();
@@ -665,21 +661,31 @@ fn luks_mkfs(device, filesystem): i64 {
     } else {
         vec_push(args, "-f");
     }
+    vec_push(args, "--");
     vec_push(args, device);
 
-    return luks_run_checked(args);
+    return agnosys_run_checked_timeout(args, AGNOSYS_LONG_OP_TIMEOUT_MS,
+      "command failed with non-zero exit");
 }
 
 # Mount a device at a mount point.
-# device: path to block device
-# mount_point: path to mount directory
+# device: absolute path to block device
+# mount_point: absolute path to mount directory
 # filesystem: LUKS_FS_* constant
-# Returns Ok(0) or Err.
+# Returns Ok(0) or Err (invalid_argument for a relative path: 3.14.1, audit OSI-11, which also
+# put `--` before each tool's operands).
 fn luks_mount(device, mount_point, filesystem): i64 {
+    if (agnosys_is_abs_path(device) == 0) {
+        return sigil_err_invalid_argument("mount device must be an absolute path");
+    }
+    if (agnosys_is_abs_path(mount_point) == 0) {
+        return sigil_err_invalid_argument("mount point must be an absolute path");
+    }
     # Create mount point directory
     var mk_args = vec_new();
     vec_push(mk_args, "/usr/bin/mkdir");
     vec_push(mk_args, "-p");
+    vec_push(mk_args, "--");
     vec_push(mk_args, mount_point);
     # Bounded, like every other exec in this module (3.12.13). The result is
     # deliberately not checked: `mkdir -p` on an existing directory is a success
@@ -693,17 +699,22 @@ fn luks_mount(device, mount_point, filesystem): i64 {
     vec_push(args, "/usr/bin/mount");
     vec_push(args, "-t");
     vec_push(args, fs_str);
+    vec_push(args, "--");
     vec_push(args, device);
     vec_push(args, mount_point);
 
     return luks_run_checked(args);
 }
 
-# Unmount a mount point.
-# Returns Ok(0) or Err.
+# Unmount a mount point (an absolute path).
+# Returns Ok(0) or Err (invalid_argument for a relative path: 3.14.1, audit OSI-11).
 fn luks_unmount(mount_point): i64 {
+    if (agnosys_is_abs_path(mount_point) == 0) {
+        return sigil_err_invalid_argument("unmount path must be an absolute path");
+    }
     var args = vec_new();
     vec_push(args, "/usr/bin/umount");
+    vec_push(args, "--");
     vec_push(args, mount_point);
 
     return luks_run_checked(args);

@@ -1,0 +1,175 @@
+# sha_hmac_neg_len.tcyr — a negative length reaches no SHA context and no MAC (3.14.1, HASHKDF-4).
+#
+# Through 3.14.0 sha256_update / sha512_update (and sha384_update, which delegates) accepted a
+# negative `len`: the partial-buffer branch stored buf_len + len, the tail branch stored len, and
+# sha*_finalize then wrote 0x80 and a zero run at ctx + 64 + buf_len — below the context, by an
+# amount that grows with |len|. hmac_sha256 / hmac_sha384 passed msg_len straight through, and a
+# negative key_len made the key copy a no-op, so the MAC was silently computed under the empty
+# key. blake2b_update had always ignored len <= 0.
+#
+# Since 3.14.1 the updates ignore len <= 0 (as blake2b_update does), and the HMACs refuse a
+# negative key or message length: `out` is zeroed and they return -1.
+#
+# How: the context sits 256 bytes into a 1 KB region filled with 0xEE; after update(3),
+# update(negative), finalize, every byte outside the context must still be 0xEE and the digest
+# must be that of the 3 bytes alone. The HMAC rows that pass a negative message length come last:
+# on 3.14.0 they write below a stack context.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+
+var _ng_region = 0;   # 1 KB guard region (heap)
+var _ng_msg = 0;      # message bytes (heap)
+var _ng_out = 0;      # digest out (heap)
+var _ng_ref = 0;      # reference digest (heap)
+
+# Bytes of the region outside [ctx, ctx + clen) that are no longer 0xEE.
+fn _ng_changed(clen): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < 1024) {
+        if ((i < 256) || (i >= 256 + clen)) {
+            if ((load8(_ng_region + i) & 0xFF) != 0xEE) { n = n + 1; }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+# 1 when the first n bytes at p are all zero.
+fn _ng_zero(p, n): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < n) { acc = acc | (load8(p + i) & 0xFF); i = i + 1; }
+    if (acc == 0) { return 1; }
+    return 0;
+}
+
+# update(3), update(neg), finalize on a context at region + 256. which: 1 SHA-256, 2 SHA-512,
+# 3 SHA-384. Returns the number of guard bytes changed.
+fn _ng_stream(which, neg): i64 {
+    memset(_ng_region, 0xEE, 1024);
+    var ctx = _ng_region + 256;
+    var clen = 144;
+    if (which == 1) {
+        sha256_init_into(ctx);
+        sha256_update(ctx, _ng_msg, 3);
+        sha256_update(ctx, _ng_msg, neg);
+        sha256_finalize(ctx, _ng_out);
+        sha256(_ng_msg, 3, _ng_ref);
+    }
+    if (which == 2) {
+        clen = 208;
+        sha512_init_into(ctx);
+        sha512_update(ctx, _ng_msg, 3);
+        sha512_update(ctx, _ng_msg, neg);
+        sha512_finalize(ctx, _ng_out);
+        sha512(_ng_msg, 3, _ng_ref);
+    }
+    if (which == 3) {
+        clen = 208;
+        sha384_init_into(ctx);
+        sha384_update(ctx, _ng_msg, 3);
+        sha384_update(ctx, _ng_msg, neg);
+        sha384_finalize(ctx, _ng_out);
+        sha384(_ng_msg, 3, _ng_ref);
+    }
+    return _ng_changed(clen);
+}
+
+# The same with the negative update first, on an empty buffer (the tail branch).
+fn _ng_stream_tail(which, neg): i64 {
+    memset(_ng_region, 0xEE, 1024);
+    var ctx = _ng_region + 256;
+    var clen = 144;
+    if (which == 1) {
+        sha256_init_into(ctx);
+        sha256_update(ctx, _ng_msg, neg);
+        sha256_update(ctx, _ng_msg, 3);
+        sha256_finalize(ctx, _ng_out);
+        sha256(_ng_msg, 3, _ng_ref);
+    }
+    if (which == 2) {
+        clen = 208;
+        sha512_init_into(ctx);
+        sha512_update(ctx, _ng_msg, neg);
+        sha512_update(ctx, _ng_msg, 3);
+        sha512_finalize(ctx, _ng_out);
+        sha512(_ng_msg, 3, _ng_ref);
+    }
+    return _ng_changed(clen);
+}
+
+fn main(): i64 {
+    alloc_init();
+    _ng_region = alloc(1024);
+    _ng_msg = alloc(256);
+    _ng_out = alloc(64);
+    _ng_ref = alloc(64);
+    var i = 0;
+    while (i < 256) { store8(_ng_msg + i, (i * 13 + 7) & 0xFF); i = i + 1; }
+
+    test_group("SHA-256 update ignores a negative length");
+    assert_eq(_ng_stream(1, 0 - 100), 0, "update(3), update(-100): no byte outside the ctx written");
+    assert_eq(memeq(_ng_out, _ng_ref, 32), 1, "the digest is SHA-256 of the 3 bytes");
+    assert_eq(_ng_stream_tail(1, 0 - 1), 0, "update(-1) on an empty buffer: no byte outside written");
+    assert_eq(memeq(_ng_out, _ng_ref, 32), 1, "the digest is SHA-256 of the 3 bytes (tail branch)");
+    assert_eq(_ng_stream(1, 0), 0, "update(0) is a no-op");
+    assert_eq(memeq(_ng_out, _ng_ref, 32), 1, "update(0) leaves the digest alone");
+
+    test_group("SHA-512 / SHA-384 update ignores a negative length");
+    assert_eq(_ng_stream(2, 0 - 100), 0, "SHA-512 update(3), update(-100): no byte outside written");
+    assert_eq(memeq(_ng_out, _ng_ref, 64), 1, "the digest is SHA-512 of the 3 bytes");
+    assert_eq(_ng_stream_tail(2, 0 - 1), 0, "SHA-512 update(-1) on an empty buffer: none written");
+    assert_eq(memeq(_ng_out, _ng_ref, 64), 1, "the digest is SHA-512 of the 3 bytes (tail branch)");
+    assert_eq(_ng_stream(3, 0 - 100), 0, "SHA-384 update(3), update(-100): no byte outside written");
+    assert_eq(memeq(_ng_out, _ng_ref, 48), 1, "the digest is SHA-384 of the 3 bytes");
+
+    test_group("HMAC refuses a negative key length (was: the empty key, fail-open)");
+    memset(_ng_out, 0xAB, 64);
+    var rk = hmac_sha256(_ng_msg, 0 - 1, _ng_msg, 3, _ng_out);
+    assert_eq(rk != 0, 1, "hmac_sha256(key_len -1) returns an error");
+    assert_eq(_ng_zero(_ng_out, 32), 1, "hmac_sha256(key_len -1) zeroes the MAC");
+    memset(_ng_out, 0xAB, 64);
+    var rk384 = hmac_sha384(_ng_msg, 0 - 1, _ng_msg, 3, _ng_out);
+    assert_eq(rk384 != 0, 1, "hmac_sha384(key_len -1) returns an error");
+    assert_eq(_ng_zero(_ng_out, 48), 1, "hmac_sha384(key_len -1) zeroes the MAC");
+
+    test_group("HMAC refuses a negative message length");
+    memset(_ng_out, 0xAB, 64);
+    var rm = hmac_sha256(_ng_msg, 32, _ng_msg, 0 - 5, _ng_out);
+    assert_eq(rm != 0, 1, "hmac_sha256(msg_len -5) returns an error");
+    assert_eq(_ng_zero(_ng_out, 32), 1, "hmac_sha256(msg_len -5) zeroes the MAC");
+    memset(_ng_out, 0xAB, 64);
+    var rm384 = hmac_sha384(_ng_msg, 48, _ng_msg, 0 - 5, _ng_out);
+    assert_eq(rm384 != 0, 1, "hmac_sha384(msg_len -5) returns an error");
+    assert_eq(_ng_zero(_ng_out, 48), 1, "hmac_sha384(msg_len -5) zeroes the MAC");
+    var ok = hmac_sha256(_ng_msg, 32, _ng_msg, 3, _ng_out);
+    assert_eq(ok, 0, "hmac_sha256 with valid lengths still returns 0");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

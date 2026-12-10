@@ -1,0 +1,489 @@
+# ima_binary_log.tcyr — the IMA measurement list is read from the kernel's BINARY SHA-256-bank
+# log with every template hash recomputed (3.14.1, audit OSI-5), and reading it leaves no heap
+# behind (audit OSI-14).
+#
+# ima_read_measurements split ascii_runtime_measurements on newlines. The kernel prints the
+# filename field unescaped (it only turns spaces into '_'), so a measured file named
+# "x\n10_2222..." ends its record early in that form — the real filename comes back cut at the
+# newline, the rest of it reads as one more line, and ima_get_status counted every line as a
+# measurement — and the ascii form carries nothing a template hash could be recomputed from.
+# The binary list is length-prefixed; ima_parse_binary_measurements_sha256 checks every
+# record's template digest against SHA-256 of its template data, so a record whose bytes were
+# changed fails the whole list.
+#
+# The fixture log was built outside sigil (Python's struct + hashlib, the kernel's
+# ima_measurements_show layout): seven records — boot_aggregate (ima-ng), a file whose name
+# holds a newline (ima-ng), a violation (zero digest, ima-ng), ima-sig with an empty sig, the
+# legacy "ima" template, a custom "n-ng|d-ng" format on PCR 11, and ima-ngv2.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+include "lib/mmap.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/ima_core.cyr"
+include "src/sha256.cyr"
+include "tests/scratch.cyr"
+
+fn fixture_hex(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "0a000000bd629dcc8cd609ef12b87ea1651ac93f9559fcb8be3d334bd4dae26efd75ab2906000000");
+    str_builder_add_cstr(s, "696d612d6e673f00");
+    str_builder_add_cstr(s, "0000280000007368613235363a004509beb0ab401d71fa4a5cd94a55c9a74f13332776ae4019c5bf");
+    str_builder_add_cstr(s, "c4c2005157ff0f00");
+    str_builder_add_cstr(s, "0000626f6f745f616767726567617465000a00000088ad8f34336a272afedf6014212c229073bafa");
+    str_builder_add_cstr(s, "ed82625b686165d2");
+    str_builder_add_cstr(s, "e44ea5a4cb06000000696d612d6e6788000000280000007368613235363a00600d00000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "000000000000000000000000000000580000002f686f6d652f752f780a31305f3232323232323232");
+    str_builder_add_cstr(s, "3232323232323232");
+    str_builder_add_cstr(s, "3232323232323232323232323232323232323232323232325f696d612d6e675f7368613235363a36");
+    str_builder_add_cstr(s, "3030645f2f757372");
+    str_builder_add_cstr(s, "2f7362696e2f73736864000a00000000000000000000000000000000000000000000000000000000");
+    str_builder_add_cstr(s, "0000000000000006");
+    str_builder_add_cstr(s, "000000696d612d6e673e000000280000007368613235363a00000000000000000000000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "0000000000000000000e0000002f7661722f6c6f672f76696f6c000a00000089c3a0801e12054c69");
+    str_builder_add_cstr(s, "022310b87521cba1");
+    str_builder_add_cstr(s, "cf3fcdee5b51ee373db00357b25cd807000000696d612d7369674300000028000000736861323536");
+    str_builder_add_cstr(s, "3a008b51ac5ca03b");
+    str_builder_add_cstr(s, "0a599e3951a7825c5e6028b62a6c82c9565b3d6a3660d2c7fd000f0000002f7573722f7362696e2f");
+    str_builder_add_cstr(s, "7373686400000000");
+    str_builder_add_cstr(s, "000a000000289944f066f85bf24d4e374a6f422516c90f6544549fcb1d6bf6dbec30e44fa6030000");
+    str_builder_add_cstr(s, "00696d619b33046e");
+    str_builder_add_cstr(s, "d39d182e3adafa9045ad6787d4bbc3210f0000002f7573722f62696e2f6c65676163790b000000a0");
+    str_builder_add_cstr(s, "928d2025cfe93ebd");
+    str_builder_add_cstr(s, "204042a746e7748c288b1cd27d70a680e18a221c91befd090000006e2d6e677c642d6e673c000000");
+    str_builder_add_cstr(s, "0c0000002f6f7074");
+    str_builder_add_cstr(s, "2f637573746f6d00280000007368613235363a006cdfd271da635d491e37a2b4a1044b306e6e9e03");
+    str_builder_add_cstr(s, "9aeadee95bb355ef");
+    str_builder_add_cstr(s, "adf8cb330a000000ea959b921e5547f00c2323513f834fc2227baaad5be2101f20a3fc05ccaf125a");
+    str_builder_add_cstr(s, "08000000696d612d");
+    str_builder_add_cstr(s, "6e677632400000002c000000696d613a7368613235363a00fb04dcb6970e4c3d1873de51fd5a50d7");
+    str_builder_add_cstr(s, "bb46b33831136026");
+    str_builder_add_cstr(s, "65c350ec40b5f9900c0000002f7573722f62696e2f763200");
+    return str_builder_build(s);
+}
+
+fn hexv(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    return c - 87;
+}
+
+# The fixture log as bytes; its length (840) goes to `len_out`.
+fn fixture(len_out): i64 {
+    var h = fixture_hex();
+    var n = str_len(h) / 2;
+    var p = str_data(h);
+    var b = alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(b + i, (hexv(load8(p + i * 2)) << 4) | hexv(load8(p + i * 2 + 1)));
+        i = i + 1;
+    }
+    store64(len_out, n);
+    return b;
+}
+
+# Logs for the violation-record and single-field-format rows, built the same way (Python's
+# struct + hashlib): single_ok holds an "n-ng" record and a "d-ng" record (a custom format of
+# ONE field: the kernel names a custom template by its format, which then has no '|'), a
+# violation in the older "sha1:" + 20 zero bytes form, and a legacy "ima" violation. Each
+# viol_* log is one violation record (all-zero template digest) whose file digest is NOT
+# zero, which the kernel never writes: ima-ng, legacy "ima", and the custom "n-ng|d-ng".
+fn single_ok_hex(): i64 {   # 345 bytes
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "0a000000135e63ecf07c2600495f66b574e25b8c6c656ea9ed620b08586f38e385aea46604000000");
+    str_builder_add_cstr(s, "6e2d6e6710000000");
+    str_builder_add_cstr(s, "0c0000002f6f70742f73696e676c65000a00000007f599746e9a711c16a498c719a2e6465df258a7");
+    str_builder_add_cstr(s, "f7dfe277421bbb11");
+    str_builder_add_cstr(s, "22f5137e04000000642d6e672c000000280000007368613235363a00947f187506f7629c81c81879");
+    str_builder_add_cstr(s, "a2cb2256455038e4");
+    str_builder_add_cstr(s, "ac770091d897fa0a8b945e3b0a000000000000000000000000000000000000000000000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "06000000696d612d6e67340000001a000000736861313a0000000000000000000000000000000000");
+    str_builder_add_cstr(s, "0000000012000000");
+    str_builder_add_cstr(s, "2f7661722f6c6f672f6f6c642d76696f6c000a000000000000000000000000000000000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "00000000000003000000696d610000000000000000000000000000000000000000140000002f7661");
+    str_builder_add_cstr(s, "722f6c6f672f6c65");
+    str_builder_add_cstr(s, "676163792d76696f6c");
+    return str_builder_build(s);
+}
+
+fn viol_ng_hex(): i64 {   # 113 bytes
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "0a000000000000000000000000000000000000000000000000000000000000000000000006000000");
+    str_builder_add_cstr(s, "696d612d6e673f00");
+    str_builder_add_cstr(s, "0000280000007368613235363a001111111111111111111111111111111111111111111111111111");
+    str_builder_add_cstr(s, "1111111111110f00");
+    str_builder_add_cstr(s, "00002f7573722f7362696e2f7373686400");
+    return str_builder_build(s);
+}
+
+fn viol_legacy_hex(): i64 {   # 81 bytes
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "0a000000000000000000000000000000000000000000000000000000000000000000000003000000");
+    str_builder_add_cstr(s, "696d611111111111");
+    str_builder_add_cstr(s, "1111111111111111111111111111110e0000002f7573722f7362696e2f73736864");
+    return str_builder_build(s);
+}
+
+fn viol_custom_hex(): i64 {   # 116 bytes
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "0a000000000000000000000000000000000000000000000000000000000000000000000009000000");
+    str_builder_add_cstr(s, "6e2d6e677c642d6e");
+    str_builder_add_cstr(s, "673f0000000f0000002f7573722f7362696e2f7373686400280000007368613235363a0000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "0000000000000000000000000000000000000001");
+    return str_builder_build(s);
+}
+
+# Decode the hex Str `h` into a fresh buffer; its length goes to `len_out`.
+fn unhex(h, len_out): i64 {
+    var n = str_len(h) / 2;
+    var p = str_data(h);
+    var b = alloc(n + 1);
+    var i = 0;
+    while (i < n) {
+        store8(b + i, (hexv(load8(p + i * 2)) << 4) | hexv(load8(p + i * 2 + 1)));
+        i = i + 1;
+    }
+    store64(len_out, n);
+    return b;
+}
+
+# 1 when the one-record log in hex Str `h` is refused as a whole, else 0.
+fn refused(h): i64 {
+    var nb[8];
+    var b = unhex(h, &nb);
+    var t, v = ima_parse_binary_measurements_sha256(b, load64(&nb));
+    return is_err_result(t);
+}
+
+fn rec(list, i): i64 { return vec_get(list, i); }
+
+fn has(list, i, field, want): i64 {
+    var m = vec_get(list, i);
+    var got = 0;
+    if (field == 0) { got = ima_measurement_template_hash(m); }
+    if (field == 1) { got = ima_measurement_template_name(m); }
+    if (field == 2) { got = ima_measurement_filedata_hash(m); }
+    if (field == 3) { got = ima_measurement_filename(m); }
+    return streq(got, want);
+}
+
+# 1 if offset `pos` of the fixture is a byte the template hash does not cover and that may
+# therefore change without the parse failing: a record's PCR or template name, or the data of
+# the violation record (index 2), which the kernel never hashes.
+fn unhashed(pos): i64 {
+    var tbl[56];
+    store64(&tbl, 0);
+    store64(&tbl + 8, 113);
+    store64(&tbl + 16, 299);
+    store64(&tbl + 24, 411);
+    store64(&tbl + 32, 529);
+    store64(&tbl + 40, 611);
+    store64(&tbl + 48, 724);
+    var nl[56];
+    store64(&nl, 6);
+    store64(&nl + 8, 6);
+    store64(&nl + 16, 6);
+    store64(&nl + 24, 7);
+    store64(&nl + 32, 3);
+    store64(&nl + 40, 9);
+    store64(&nl + 48, 8);
+    var i = 0;
+    while (i < 7) {
+        var s = load64(&tbl + i * 8);
+        if (pos >= s && pos < s + 4) { return 1; }
+        if (pos >= s + 40 && pos < s + 40 + load64(&nl + i * 8)) { return 1; }
+        i = i + 1;
+    }
+    if (pos >= 299 + 46 && pos < 411) { return 1; }
+    return 0;
+}
+
+# Resident set (pages) from /proc/self/statm's second field, or -1 where there is none.
+fn rss_pages(): i64 {
+    var fd = file_open("/proc/self/statm", O_RDONLY, 0);
+    if (fd < 0) { return 0 - 1; }
+    var b[64];
+    var n = file_read(fd, &b, 63);
+    file_close(fd);
+    if (n <= 0) { return 0 - 1; }
+    var i = 0;
+    while (i < n && load8(&b + i) != 32) { i = i + 1; }
+    i = i + 1;
+    var v = 0;
+    while (i < n && load8(&b + i) >= 48 && load8(&b + i) <= 57) {
+        v = v * 10 + load8(&b + i) - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("ima_binary_log") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    var nb[8];
+    var log = fixture(&nb);
+    var len = load64(&nb);
+    assert_eq(len, 840, "the fixture log is 840 bytes");
+
+    # ============================================================
+    # Every record parses, with its template hash recomputed
+    # ============================================================
+    test_group("binary SHA-256-bank log: seven records");
+    var pt, pv = ima_parse_binary_measurements_sha256(log, len);
+    assert_eq(is_err_result(pt), 0, "the fixture log parses and verifies");
+    if (is_err_result(pt) == 0) {
+        assert_eq(vec_len(pv), 7, "seven records, one per kernel record");
+        assert_eq(ima_measurement_pcr(rec(pv, 0)), 10, "record 0 on PCR 10");
+        assert_eq(has(pv, 0, 0, "bd629dcc8cd609ef12b87ea1651ac93f9559fcb8be3d334bd4dae26efd75ab29"), 1,
+          "boot_aggregate: its template hash");
+        assert_eq(has(pv, 0, 1, "ima-ng"), 1, "ima-ng");
+        assert_eq(has(pv, 0, 2, "sha256:4509beb0ab401d71fa4a5cd94a55c9a74f13332776ae4019c5bfc4c2005157ff"), 1,
+          "d-ng as the ascii log prints it");
+        assert_eq(has(pv, 0, 3, "boot_aggregate"), 1, "n-ng without its NUL");
+
+        # The file named with a newline is ONE record, its name whole.
+        var inj = str_builder_new();
+        str_builder_add_cstr(inj, "/home/u/x\n10_2222222222222222222222222222222222222222");
+        str_builder_add_cstr(inj, "_ima-ng_sha256:600d_/usr/sbin/sshd");
+        assert_eq(has(pv, 1, 3, str_data(str_builder_build(inj))), 1,
+          "a newline in a filename stays inside its record");
+        assert_eq(has(pv, 1, 0, "88ad8f34336a272afedf6014212c229073bafaed82625b686165d2e44ea5a4cb"), 1,
+          "and its template hash verified");
+        assert_eq(has(pv, 1, 2, "sha256:600d000000000000000000000000000000000000000000000000000000000000"), 1,
+          "its own digest");
+
+        assert_eq(has(pv, 2, 0, "0000000000000000000000000000000000000000000000000000000000000000"), 1,
+          "a violation keeps its zero template hash");
+        assert_eq(has(pv, 2, 3, "/var/log/viol"), 1, "and its name");
+        assert_eq(has(pv, 3, 1, "ima-sig"), 1, "ima-sig");
+        assert_eq(has(pv, 3, 3, "/usr/sbin/sshd"), 1, "ima-sig name (an empty sig field)");
+        assert_eq(has(pv, 3, 2, "sha256:8b51ac5ca03b0a599e3951a7825c5e6028b62a6c82c9565b3d6a3660d2c7fd00"), 1,
+          "ima-sig digest");
+        assert_eq(has(pv, 4, 1, "ima"), 1, "the legacy ima template");
+        assert_eq(has(pv, 4, 0, "289944f066f85bf24d4e374a6f422516c90f6544549fcb1d6bf6dbec30e44fa6"), 1,
+          "its hash over d + the name padded to 256");
+        assert_eq(has(pv, 4, 2, "9b33046ed39d182e3adafa9045ad6787d4bbc321"), 1, "its bare 20-byte digest");
+        assert_eq(has(pv, 4, 3, "/usr/bin/legacy"), 1, "its name");
+        assert_eq(ima_measurement_pcr(rec(pv, 5)), 11, "the custom-format record on PCR 11");
+        assert_eq(has(pv, 5, 1, "n-ng|d-ng"), 1, "named by its format");
+        assert_eq(has(pv, 5, 3, "/opt/custom"), 1, "its name from field 0");
+        assert_eq(has(pv, 5, 2, "sha256:6cdfd271da635d491e37a2b4a1044b306e6e9e039aeadee95bb355efadf8cb33"), 1,
+          "its digest from field 1");
+        assert_eq(has(pv, 6, 2, "ima:sha256:fb04dcb6970e4c3d1873de51fd5a50d7bb46b3383113602665c350ec40b5f990"), 1,
+          "ima-ngv2's d-ngv2");
+        assert_eq(has(pv, 6, 3, "/usr/bin/v2"), 1, "ima-ngv2's name");
+    }
+    var et, ev = ima_parse_binary_measurements_sha256(log, 0);
+    assert_eq(is_err_result(et), 0, "an empty log is Ok");
+    if (is_err_result(et) == 0) { assert_eq(vec_len(ev), 0, "with no records"); }
+
+    # What the ascii form makes of the same measurement: the name cut at the newline.
+    test_group("the ascii form of the newline record (why it is not read)");
+    var asc = str_builder_new();
+    str_builder_add_cstr(asc, "10 88ad8f34336a272afedf6014212c229073bafaed82625b686165d2e44ea5a4cb ima-ng ");
+    str_builder_add_cstr(asc, "sha256:600d000000000000000000000000000000000000000000000000000000000000 ");
+    str_builder_add_cstr(asc, "/home/u/x\n10_2222222222222222222222222222222222222222");
+    str_builder_add_cstr(asc, "_ima-ng_sha256:600d_/usr/sbin/sshd\n");
+    var at, av = ima_parse_measurements(str_data(str_builder_build(asc)));
+    assert_eq(is_err_result(at), 0, "the ascii text parses");
+    if (is_err_result(at) == 0) {
+        assert_eq(vec_len(av), 1, "into one record");
+        assert_eq(has(av, 0, 3, "/home/u/x"), 1, "whose filename is CUT at the newline");
+    }
+
+    # ============================================================
+    # A changed byte fails the whole log
+    # ============================================================
+    test_group("tampered or malformed logs are Err");
+    var t = alloc(len);
+    memcpy(t, log, len);
+    store8(t + 113 + 4 + 32 + 4 + 6 + 4 + 4 + 40 + 4 + 2, 120);   # a byte of the newline name
+    var t1t, t1v = ima_parse_binary_measurements_sha256(t, len);
+    assert_eq(is_err_result(t1t), 1, "a changed filename byte: template hash mismatch");
+    memcpy(t, log, len);
+    store8(t + 529 + 40 + 3 + 24 + 2, 120);   # the legacy record's name
+    var t2t, t2v = ima_parse_binary_measurements_sha256(t, len);
+    assert_eq(is_err_result(t2t), 1, "a changed legacy-template name: mismatch");
+    memcpy(t, log, len);
+    store8(t + 4, load8(t + 4) ^ 1);
+    var t3t, t3v = ima_parse_binary_measurements_sha256(t, len);
+    assert_eq(is_err_result(t3t), 1, "a changed template digest: mismatch");
+    var t4t, t4v = ima_parse_binary_measurements_sha256(log, len - 1);
+    assert_eq(is_err_result(t4t), 1, "a log cut one byte short: Err");
+    var t5t, t5v = ima_parse_binary_measurements_sha256(log, 50);
+    assert_eq(is_err_result(t5t), 1, "a log cut mid-record: Err");
+    memcpy(t, log, len);
+    store32(t, 64);
+    var t6t, t6v = ima_parse_binary_measurements_sha256(t, len);
+    assert_eq(is_err_result(t6t), 1, "PCR 64: Err");
+    memcpy(t, log, len);
+    store32(t + 36, 0);
+    var t7t, t7v = ima_parse_binary_measurements_sha256(t, len);
+    assert_eq(is_err_result(t7t), 1, "an empty template name: Err");
+    var t8t, t8v = ima_parse_binary_measurements_sha256(log, 0 - 1);
+    assert_eq(is_err_result(t8t), 1, "a negative length: Err");
+
+    # ============================================================
+    # Violation records, and a custom format of one field
+    # ============================================================
+    test_group("violation records and one-field custom formats");
+    var snb[8];
+    var sl = unhex(single_ok_hex(), &snb);
+    var st, sv = ima_parse_binary_measurements_sha256(sl, load64(&snb));
+    assert_eq(is_err_result(st), 0, "the one-field formats and kernel-shaped violations parse");
+    if (is_err_result(st) == 0) {
+        assert_eq(vec_len(sv), 4, "four records");
+        assert_eq(has(sv, 0, 1, "n-ng"), 1, "a custom format of one field, named by it");
+        assert_eq(has(sv, 0, 3, "/opt/single"), 1, "\"n-ng\" alone: its filename is read");
+        assert_eq(has(sv, 0, 2, ""), 1, "and it has no file digest");
+        assert_eq(has(sv, 1, 2, "sha256:947f187506f7629c81c81879a2cb2256455038e4ac770091d897fa0a8b945e3b"), 1,
+          "\"d-ng\" alone: its file digest is read");
+        assert_eq(has(sv, 1, 3, ""), 1, "and it has no filename");
+        assert_eq(has(sv, 2, 2, "sha1:0000000000000000000000000000000000000000"), 1,
+          "an older kernel's violation: sha1: and 20 zero bytes");
+        assert_eq(has(sv, 2, 3, "/var/log/old-viol"), 1, "keeps its name");
+        assert_eq(has(sv, 3, 2, "0000000000000000000000000000000000000000"), 1, "a legacy ima violation");
+        assert_eq(has(sv, 3, 0, "0000000000000000000000000000000000000000000000000000000000000000"), 1,
+          "reads as a violation: an all-zero template hash");
+    }
+    # Nothing hashes a violation record, so a non-zero file digest in one is a forged record
+    # (the kernel writes it all zero): it would otherwise come back as a measurement of sshd.
+    assert_eq(refused(viol_ng_hex()), 1, "ima-ng violation with a file digest: Err");
+    assert_eq(refused(viol_legacy_hex()), 1, "legacy ima violation with a file digest: Err");
+    assert_eq(refused(viol_custom_hex()), 1, "custom-format violation with a file digest: Err");
+
+    # Every single-bit flip of every byte, on a copy that ends at a PROT_NONE page: no read
+    # past the log, and any flip the template hash covers is an Err.
+    test_group("every bit flip: bounded, and Err wherever the hash covers it");
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var region = mmap_anon(131072);
+    assert(region != 0, "a two-part mapping");
+    if (region != 0) {
+        assert_eq(cyr_mprotect(region + 65536, 65536, PROT_NONE), 0, "its second half is a guard");
+        var ar = arena_allocator(1048576);
+        var b = region + 65536 - len;
+        var runs = 0;
+        var covered_ok = 0;
+        var any_ok = 0;
+        var pos = 0;
+        while (pos < len) {
+            var bit = 0;
+            while (bit < 8) {
+                memcpy(b, log, len);
+                store8(b + pos, load8(b + pos) ^ (1 << bit));
+                var ft, fv = ima_parse_binary_measurements_sha256_a(ar, b, len);
+                if (is_err_result(ft) == 0) {
+                    any_ok = any_ok + 1;
+                    if (unhashed(pos) == 0) { covered_ok = covered_ok + 1; }
+                }
+                reset_via(ar);
+                runs = runs + 1;
+                bit = bit + 1;
+            }
+            pos = pos + 1;
+        }
+        assert_eq(runs, 6720, "6,720 mutated logs parsed to completion");
+        assert_eq(covered_ok, 0, "no flip of a hashed byte (or a length) was accepted");
+        assert(any_ok > 0, "while flips the hash does not cover (a PCR, a template name) still parse");
+        cyr_munmap(region, 131072);
+    }
+    #endif
+    #endif
+
+    # ============================================================
+    # OSI-14: the read path frees its buffers; an arena caller pays nothing per poll
+    # ============================================================
+    test_group("reading and parsing leave no heap behind");
+    var big = scratch_path("big_log");
+    var bigb = fl_alloc(300000);
+    memset(bigb, 65, 300000);
+    file_write_all(big, bigb, 300000);
+    fl_free(bigb);
+    var used0 = alloc_used();
+    var rss0 = rss_pages();
+    var i = 0;
+    var all_ok = 1;
+    while (i < 100) {
+        var fd = file_open(big, O_RDONLY, 0);
+        var buf = _ima_read_all_fd(fd, &nb);
+        file_close(fd);
+        if (buf == 0 || load64(&nb) != 300000) { all_ok = 0; }
+        fl_free(buf);
+        i = i + 1;
+    }
+    assert_eq(all_ok, 1, "a 300 KB log read whole, 100 times");
+    assert_eq(alloc_used() - used0, 0, "with no bump heap (it took ~900 KB per read before 3.14.1)");
+    if (rss0 > 0) {
+        assert(rss_pages() - rss0 < 2048, "and the resident set did not grow by the ~90 MB a leak would be");
+    } else {
+        println("  SKIP: no /proc/self/statm");
+    }
+    var ar2 = arena_allocator(65536);
+    var u1 = alloc_used();
+    var a1 = arena_used(allocator_state(ar2));
+    var j = 0;
+    var same = 1;
+    while (j < 1000) {
+        reset_via(ar2);
+        var qt, qv = ima_parse_binary_measurements_sha256_a(ar2, log, len);
+        if (is_err_result(qt) == 1 || vec_len(qv) != 7) { same = 0; }
+        if (j == 0) { a1 = arena_used(allocator_state(ar2)); }
+        j = j + 1;
+    }
+    assert_eq(same, 1, "1,000 parses into a reset arena all succeed");
+    assert_eq(arena_used(allocator_state(ar2)), a1, "each one uses the same arena space");
+    assert_eq(alloc_used() - u1, 0, "and none touches the global heap");
+
+    # ============================================================
+    # The count and the live log on this host
+    # ============================================================
+    test_group("runtime_measurements_count and the live log");
+    assert_eq(_ima_parse_count("1234\n", 5), 1234, "\"1234\\n\" is 1234");
+    assert_eq(_ima_parse_count("7", 1), 7, "no newline");
+    assert_eq(_ima_parse_count("12a\n", 4), 0 - 1, "a non-digit is refused");
+    assert_eq(_ima_parse_count("", 0), 0 - 1, "empty is refused");
+    assert_eq(_ima_parse_count("1\n\n", 3), 0 - 1, "trailing bytes are refused");
+    assert_eq(_ima_parse_count("1234567890123456789\n", 20), 0 - 1, "19 digits are refused");
+    var lpath = "/sys/kernel/security/ima/binary_runtime_measurements_sha256";
+    var rt, rv = ima_read_measurements();
+    if (file_exists(lpath) == 1) {
+        assert_eq(is_err_result(rt), 0, "a readable SHA-256 log parses and verifies");
+    } else {
+        assert_eq(is_err_result(rt), 1, "no readable SHA-256 log: Err (the ascii log is not read)");
+    }
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

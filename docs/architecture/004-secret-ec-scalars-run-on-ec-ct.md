@@ -23,6 +23,15 @@ the scalar with a full-table masked lookup, Fermat inversion with public exponen
 engine's contract is written at the top of the file; the short form is *no branch and no
 memory address depends on a secret*.
 
+Since 3.14.1 the traffic also runs the other way, for speed only: the verify modules borrow the
+engine's *field* operations (Montgomery `_ect_mul` / `_ect_add` / `_ect_sub` / `_ect_inv`) on
+public data — P-256's point arithmetic (`_evm_*`) and `s^-1 mod n` on both curves. The point
+formulas, tables and branches on the verify side stay variable-time, so the invariant above is
+unchanged: no secret may reach them. `pt_scalarmul_secret` / `pt384_scalarmul_secret` also check
+that the point is on the curve and return -1 otherwise.
+
+Curve25519 and RSA secrets have their own note: [006](006-curve25519-and-rsa-secrets-are-branch-free.md).
+
 ## How it is checked
 
 - **Structurally, in the compiled code.** Build any program that includes the engine with

@@ -1,0 +1,110 @@
+# ed25519_alloc_fail.tcyr — Ed25519 fails closed when its tables cannot be allocated (3.14.1).
+#
+# ed25519_init builds its constants and the 128 KB fixed-base comb table with bump alloc().
+# Through 3.14.0 no result was checked: with the heap refusing (ALLOC_MAX, an address-space
+# limit), the first Ed25519 call wrote through address 0 and the process died with SIGSEGV
+# (3.14.1 audit EDX-7). Now the build stops at the refused allocation, the init state sticks
+# at "failed", and every entry point fails closed: verify 0, sign -1 with the signature zeroed,
+# keypair -1 with both keys zeroed, ge_from_bytes -1 with the point zeroed.
+#
+# The heap is made to refuse by lowering the stdlib's ALLOC_MAX (lib/alloc.cyr) to 64 KB before
+# the first Ed25519 call: the 32-byte constants are still allocated, the comb table is not —
+# the latest point the build can fail. Each call's result is recorded with ALLOC_MAX lowered and
+# asserted after it is restored (the assertions may allocate). The failed state is sticky, so
+# this has to be its own process; ed25519_alloc_fail_early.tcyr refuses the very first
+# allocation instead.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/x25519.cyr"
+
+fn _all(p, n, v): i64 {
+    var i = 0;
+    while (i < n) {
+        if ((load8(p + i) & 0xFF) != v) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn main() {
+    alloc_init();
+    var seed = hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", 64);
+    var pk = hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", 32 * 2);
+    var sig = hex_decode("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", 128);
+    var sk = alloc(64);
+    memcpy(sk, seed, 32);
+    memcpy(sk + 32, pk, 32);
+    var sig_out = alloc(64);
+    var kp_sk = alloc(64);
+    var kp_pk = alloc(32);
+    var pt = alloc(128);
+    var xk = alloc(32);
+    var xu = alloc(32);
+    var xo = alloc(32);
+    memset(sig_out, 0xAA, 64);
+    memset(kp_sk, 0xAA, 64);
+    memset(kp_pk, 0xAA, 32);
+    memset(pt, 0xAA, 128);
+    memset(xk, 0x41, 32);
+    memset(xu, 0, 32);
+    store8(xu, 9);
+
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 65536;
+    var rc_init = ed25519_init();
+    var rc_init2 = ed25519_init();
+    var rc_verify = ed25519_verify(pk, 0, 0, sig);
+    var rc_sign = ed25519_sign(sk, 0, 0, sig_out);
+    var rc_kp = ed25519_keypair(seed, kp_sk, kp_pk);
+    var rc_dec = ge_from_bytes(pt, pk);
+    var rc_x = x25519(xk, xu, xo);   # needs no Ed25519 table
+    ALLOC_MAX = saved;
+
+    test_group("init refused: every entry point fails closed, the process survives");
+    assert_eq(rc_init, 0 - 1, "ed25519_init returns -1 when the comb table is refused");
+    assert_eq(rc_init2, 0 - 1, "and keeps returning -1 (the failed state sticks)");
+    assert_eq(rc_verify, 0, "ed25519_verify of the RFC 8032 TEST 1 signature returns 0");
+    assert_eq(rc_sign, 0 - 1, "ed25519_sign returns -1");
+    assert_eq(_all(sig_out, 64, 0), 1, "with the signature zeroed");
+    assert_eq(rc_kp, 0 - 1, "ed25519_keypair returns -1");
+    assert_eq(_all(kp_sk, 64, 0), 1, "with sk zeroed");
+    assert_eq(_all(kp_pk, 32, 0), 1, "with pk zeroed");
+    assert_eq(rc_dec, 0 - 1, "ge_from_bytes returns -1");
+    assert_eq(_all(pt, 128, 0), 1, "with the point zeroed");
+    assert_eq(rc_x, 0, "x25519 (no table) still works");
+
+    test_group("after ALLOC_MAX is restored the state stays failed");
+    assert_eq(ed25519_verify(pk, 0, 0, sig), 0, "verify still 0 (no rebuild, no partial tables used)");
+    assert_eq(ed25519_generate_keypair(kp_sk, kp_pk), 0, "ed25519_generate_keypair returns 0 (failure)");
+    assert_eq(_all(kp_pk, 32, 0), 1, "with pk zeroed");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

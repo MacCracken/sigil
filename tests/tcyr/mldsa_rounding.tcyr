@@ -17,6 +17,9 @@ include "lib/io.cyr"
 include "lib/fmt.cyr"
 include "lib/sakshi.cyr"
 
+# _sigil_once_* (the zetas-table init, src/mldsa_ntt.cyr).
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
 include "src/mldsa_params.cyr"
 include "src/mldsa_reduce.cyr"
 include "src/mldsa_ntt.cyr"
@@ -135,6 +138,50 @@ fn main() {
         i = i + 1;
     }
     assert_eq(samples_dec_bad, 0, "decompose identity + bounds over 14 samples");
+
+    # ============================================================
+    # The pure helpers keygen / sign / verify actually use, over every
+    # a in [0, Q) (MLDSA-9). mldsa_power2round / mldsa_decompose hand
+    # their low part back through module globals, which is not
+    # thread-safe, so nothing on the signing path calls them; the poly
+    # wrappers compute through _mldsa_p2r_hi / _mldsa_dec_hi /
+    # _mldsa_dec_lo, and those are what must satisfy the identities.
+    # The global-writing wrappers are checked against them on a stride.
+    # ============================================================
+    test_group("pure Power2Round / Decompose helpers, every a in [0, Q)");
+    var pure_p2r_bad = 0;
+    var pure_dec_bad = 0;
+    var pure_wrap_bad = 0;
+    var xa = 0;
+    while (xa < MLDSA_Q) {
+        var p1 = _mldsa_p2r_hi(xa);
+        var p0 = xa - (p1 << MLDSA_D);
+        if (p1 < 0) { pure_p2r_bad = pure_p2r_bad + 1; }
+        if (p1 > 1023) { pure_p2r_bad = pure_p2r_bad + 1; }
+        if (p0 > (1 << (MLDSA_D - 1))) { pure_p2r_bad = pure_p2r_bad + 1; }
+        if (p0 <= 0 - (1 << (MLDSA_D - 1))) { pure_p2r_bad = pure_p2r_bad + 1; }
+        var d1 = _mldsa_dec_hi(xa);
+        var d0 = _mldsa_dec_lo(xa, d1);
+        if (d1 < 0) { pure_dec_bad = pure_dec_bad + 1; }
+        if (d1 > 15) { pure_dec_bad = pure_dec_bad + 1; }
+        if (canon(d1 * alpha + d0) != xa) { pure_dec_bad = pure_dec_bad + 1; }
+        if (d0 > MLDSA65_GAMMA2) { pure_dec_bad = pure_dec_bad + 1; }
+        if (d0 < 0 - MLDSA65_GAMMA2) { pure_dec_bad = pure_dec_bad + 1; }
+        # a0 = −γ2 only where a1 wrapped to 0 (a0 = a − Q).
+        if (d0 == 0 - MLDSA65_GAMMA2) { if (d1 != 0) { pure_dec_bad = pure_dec_bad + 1; } }
+        if (xa % 4099 == 0) {
+            if (mldsa_power2round(xa) != p1) { pure_wrap_bad = pure_wrap_bad + 1; }
+            if (_mldsa_p2r_a0 != p0) { pure_wrap_bad = pure_wrap_bad + 1; }
+            if (mldsa_decompose(xa) != d1) { pure_wrap_bad = pure_wrap_bad + 1; }
+            if (_mldsa_dec_a0 != d0) { pure_wrap_bad = pure_wrap_bad + 1; }
+            if (mldsa_high_bits(xa) != d1) { pure_wrap_bad = pure_wrap_bad + 1; }
+            if (mldsa_low_bits(xa) != d0) { pure_wrap_bad = pure_wrap_bad + 1; }
+        }
+        xa = xa + 1;
+    }
+    assert_eq(pure_p2r_bad, 0, "_mldsa_p2r_hi: a = a1*2^D + a0, a1 in [0, 1023], a0 in (-2^12, 2^12]");
+    assert_eq(pure_dec_bad, 0, "_mldsa_dec_hi / _lo: a = a1*2*gamma2 + a0 mod Q, a1 in [0, 15], |a0| <= gamma2");
+    assert_eq(pure_wrap_bad, 0, "power2round / decompose / high_bits / low_bits agree with them");
 
     # high_bits / low_bits convenience accessors.
     test_group("high_bits / low_bits");

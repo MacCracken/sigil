@@ -138,6 +138,60 @@ fn main() {
     assert_eq(argon2id("pw", 2, "saltsalt", 8, 1, 4, 1, &tag, 32), SIGIL_ERR_INVALID_INPUT, "m_cost < 8*p rejected");
     assert_eq(argon2id("pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32), SIGIL_ERR_NONE, "valid params accepted");
 
+    # The arena is password-derived; argon2_hash_into wipes all of it, the
+    # m' blocks and the tail lane (3.14.1: with _sigil_wipe64, about 9x faster
+    # than the byte-wise memset over a 19 MiB arena).
+    test_group("Argon2 wipes the whole arena on return");
+    var zb = argon2_mem_bytes(64, 1);
+    var zarena = fl_alloc(zb);
+    memset(zarena, 0x77, zb);
+    assert_eq(argon2id_into(zarena, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32), SIGIL_ERR_NONE,
+        "argon2id_into on a caller arena");
+    assert_streq(hex_encode(&tag, 32),
+        "85d38291f6074e3d229d39a1b90868665550dcdfd49d0e728e46b0590688640a",
+        "argon2id_into t=1 m=64 p=1 T=32 (the OpenSSL vector above)");
+    var zacc = 0;
+    var zi = 0;
+    while (zi < zb) { zacc = zacc | (load8(zarena + zi) & 0xFF); zi = zi + 1; }
+    assert_eq(zacc, 0, "every arena byte (blocks + lane) is zero afterwards");
+
+    # RFC 9106 §3.1 caps m, t, T and every length at 2^32 - 1, and H0 encodes
+    # them as LE32. Through 3.14.0 only the m floor was checked: at m = 2^54,
+    # m' * 1024 wrapped to 0, argon2_mem_bytes came out as the 5504-byte lane
+    # alone, and the fill wrote password-derived blocks across the heap past
+    # the arena it had sized (3.14.1, HASHKDF-3).
+    test_group("Argon2 RFC 9106 §3.1 upper bounds");
+    assert_eq(argon2_mem_blocks(4294967295, 1), 4294967292, "m = 2^32-1 -> 4*floor(m/4) blocks");
+    assert_eq(argon2_mem_blocks(4294967296, 1), 0, "m = 2^32 -> 0 blocks");
+    assert_eq(argon2_mem_blocks(18014398509481984, 1), 0, "m = 2^54 -> 0 blocks");
+    assert_eq(argon2_mem_bytes(18014398509481984, 1), _ARGON2_SCR_LANE, "m = 2^54 -> the lane alone");
+    assert_eq(argon2_mem_bytes(9007199254740992 + 8, 1) > 0, 1, "m = 2^53+8 -> no negative arena size");
+    assert_eq(argon2_mem_blocks(0 - 64, 1), 0, "negative m -> 0 blocks");
+    assert_eq(argon2_hash_into(zarena, ARGON2_TYPE_ID, "pw", 0 - 1, "saltsalt", 8, 0, 0, 0, 0, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "pwdlen -1 rejected");
+    assert_eq(argon2_hash_into(zarena, ARGON2_TYPE_ID, "pw", 2, "saltsalt", 8, "k", 0 - 1, 0, 0, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "secret length -1 rejected");
+    assert_eq(argon2_hash_into(zarena, ARGON2_TYPE_ID, "pw", 2, "saltsalt", 8, 0, 0, "x", 0 - 1, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "associated-data length -1 rejected");
+    fl_free(zarena);
+    # On 3.14.0 these two overran the heap (SIGSEGV): the arena argon2_mem_bytes
+    # sized for m = 2^54 is 5504 bytes.
+    var small = fl_alloc(argon2_mem_bytes(18014398509481984, 1));
+    assert_eq(argon2id_into(small, "pw", 2, "saltsalt", 8, 1, 18014398509481984, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "argon2id_into m = 2^54 rejected (the fill overran its arena)");
+    fl_free(small);
+    assert_eq(argon2id("pw", 2, "saltsalt", 8, 1, 18014398509481984, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "argon2id m = 2^54 rejected before the arena is allocated");
+    assert_eq(argon2i("pw", 2, "saltsalt", 8, 1, 4294967296, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "argon2i m = 2^32 rejected");
+    assert_eq(argon2d("pw", 2, "saltsalt", 8, 1, 4294967296, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "argon2d m = 2^32 rejected");
+    # On 3.14.0 these ran 2^32 passes / wrote 4 GiB of tag: rejected up front now.
+    assert_eq(argon2id("pw", 2, "saltsalt", 8, 4294967296, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "t = 2^32 rejected");
+    assert_eq(argon2id("pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 4294967296),
+        SIGIL_ERR_INVALID_INPUT, "T = 2^32 rejected");
+
     return assert_summary();
 }
 

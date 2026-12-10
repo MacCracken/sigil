@@ -2,58 +2,94 @@
 # Combines signing, keyring, integrity, revocation, key pinning, audit.
 
 # ================================================================
-# VerifyScratch (3.2.0) — pre-allocated per-worker scratch
+# VerifyScratch — one block holds a verify's whole per-artifact state
 # ================================================================
-# Lifts every allocation out of the verify hot path so the parallel
-# `sv_verify_batch` workers can fan out without touching the bump
-# allocator / freelist / vec-grow paths (CLAUDE.md quirk #7 —
-# alloc, vec, hashmap are NOT thread-safe under cyrius). All
-# per-artifact state lives in one 768-byte block; workers receive
-# their slot and reset state via `_verify_scratch_reset` per call.
+# sv_verify_artifact_into allocates nothing: every piece of per-artifact state lives in one
+# 832-byte block, so the parallel sv_verify_batch workers each verify into a block of their own,
+# pre-allocated on the calling thread. That is for throughput, not safety: the allocators are
+# thread-safe (cyrius 6.0.64 bump, 6.5.19 freelist) and the crypto underneath keeps its working
+# buffers on the stack of the call (ADR 0010, 3.14.0). Until 3.14.1 this said the allocators were
+# not thread-safe (CLAUDE.md quirk #7's old text).
 #
-# Layout:
+# Layout (3.14.1: 832 bytes — 12 check slots, owner tag and pool base added):
 #   +0    hash_buf[72]        SHA-256 hex digest (64 chars + NUL + 7 pad)
 #   +72   pk_bytes[40]        Ed25519 decoded public key (32 + 8 pad)
 #   +112  artifact[48]        TrustedArtifact inline
 #   +160  vr_slot[32]         VerificationResult inline
-#   +192  checks_pool[192]    8 × 24 TrustCheck slots
-#   +384  check_idx (8)       next free check slot
-#   +392  vec_hdr (24)        vec struct { data, len=0, cap=16 }
-#   +416  vec_data[128]       16 × i64 (pre-allocated cap, never grows)
-#   +544  sha256_ctx[144]     SHA-256 streaming context
-#   +688  sig_state (8)       0 = no signature, 1 = valid, 2 = present but not verified
-#   +696  reserved/pad to 768
+#   +192  checks_pool[288]    12 x 24 TrustCheck slots
+#   +480  check_idx (8)       next free check slot
+#   +488  vec_hdr (24)        vec struct { data, len, cap = 16 }
+#   +512  vec_data[128]       16 x i64 (pre-allocated cap, never grows)
+#   +640  sha256_ctx[144]     SHA-256 streaming context
+#   +784  sig_state (8)       0 = no signature, 1 = valid, 2 = present but not verified
+#   +792  owner (8)           who frees the block: _VSC_OWN_SELF / _VSC_OWN_POOL / _VSC_OWN_STATIC
+#   +800  pool (8)            _VSC_OWN_POOL only: base of the sv_verify_batch pool holding it
+#   +808  pad to 832
 #
-# Cap of 8 TrustCheck slots: `sv_verify_artifact` today emits up
-# to 7 checks per call (file_readable, trust_store, signature,
-# revocation, key_pin, allowed_type, policy). 8 slots gives one
-# slot of headroom for future check additions; past 8 the slot-
-# overflow guard pins `vr.passed = 0` and skips the vec_push
-# rather than corrupting adjacent scratch memory.
+# Check slots: sv_verify_artifact_into records up to 8 checks (file_readable, trust_store,
+# signature, revocation, key_pin, allowed_type, sig_alg, policy) and sv_verify_agent_into /
+# sv_verify_package_into one more, all in this pool, so a result never owns a heap check
+# (3.14.1; the agent / package check was a trust_check_new nothing could free). Past 12 the
+# slot-overflow guard pins `vr.passed = 0` and skips the vec_push rather than corrupting
+# adjacent scratch memory.
 
-var _VSC_HASH       = 0;
-var _VSC_PK         = 72;
-var _VSC_ARTIFACT   = 112;
-var _VSC_VR         = 160;
-var _VSC_CHECKS     = 192;
-var _VSC_CHECK_IDX  = 384;
-var _VSC_VEC_HDR    = 392;
-var _VSC_VEC_DATA   = 416;
-var _VSC_SHA_CTX    = 544;
-var _VSC_SIG_STATE  = 688;
-var _VSC_SIZE       = 768;
-var _VSC_MAX_CHECKS = 8;
+const _VSC_HASH = 0;
+const _VSC_PK = 72;
+const _VSC_ARTIFACT = 112;
+const _VSC_VR = 160;
+const _VSC_CHECKS = 192;
+const _VSC_CHECK_IDX = 480;
+const _VSC_VEC_HDR = 488;
+const _VSC_VEC_DATA = 512;
+const _VSC_SHA_CTX = 640;
+const _VSC_SIG_STATE = 784;
+const _VSC_OWNER = 792;
+const _VSC_POOL = 800;
+const _VSC_SIZE = 832;
+const _VSC_MAX_CHECKS = 12;
 
-# Allocates one 768-byte VerifyScratch (fl_alloc) and wires its inline check vec to its
-# inline storage (len 0, fixed cap 16). Pass it to sv_verify_artifact_into; the returned vr
-# points into this block, so keep the block alive while the result is in use.
-fn verify_scratch_new(): i64 {
-    var s = fl_alloc(_VSC_SIZE);
-    # Wire the inline vec_hdr to the inline vec_data.
-    store64(s + _VSC_VEC_HDR + 0, s + _VSC_VEC_DATA);   # data ptr
-    store64(s + _VSC_VEC_HDR + 8, 0);                    # len
-    store64(s + _VSC_VEC_HDR + 16, 16);                  # cap (fixed)
+# VerifyScratch owner tags (+792): who may free the block.
+const _VSC_OWN_STATIC = 0;   # the shared out-of-memory result (_sv_nomem_result): never freed
+const _VSC_OWN_SELF = 1;   # verify_scratch_new: verify_result_free (or fl_free) releases it
+const _VSC_OWN_POOL = 2;   # one slot of an sv_verify_batch pool: sv_verify_batch_free releases it
+
+#ifdef SIGIL_TEST_HOOKS
+# Test-only fault injection. tests/tcyr/verify_lifecycle.tcyr defines SIGIL_TEST_HOOKS before it
+# includes this file; no library build does. Each counter makes the next that many
+# VerifyScratch allocations, batch-pool allocations or batch thread spawns fail.
+var _sv_test_scratch_refuse = 0;
+var _sv_test_pool_refuse = 0;
+var _sv_test_spawn_refuse = 0;
+#endif
+
+# Internal: wires scratch `s`'s inline check vec to its inline storage (len 0, cap 16), empties
+# its check pool and signature state, and records its owner tag and pool base. Returns `s`.
+fn _vsc_wire(s, owner, pool): i64 {
+    store64(s + _VSC_VEC_HDR + 0, s + _VSC_VEC_DATA);
+    store64(s + _VSC_VEC_HDR + 8, 0);
+    store64(s + _VSC_VEC_HDR + 16, 16);
+    store64(s + _VSC_CHECK_IDX, 0);
+    store64(s + _VSC_SIG_STATE, 0);
+    store64(s + _VSC_OWNER, owner);
+    store64(s + _VSC_POOL, pool);
     return s;
+}
+
+# Allocates one 832-byte VerifyScratch (fl_alloc) and wires its inline check vec to its inline
+# storage (len 0, fixed cap 16). Pass it to sv_verify_artifact_into, sv_verify_agent_into or
+# sv_verify_package_into; the returned vr points into this block, so keep the block alive while
+# the result is in use and release it with verify_result_free (or fl_free). Returns 0 if memory
+# for it cannot be allocated (3.14.1: it stored through the refused pointer).
+fn verify_scratch_new(): i64 {
+    #ifdef SIGIL_TEST_HOOKS
+    if (_sv_test_scratch_refuse > 0) {
+        _sv_test_scratch_refuse = _sv_test_scratch_refuse - 1;
+        return 0;
+    }
+    #endif
+    var s = fl_alloc(_VSC_SIZE);
+    if (s == 0) { return 0; }
+    return _vsc_wire(s, _VSC_OWN_SELF, 0);
 }
 
 fn _verify_scratch_reset(s): i64 {
@@ -72,12 +108,9 @@ fn _verify_scratch_reset(s): i64 {
 fn _trust_check_slot(s, name, passed, detail): i64 {
     var idx = load64(s + _VSC_CHECK_IDX);
     if (idx >= _VSC_MAX_CHECKS) {
-        # Slot overflow — pin vr.passed to 0 as a degraded-result
-        # indicator. Real fix is to grow `_VSC_MAX_CHECKS`; this
-        # branch should never fire under the existing 7-check
-        # ceiling but exists so a future check addition can't
-        # corrupt adjacent scratch memory.
-        store64(s + _VSC_VR + 8, 0);
+        # Slot overflow — pin vr.passed to 0 as a degraded-result indicator, unless it already
+        # is: the shared out-of-memory result is full by construction and is never written.
+        if (load64(s + _VSC_VR + 8) != 0) { store64(s + _VSC_VR + 8, 0); }
         return 0;
     }
     var slot = s + _VSC_CHECKS + idx * 24;
@@ -94,11 +127,52 @@ fn _vresult_add_check_scratch(s, name, passed, detail): i64 {
     var slot = _trust_check_slot(s, name, passed, detail);
     if (slot != 0) {
         # vec_push into the pre-allocated cap-16 vec — guaranteed
-        # not to grow (we cap usage at _VSC_MAX_CHECKS = 8 < 16), so
+        # not to grow (we cap usage at _VSC_MAX_CHECKS = 12 < 16), so
         # this never touches the allocator.
         vec_push(s + _VSC_VEC_HDR, slot);
     }
     return 0;
+}
+
+# The result sv_verify_artifact, sv_verify_agent, sv_verify_package and the _into variants
+# return when there is no VerifyScratch to verify into — verify_scratch_new was refused, or a 0
+# scratch was passed (3.14.1, VT-12: verify_scratch_new stored through the refused pointer):
+# passed 0, level Unverified, an empty path and content hash, no checks, and a full check pool so
+# nothing can be added to it. One block shared by every caller, built once (_sigil_once_*) and
+# never written after, so treat it as read-only; verify_result_free leaves it alone.
+var _sv_nomem_state = 0;
+var _sv_nomem_block[832];   # _VSC_SIZE bytes
+
+fn _sv_nomem_result(): i64 {
+    var s = &_sv_nomem_block;
+    if (_sigil_once_claim(&_sv_nomem_state) == 1) {
+        _vsc_wire(s, _VSC_OWN_STATIC, 0);
+        store64(s + _VSC_CHECK_IDX, _VSC_MAX_CHECKS);
+        store64(s + _VSC_HASH, 0);
+        store64(s + _VSC_ARTIFACT + 0, "");
+        store64(s + _VSC_ARTIFACT + 8, 0 - 1);
+        store64(s + _VSC_ARTIFACT + 16, s + _VSC_HASH);
+        store64(s + _VSC_ARTIFACT + 24, 0);
+        store64(s + _VSC_ARTIFACT + 32, 0);
+        store64(s + _VSC_ARTIFACT + 40, TRUST_UNVERIFIED);
+        store64(s + _VSC_VR + 0, s + _VSC_ARTIFACT);
+        store64(s + _VSC_VR + 8, 0);
+        store64(s + _VSC_VR + 16, s + _VSC_VEC_HDR);
+        store64(s + _VSC_VR + 24, 0);
+        _sigil_once_publish(&_sv_nomem_state);
+    }
+    return s + _VSC_VR;
+}
+
+# Internal: a fl_alloc'd copy of C-string `s`, or 0 if `s` is 0 or memory is refused.
+fn _sv_strdup(s): i64 {
+    if (s == 0) { return 0; }
+    var n = strlen(s);
+    var d = fl_alloc(n + 1);
+    if (d == 0) { return 0; }
+    memcpy(d, s, n);
+    store8(d + n, 0);
+    return d;
 }
 
 # ================================================================
@@ -109,10 +183,12 @@ fn _vresult_add_check_scratch(s, name, passed, detail): i64 {
 #   +8   path_prefix  (C-string ptr)
 
 # Allocates a 16-byte KeyPin (fl_alloc) pinning signer `key_id` to paths that start with
-# `path_prefix` (C-string pointers, stored not copied). The match is a plain byte-prefix
-# compare, not path-component aware. Returns the pointer; install it with sv_add_key_pin.
+# `path_prefix` (C-string pointers, stored not copied). Paths and prefixes are compared in a
+# lexical normal form (see _sv_key_authorized), as a plain prefix, not path-component aware.
+# Returns the pointer, or 0 if memory for it cannot be allocated; install it with sv_add_key_pin.
 fn key_pin_new(key_id, path_prefix): i64 {
     var kp = fl_alloc(16);
+    if (kp == 0) { return 0; }
     store64(kp, key_id);
     store64(kp + 8, path_prefix);
     return kp;
@@ -136,10 +212,11 @@ fn kpin_prefix(kp): i64 { return load64(kp + 8); }
 #   +48  pin_violations   (vec)
 
 # Allocates a 56-byte ComplianceReport (fl_alloc) with zero counts and five empty vecs
-# (compliant, below_minimum, unsigned, revoked, pin_violations). Returns the pointer;
-# sv_compliance_report fills it.
+# (compliant, below_minimum, unsigned, revoked, pin_violations). Returns the pointer, or 0 if
+# memory for it cannot be allocated; sv_compliance_report fills it.
 fn compliance_report_new(): i64 {
     var cr = fl_alloc(56);
+    if (cr == 0) { return 0; }
     store64(cr, 0);
     store64(cr + 8, 0);
     store64(cr + 16, vec_new());
@@ -156,9 +233,9 @@ fn creport_total(cr): i64 { return load64(cr); }
 fn creport_compliant_count(cr): i64 { return load64(cr + 8); }
 # Returns 1 if every artifact in report `cr` is compliant (also 1 for an empty store),
 # else 0.
-fn creport_is_compliant(cr): i64 {
-    if (load64(cr + 8) == load64(cr)) { return 1; }
-    return 0;
+fn creport_is_compliant(cr): bool {
+    if (load64(cr + 8) == load64(cr)) { return true; }
+    return false;
 }
 # Returns the number of non-compliant artifacts in report `cr` (total minus compliant).
 fn creport_violation_count(cr): i64 {
@@ -166,7 +243,7 @@ fn creport_violation_count(cr): i64 {
 }
 
 # ================================================================
-# SigilVerifier (56 bytes)
+# SigilVerifier (64 bytes)
 # ================================================================
 # Layout:
 #   +0   keyring       (PublisherKeyring ptr)
@@ -176,20 +253,81 @@ fn creport_violation_count(cr): i64 {
 #   +32  trust_store   (hashmap: content_hash -> TrustedArtifact)
 #   +40  key_pins      (vec of KeyPin)
 #   +48  audit_log     (AuditLog ptr)
+#   +56  lock          (i64 spin word, 0 = free; 3.14.1)
+#
+# Concurrency (3.14.1, VT-5): a SigilVerifier may be shared between threads. Every sv_* call
+# reads and changes the state the verifier owns — trust store, revocation list, key pins, audit
+# log — under the lock at +56, so concurrent verifies lose no audit event and may run alongside
+# sv_add_revocation, sv_register_*, sv_sign_artifact, sv_add_key_pin and the rest. Until 3.14.1
+# nothing was locked: about one audit event in nine was lost with four threads verifying, and a
+# NULL event slot could crash a later alog_save. Not covered: the caller's keyring and policy
+# (read without the lock — do not change them while any verify runs), and direct use of the
+# containers the getters hand out (sv_trust_store, sv_key_pins, sv_audit_log, sv_revocations)
+# while other threads use the verifier — use sv_audit_count / sv_audit_save / sv_audit_clear
+# for the audit log.
 
-# Allocates a 56-byte SigilVerifier (fl_alloc) over the caller's `keyring` (PublisherKeyring)
+# Allocates a 64-byte SigilVerifier (fl_alloc) over the caller's `keyring` (PublisherKeyring)
 # and `policy` (TrustPolicy), both held by pointer, with a fresh empty revocation list,
-# integrity verifier, trust store, key-pin vec and audit log. Returns the pointer.
+# integrity verifier, trust store, key-pin vec and audit log, and its lock free. Returns the
+# pointer, or 0 if memory for it cannot be allocated.
 fn sigil_verifier_new(keyring, policy): i64 {
-    var sv = fl_alloc(56);
+    var rl = revocation_list_new();
+    var ip = integrity_policy_new();
+    var iv = 0;
+    if (ip != 0) { iv = integrity_verifier_new(ip); }
+    var store = map_new();
+    var pins = vec_new();
+    var log = audit_log_new();
+    if (rl == 0 || iv == 0 || store == 0 || pins == 0 || log == 0) { return 0; }
+    var sv = fl_alloc(64);
+    if (sv == 0) { return 0; }
     store64(sv, keyring);
     store64(sv + 8, policy);
-    store64(sv + 16, revocation_list_new());
-    store64(sv + 24, integrity_verifier_new(integrity_policy_new()));
-    store64(sv + 32, map_new());
-    store64(sv + 40, vec_new());
-    store64(sv + 48, audit_log_new());
+    store64(sv + 16, rl);
+    store64(sv + 24, iv);
+    store64(sv + 32, store);
+    store64(sv + 40, pins);
+    store64(sv + 48, log);
+    store64(sv + 56, 0);
     return sv;
+}
+
+# Internal: takes verifier `sv`'s lock (the spin word at sv + 56). Critical sections are map /
+# vec reads and writes, never hashing or a signature check, and none calls a function that takes
+# the lock again. On Linux a waiter yields its CPU after 256 spins. Returns 0.
+fn _sv_lock(sv): i64 {
+    var w = sv + 56;
+    while (atomic_cas(w, 0, 1) == 0) {
+        var spins = 0;
+        while (atomic_load(w) != 0) {
+            spins = spins + 1;
+            #ifdef CYRIUS_TARGET_LINUX
+            if (spins >= 256) {
+                sys_sched_yield();
+                spins = 0;
+            }
+            #endif
+        }
+    }
+    atomic_fence();
+    return 0;
+}
+
+# Internal: releases verifier `sv`'s lock. Returns 0.
+fn _sv_unlock(sv): i64 {
+    atomic_fence();
+    atomic_store(sv + 56, 0);
+    return 0;
+}
+
+# Internal: appends audit event `ae` to `sv`'s audit log under the verifier's lock (3.14.1,
+# VT-5); a 0 event (allocation refused) is dropped. Returns 0.
+fn _sv_audit_record(sv, ae): i64 {
+    if (ae == 0) { return 0; }
+    _sv_lock(sv);
+    alog_record(load64(sv + 48), ae);
+    _sv_unlock(sv);
+    return 0;
 }
 
 # Returns the PublisherKeyring of verifier `sv`.
@@ -204,24 +342,56 @@ fn sv_integrity(sv): i64 { return load64(sv + 24); }
 fn sv_trust_store(sv): i64 { return load64(sv + 32); }
 # Returns the vec of KeyPin pointers of verifier `sv`.
 fn sv_key_pins(sv): i64 { return load64(sv + 40); }
-# Returns the AuditLog of verifier `sv`.
+# Returns the AuditLog of verifier `sv`. Its alog_* functions take no lock: while other threads
+# use `sv`, read and write it through sv_audit_count / sv_audit_save / sv_audit_clear instead.
 fn sv_audit_log(sv): i64 { return load64(sv + 48); }
+
+# Returns the number of events in verifier `sv`'s audit log, read under the verifier's lock, so
+# it is safe while other threads verify through `sv` (3.14.1).
+fn sv_audit_count(sv): i64 {
+    _sv_lock(sv);
+    var n = alog_len(load64(sv + 48));
+    _sv_unlock(sv);
+    return n;
+}
+
+# Appends every event in verifier `sv`'s audit log to the file at `path` (alog_save) under the
+# verifier's lock, so no concurrent verify adds an event mid-write (3.14.1). Returns alog_save's
+# result.
+fn sv_audit_save(sv, path): i64 {
+    _sv_lock(sv);
+    var r = alog_save(load64(sv + 48), path);
+    _sv_unlock(sv);
+    return r;
+}
+
+# Empties verifier `sv`'s audit log (alog_clear) under the verifier's lock (3.14.1). Returns `sv`.
+fn sv_audit_clear(sv): i64 {
+    _sv_lock(sv);
+    alog_clear(load64(sv + 48));
+    _sv_unlock(sv);
+    return sv;
+}
 
 # ================================================================
 # Key pin management
 # ================================================================
 
-# Appends KeyPin `pin` to verifier `sv`; returns `sv`. Once any pin's prefix matches an
-# artifact's path, the key_pin check passes only for a signer that one of the matching pins
-# names; paths no pin matches accept any signer.
+# Appends KeyPin `pin` to verifier `sv` under the verifier's lock; returns `sv`. Once any pin's
+# prefix covers an artifact's path, the key_pin check passes only for a signer that one of the
+# covering pins names; paths no pin covers accept any signer (see _sv_key_authorized).
 fn sv_add_key_pin(sv, pin): i64 {
+    _sv_lock(sv);
     vec_push(load64(sv + 40), pin);
+    _sv_unlock(sv);
     return sv;
 }
 
 # Removes every KeyPin of `sv` whose prefix equals `path_prefix` exactly (streq, not a prefix
-# match). Returns the number of pins removed; the KeyPin blocks are not freed.
+# match), under the verifier's lock. Returns the number of pins removed; the KeyPin blocks are
+# not freed.
 fn sv_remove_key_pins(sv, path_prefix): i64 {
+    _sv_lock(sv);
     var pins = load64(sv + 40);
     var plen = vec_len(pins);
     var removed = 0;
@@ -234,37 +404,163 @@ fn sv_remove_key_pins(sv, path_prefix): i64 {
         }
         i = i - 1;
     }
+    _sv_unlock(sv);
     return removed;
 }
 
-# Check if key is authorized for path (no pin = any key OK)
-fn _sv_key_authorized(sv, path, signer_key_id): i64 {
-    var pins = load64(sv + 40);
-    var plen = vec_len(pins);
-    var has_matching_pin = 0;
-    var path_len = 0;
-    if (path != 0) { path_len = strlen(path); }
+# Internal: 1 if byte `c` separates path components here ('/'; on Windows '\' too), else 0.
+fn _sv_pin_sep(c): i64 {
+    if (c == 47) { return 1; }
+    #ifdef CYRIUS_TARGET_WIN
+    if (c == 92) { return 1; }
+    #endif
+    return 0;
+}
+
+# Internal: byte `c` as key-pin matching compares it: ASCII upper case lowered on Windows and
+# macOS, whose usual filesystems ignore case; unchanged elsewhere.
+fn _sv_pin_fold(c): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (c >= 65) { if (c <= 90) { return c + 32; } }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (c >= 65) { if (c <= 90) { return c + 32; } }
+    #endif
+    return c;
+}
+
+# Internal: writes the lexical normal form of path `p` that key pins are matched in to `out`
+# (`cap` bytes, NUL included) and returns its length (3.14.1, SWEEP-5). Each run of separators
+# becomes one '/' and "." segments are dropped; bytes go through _sv_pin_fold. Returns -1 when
+# `p` is 0 or empty, is not absolute (a leading '/'; on Windows "X:" then a separator, or a
+# "\\" UNC prefix), has a ".." segment (only the filesystem can resolve one), or does not fit.
+# Symlinked directories are not resolved: pin the real directory, and pass real paths.
+fn _sv_pin_norm(p, out, cap): i64 {
+    if (p == 0) { return 0 - 1; }
+    var n = strlen(p);
+    if (n == 0) { return 0 - 1; }
     var i = 0;
-    while (i < plen) {
+    var o = 0;
+    var abs = _sv_pin_sep(load8(p) & 0xFF);
+    #ifdef CYRIUS_TARGET_WIN
+    # A lone leading separator is drive-relative on Windows; only "\\" (UNC) or "X:\" is absolute.
+    abs = 0;
+    if (n >= 2) {
+        if (_sv_pin_sep(load8(p) & 0xFF) == 1) {
+            if (_sv_pin_sep(load8(p + 1) & 0xFF) == 1) { abs = 1; }
+        }
+    }
+    if (n >= 3) {
+        var d = _sv_pin_fold(load8(p) & 0xFF);
+        if (d >= 97) {
+            if (d <= 122) {
+                if ((load8(p + 1) & 0xFF) == 58) {
+                    if (_sv_pin_sep(load8(p + 2) & 0xFF) == 1) {
+                        if (cap < 3) { return 0 - 1; }
+                        store8(out, d);
+                        store8(out + 1, 58);
+                        o = 2;
+                        i = 2;
+                        abs = 1;
+                    }
+                }
+            }
+        }
+    }
+    #endif
+    if (abs == 0) { return 0 - 1; }
+    while (i < n) {
+        var c = load8(p + i) & 0xFF;
+        if (_sv_pin_sep(c) == 1) {
+            var last = 0;
+            if (o > 0) { last = load8(out + o - 1) & 0xFF; }
+            if (last != 47) {
+                if (o + 1 >= cap) { return 0 - 1; }
+                store8(out + o, 47);
+                o = o + 1;
+            }
+            i = i + 1;
+        } else {
+            var j = i;
+            while (j < n) {
+                if (_sv_pin_sep(load8(p + j) & 0xFF) == 1) { break; }
+                j = j + 1;
+            }
+            var sl = j - i;
+            var dot = 0;
+            if (sl == 1) { if (c == 46) { dot = 1; } }
+            if (sl == 2) {
+                if (c == 46) {
+                    if ((load8(p + i + 1) & 0xFF) == 46) { return 0 - 1; }
+                }
+            }
+            if (dot == 0) {
+                if (o + sl >= cap) { return 0 - 1; }
+                var k = 0;
+                while (k < sl) {
+                    store8(out + o + k, _sv_pin_fold(load8(p + i + k) & 0xFF));
+                    k = k + 1;
+                }
+                o = o + sl;
+            }
+            i = j;
+        }
+    }
+    store8(out + o, 0);
+    return o;
+}
+
+# Internal: 1 if `signer_key_id` may sign the artifact at `path`, else 0. Callers hold the
+# verifier's lock. With no key pin configured every signer may. Otherwise the path and each pin
+# prefix are compared in their _sv_pin_norm form (3.14.1, SWEEP-5: byte for byte until then, so
+# "//", "/./", a ".." detour, a relative spelling, or another letter case on Windows / macOS
+# reached a pinned file under no pin, and any signer passed). A path with no normal form is
+# refused while any pin is configured. A path no pin prefix covers accepts any signer; one that
+# a pin covers is authorized only for a signer that some covering pin names. A pin prefix with
+# no normal form is compared with the path byte for byte, as before 3.14.1. The compare is a
+# plain prefix, not path-component aware ("/opt/app" also covers "/opt/app-x"), which errs
+# toward pinning.
+fn _sv_key_authorized(sv, path, signer_key_id): bool {
+    var pins = load64(sv + 40);
+    var npins = vec_len(pins);
+    if (npins == 0) { return true; }
+    var pn[4096];
+    var pnl = _sv_pin_norm(path, &pn, 4096);
+    if (pnl < 0) { return false; }
+    var raw_len = strlen(path);
+    var xn[4096];
+    var has_matching_pin = 0;
+    var i = 0;
+    while (i < npins) {
         var pin = vec_get(pins, i);
         var prefix = kpin_prefix(pin);
-        var plen2 = strlen(prefix);
-        # Guard against OOB read: memeq reads plen2 bytes from path,
-        # so path must be at least that long.
-        if (path_len >= plen2) {
-            if (memeq(path, prefix, plen2) == 1) {
-                has_matching_pin = 1;
-                if (signer_key_id != 0) {
-                    if (streq(kpin_key_id(pin), signer_key_id) == 1) {
-                        return 1;
-                    }
+        var covered = 0;
+        if (prefix != 0) {
+            var xl = _sv_pin_norm(prefix, &xn, 4096);
+            if (xl >= 0) {
+                if (pnl >= xl) {
+                    if (memeq(&pn, &xn, xl) == 1) { covered = 1; }
+                }
+            } else {
+                var rl2 = strlen(prefix);
+                if (raw_len >= rl2) {
+                    if (memeq(path, prefix, rl2) == 1) { covered = 1; }
+                }
+            }
+        }
+        if (covered == 1) {
+            has_matching_pin = 1;
+            if (signer_key_id != 0) {
+                var pkid = kpin_key_id(pin);
+                if (pkid != 0) {
+                    if (streq(pkid, signer_key_id) == 1) { return true; }
                 }
             }
         }
         i = i + 1;
     }
-    if (has_matching_pin == 0) { return 1; }
-    return 0;
+    if (has_matching_pin == 0) { return true; }
+    return false;
 }
 
 # ================================================================
@@ -272,24 +568,30 @@ fn _sv_key_authorized(sv, path, signer_key_id): i64 {
 # ================================================================
 
 # Inserts `artifact` into the trust store under its content hash, replacing any entry for
-# that hash; returns `sv`. A SystemCore level is downgraded in place to Verified (use
-# sv_register_system_core for SystemCore); any other level is kept as-is.
+# that hash, under the verifier's lock; returns `sv`. A SystemCore level is downgraded in place
+# to Verified (use sv_register_system_core for SystemCore); any other level is kept as-is. The
+# artifact and its strings are held by pointer.
 fn sv_register_trusted(sv, artifact): i64 {
+    _sv_lock(sv);
     # Downgrade SystemCore to Verified (only register_system_core allows SystemCore)
     if (artifact_trust_level(artifact) == TRUST_SYSTEM_CORE) {
         artifact_set_trust_level(artifact, TRUST_VERIFIED);
     }
     var chash = artifact_content_hash(artifact);
     map_set(load64(sv + 32), chash, artifact);
+    _sv_unlock(sv);
     return sv;
 }
 
 # Sets `artifact`'s trust level to SystemCore in place and inserts it into the trust store
-# under its content hash, replacing any entry for that hash; returns `sv`.
+# under its content hash, replacing any entry for that hash, under the verifier's lock; returns
+# `sv`.
 fn sv_register_system_core(sv, artifact): i64 {
+    _sv_lock(sv);
     artifact_set_trust_level(artifact, TRUST_SYSTEM_CORE);
     var chash = artifact_content_hash(artifact);
     map_set(load64(sv + 32), chash, artifact);
+    _sv_unlock(sv);
     return sv;
 }
 
@@ -301,24 +603,43 @@ fn sv_register_system_core(sv, artifact): i64 {
 # 64-byte `secret_key` (seed || pk), registers the artifact at Verified with `key_id` as its
 # signer, and records an AUDIT_ARTIFACT_SIGNED event. Returns the new TrustedArtifact, or 0
 # if the file cannot be read or `secret_key`'s public half is not its seed's (sign_data
-# refuses; nothing is registered — 3.13.1, it used to register a zero "signature").
-# `key_id` is recorded as given — it is not checked against the keyring or `secret_key`.
+# refuses; nothing is registered — 3.13.1, it used to register a zero "signature"), or if
+# memory for the entry cannot be allocated. `key_id` is recorded as given — it is not checked
+# against the keyring or `secret_key`. The entry and the event hold their own copies of `path`
+# and `key_id` (3.14.1, VT-14: they held the caller's pointers, so a reused buffer rewrote the
+# stored path the boot chain and key pins match on). The store update and the event are made
+# under the verifier's lock.
 fn sv_sign_artifact(sv, path, secret_key, key_id, artifact_type): i64 {
     var chash = hash_file(path);
     if (chash == 0) { return 0; }
 
     var sig = sign_data(chash, strlen(chash), secret_key);
     if (sig == 0) { return 0; }
-    var artifact = trusted_artifact_new(path, artifact_type, chash);
+    var pcopy = _sv_strdup(path);
+    if (pcopy == 0) { return 0; }
+    var kcopy = 0;
+    if (key_id != 0) {
+        kcopy = _sv_strdup(key_id);
+        if (kcopy == 0) {
+            fl_free(pcopy);
+            return 0;
+        }
+    }
+    var artifact = trusted_artifact_new(pcopy, artifact_type, chash);
+    if (artifact == 0) {
+        fl_free(pcopy);
+        fl_free(kcopy);
+        return 0;
+    }
     artifact_set_signature(artifact, sig);
-    artifact_set_signer(artifact, key_id);
+    artifact_set_signer(artifact, kcopy);
     artifact_set_trust_level(artifact, TRUST_VERIFIED);
 
+    var ae = audit_artifact_signed(pcopy, artifact_type, kcopy, chash);
+    _sv_lock(sv);
     map_set(load64(sv + 32), chash, artifact);
-
-    # Audit
-    var ae = audit_artifact_signed(path, artifact_type, key_id, chash);
-    alog_record(load64(sv + 48), ae);
+    if (ae != 0) { alog_record(load64(sv + 48), ae); }
+    _sv_unlock(sv);
 
     return artifact;
 }
@@ -357,28 +678,81 @@ fn _sv_other_version_verifies(kr, signer, current, chash, sig, pk_buf): i64 {
     return 0;
 }
 
+# Internal: the version of `signer` whose issuance chain is walked: `sig_kv` (the version that
+# verified the signature) when non-zero, else the current version, else the newest version on
+# record whatever its validity — or 0 if keyring `kr` does not hold `signer`.
+fn _sv_signer_version(kr, signer, sig_kv): i64 {
+    if (sig_kv != 0) { return sig_kv; }
+    var kv = keyring_get_current(kr, signer);
+    if (kv != 0) { return kv; }
+    var versions = keyring_get_all_versions(kr, signer);
+    if (versions == 0) { return 0; }
+    var n = vec_len(versions);
+    if (n == 0) { return 0; }
+    return vec_get(versions, n - 1);
+}
+
+# Internal: 1 if a key that issued `kv` — its issued_by, that key's issued_by, and so on — is on
+# the revocation list `rl`, else 0 (3.14.1, VT-8: revoking an intermediate or root left every key
+# it issued trusted). The walk follows issued_by names through keyring `kr` (_sv_signer_version
+# of each issuer) and stops at a key with no issuer or naming itself, at an issuer `kr` does not
+# hold, or after _KEYRING_MAX_CHAIN links. It checks revocation only — issuer signatures are
+# keyring_validate_chain's, and a key with no issued_by is a trust anchor of its own. Any
+# revoked_after cutoff is ignored, as on the verify path. Callers hold the verifier's lock.
+fn _sv_issuer_revoked(kr, rl, kv): bool {
+    var cur = kv;
+    var depth = 0;
+    while (depth < _KEYRING_MAX_CHAIN) {
+        var issuer = kv_issued_by(cur);
+        if (issuer == 0) { return false; }
+        var kid = kv_key_id(cur);
+        if (kid != 0) {
+            if (streq(issuer, kid) == 1) { return false; }
+        }
+        if (rl_is_key_revoked(rl, issuer) == 1) { return true; }
+        var next = _sv_signer_version(kr, issuer, 0);
+        if (next == 0) { return false; }
+        cur = next;
+        depth = depth + 1;
+    }
+    return false;
+}
+
 # Internal: 1 if trust-store artifact `artifact` is revoked — stored as Revoked, or its content
-# hash or its signer's key is on the verifier's revocation list (any revoked_after cutoff
-# ignored, as on the verify path) — else 0.
-fn _sv_artifact_revoked(sv, artifact): i64 {
-    if (artifact_trust_level(artifact) == TRUST_REVOKED) { return 1; }
+# hash, its signer's key, or (3.14.1) a key up its signer's issuance chain is on the verifier's
+# revocation list (any revoked_after cutoff ignored, as on the verify path) — else 0. Callers
+# hold the verifier's lock.
+fn _sv_artifact_revoked(sv, artifact): bool {
+    if (artifact_trust_level(artifact) == TRUST_REVOKED) { return true; }
     var rl = load64(sv + 16);
     var chash = artifact_content_hash(artifact);
-    if (chash != 0) { if (rl_is_artifact_revoked(rl, chash) == 1) { return 1; } }
+    if (chash != 0) { if (rl_is_artifact_revoked(rl, chash) == 1) { return true; } }
     var signer = artifact_signer_key_id(artifact);
-    if (signer != 0) { if (rl_is_key_revoked(rl, signer) == 1) { return 1; } }
-    return 0;
+    if (signer != 0) {
+        if (rl_is_key_revoked(rl, signer) == 1) { return true; }
+        var kr = load64(sv);
+        var kv = _sv_signer_version(kr, signer, 0);
+        if (kv != 0) {
+            if (_sv_issuer_revoked(kr, rl, kv) == 1) { return true; }
+        }
+    }
+    return false;
 }
 
 # Public API (3.2.0): thin wrapper that allocates a fresh
-# VerifyScratch and delegates to `sv_verify_artifact_into`. Same
-# return contract as the pre-3.2.0 path (vr ptr, caller does not
-# free), but the internal hot path no longer paths through
-# `fl_alloc(24)` × ~6, `fl_alloc(48)`, `fl_alloc(32)`, `vec_new()`,
-# `alloc(65)`, `alloc(32)` per call — those all land in the
-# single 768-byte scratch instead. The new `_into` variant is
-# the canonical implementation; this wrapper is for downstream
-# code that wants a one-shot "verify and forget the scratch" API.
+# VerifyScratch and delegates to `sv_verify_artifact_into`, then
+# records the AUDIT_ARTIFACT_VERIFIED event. Returns the vr, which
+# lives in that scratch: release it with verify_result_free when done
+# (3.14.1; before that it could not be freed). If memory for the
+# scratch cannot be allocated it returns the shared, read-only
+# out-of-memory result (passed 0, no checks) instead of faulting.
+# The internal hot path does not allocate per check or per struct —
+# everything lands in the single scratch block.
+#
+# `path` is hashed as a name: whoever can rename over it can swap the
+# content between this check and the caller's use — use sv_verify_fd to
+# bind the verdict to an open file. Key pins match `path` as a string
+# (lexically normalised), so pass a canonical absolute path.
 #
 # **Deprecation note (4.0 target):** the heap-allocating
 # `verification_result_new` / `trusted_artifact_new` /
@@ -389,52 +763,119 @@ fn _sv_artifact_revoked(sv, artifact): i64 {
 # `docs/development/roadmap.md` § "Towards v4.0".
 fn sv_verify_artifact(sv, path, artifact_type): i64 {
     var vr = _sv_verify_unaudited(sv, path, artifact_type);
-    # Audit lives on the wrapper so `_into` stays alloc-free for
-    # the parallel-batch path. Single-threaded callers (this one)
-    # incur no contention.
     _sv_audit_verified(sv, path, artifact_type, vr);
     return vr;
 }
 
-# One-shot verify into a fresh VerifyScratch, WITHOUT the audit event. sv_verify_agent and
-# sv_verify_package layer extra checks on top and audit only once the outcome is final.
+# Verifies the regular file open on `fd` (3.14.1, VT-6): every check of sv_verify_artifact, on
+# the content read from `fd` itself (rewound to offset 0 first; left at EOF after). A path
+# names whatever is there when it is opened, so whoever can rename over it can swap the content
+# between sv_verify_artifact and the caller's use; a verdict on an fd holds for the file the
+# caller then reads or executes through that same fd (fexecve, or read after xlseek to 0).
+# `path` is the canonical absolute path the fd was opened from: it is recorded in the result
+# and the audit log, and key pins match against it, but it is not opened. Returns the vr, and
+# records the audit event, as sv_verify_artifact does (release it with verify_result_free). An
+# `fd` that is not a regular file or cannot be read gives a failed result with an empty
+# content hash.
+fn sv_verify_fd(sv, fd, path, artifact_type): i64 {
+    var scratch = verify_scratch_new();
+    var vr = 0;
+    if (scratch == 0) {
+        vr = _sv_nomem_result();
+    } else {
+        _verify_scratch_reset(scratch);
+        var hash_ok = hash_fd_into(fd, scratch + _VSC_HASH, scratch + _VSC_SHA_CTX);
+        vr = _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok);
+    }
+    _sv_audit_verified(sv, path, artifact_type, vr);
+    return vr;
+}
+
+# One-shot verify into a fresh VerifyScratch, WITHOUT the audit event (the out-of-memory result
+# if none can be allocated).
 fn _sv_verify_unaudited(sv, path, artifact_type): i64 {
-    var s = verify_scratch_new();
-    return sv_verify_artifact_into(sv, path, artifact_type, s);
+    return sv_verify_artifact_into(sv, path, artifact_type, verify_scratch_new());
 }
 
 # Records the AUDIT_ARTIFACT_VERIFIED event for `vr`. 3.13.0 (M7): callers invoke this
-# AFTER every check that can clear `passed`, so the log never says PASS for a failure.
+# AFTER every check that can clear `passed`, so the log never says PASS for a failure. 3.14.1
+# (VT-14): the event holds its own copies of `path` and the content hash — it held the caller's
+# path buffer and a pointer into the vr's scratch, so a reused buffer or a freed result
+# rewrote the log.
 fn _sv_audit_verified(sv, path, artifact_type, vr): i64 {
     var a = vresult_artifact(vr);
-    var ae = audit_artifact_verified(path, artifact_type,
+    var ae = audit_artifact_verified(_sv_strdup(path), artifact_type,
       artifact_trust_level(a),
       vresult_passed(vr),
-      artifact_content_hash(a));
-    alog_record(load64(sv + 48), ae);
+      _sv_strdup(artifact_content_hash(a)));
+    _sv_audit_record(sv, ae);
+    return 0;
+}
+
+# Internal: policy `policy`'s enforcement mode as enforced — ENFORCE_PERMISSIVE and
+# ENFORCE_AUDIT_ONLY as set, any other value ENFORCE_STRICT (3.14.1, VT-10: every value but
+# Strict and Permissive acted as audit-only, which never fails an artifact).
+fn _sv_enforcement(policy): i64 {
+    var e = policy_enforcement(policy);
+    if (e == ENFORCE_PERMISSIVE) { return ENFORCE_PERMISSIVE; }
+    if (e == ENFORCE_AUDIT_ONLY) { return ENFORCE_AUDIT_ONLY; }
+    return ENFORCE_STRICT;
+}
+
+# Internal: records a failed "policy" check in scratch `s` with the detail for `enforcement`;
+# under ENFORCE_STRICT it also clears the result's `passed`. Returns 0.
+fn _sv_policy_fail(s, enforcement, strict_detail, permissive_detail, audit_detail): i64 {
+    if (enforcement == ENFORCE_STRICT) {
+        _vresult_add_check_scratch(s, "policy", 0, strict_detail);
+        vresult_set_passed(s + _VSC_VR, 0);
+    } elif (enforcement == ENFORCE_PERMISSIVE) {
+        _vresult_add_check_scratch(s, "policy", 0, permissive_detail);
+    } else {
+        _vresult_add_check_scratch(s, "policy", 0, audit_detail);
+    }
     return 0;
 }
 
 # Alloc-free verify orchestrator (3.2.0). Runs the full check
 # chain (file_readable, trust_store, signature, revocation,
-# key_pin, allowed_type, policy) writing every intermediate
-# struct into the caller-provided `scratch` block (see
-# VerifyScratch layout above). Returns a pointer to the populated
+# key_pin, allowed_type, sig_alg, policy) writing every intermediate
+# struct into the caller-provided `scratch` block (verify_scratch_new;
+# see the VerifyScratch layout above). Returns a pointer to the populated
 # `verification_result` slot (scratch + _VSC_VR); same accessor
-# contract as the heap-allocated vr from the pre-3.2.0 path.
+# contract as the heap-allocated vr from the pre-3.2.0 path. A 0
+# `scratch` returns the shared out-of-memory result. Records no audit
+# event.
 #
-# Thread-safety: the body does not touch `alloc`, `fl_alloc`,
-# `vec_new`, or `vec` grow paths. It reads `map_get(trust_store)`,
-# which is safe under concurrent fan-out if and only if the trust
-# store is not mutated during the batch — `sv_verify_batch`
-# documents and relies on that contract.
+# 3.14.1 fail-closed rules: a signature that is present but cannot be
+# checked demotes to Unverified whatever allow_unsigned is (VT-9); a key
+# up the signer's issuance chain on the revocation list revokes the
+# artifact (VT-8); a key-pin or allowed-type violation fails under
+# Strict whatever min_trust is (VT-1); a Revoked artifact fails under
+# Strict even when min_trust is Revoked (EDX-4); a policy whose
+# required_sig_alg / hash_alg is not Ed25519 / SHA-256 or whose
+# min_trust is not a TrustLevel fails every artifact under every mode
+# (VT-7, EDX-4); an unknown enforcement value is Strict (VT-10).
+#
+# Thread-safety: the body allocates nothing. The verifier-owned state it
+# reads (trust store, revocation list, key pins) is read under the
+# verifier's lock; the caller's keyring and policy are read without it
+# and must not change while any verify runs.
 fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
+    if (scratch == 0) { return _sv_nomem_result(); }
     _verify_scratch_reset(scratch);
+    # 1. Hash the file directly into the scratch hex slot.
+    var hash_ok = hash_file_into(path, scratch + _VSC_HASH, scratch + _VSC_SHA_CTX);
+    return _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok);
+}
+
+# Internal: the check chain of sv_verify_artifact_into, once the artifact's hash is in
+# scratch + _VSC_HASH (`hash_ok` 1) or could not be taken (`hash_ok` 0: a failed vr with an
+# empty content hash). `scratch` is non-null and reset. Returns the vr slot. Shared with
+# sv_verify_fd (3.14.1, VT-6).
+fn _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok): i64 {
     store64(scratch + _VSC_SIG_STATE, 0);
     var policy = load64(sv + 8);
 
-    # 1. Hash the file directly into the scratch hex slot.
-    var hash_ok = hash_file_into(path, scratch + _VSC_HASH, scratch + _VSC_SHA_CTX);
     if (hash_ok == 0) {
         # File unreadable — build a minimal vr in scratch with
         # empty content hash and passed=0. Mirrors the pre-3.2.0
@@ -474,15 +915,31 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
     # Check: file readable
     _vresult_add_check_scratch(scratch, "file_readable", 1, "File read successfully");
 
-    # Check: trust store lookup. `map_get` is read-only — concurrent
-    # workers in `sv_verify_batch` rely on the documented contract
-    # that no thread calls `map_set` on the trust store during a
-    # batch. Safe for the open-addressing scan; mutation would
-    # corrupt slots mid-probe.
-    var store = load64(sv + 32);
-    var stored = map_get(store, chash);
+    # One locked snapshot of everything this artifact depends on in the state the verifier
+    # owns: its trust-store entry, revocation of its content hash and signer key, and the key-pin
+    # verdict. The signature check and the keyring reads below run outside the lock.
+    var kr = load64(sv);
+    var rl = load64(sv + 16);
+    var stored_level = TRUST_UNVERIFIED;
+    var sig = 0;
+    var signer = 0;
+    var key_revoked = 0;
+    var authorized = 1;
+    _sv_lock(sv);
+    var stored = map_get(load64(sv + 32), chash);
+    var hash_revoked = rl_is_artifact_revoked(rl, chash);
     if (stored != 0) {
-        trust_level = artifact_trust_level(stored);
+        stored_level = artifact_trust_level(stored);
+        sig = artifact_signature(stored);
+        signer = artifact_signer_key_id(stored);
+        if (signer != 0) { key_revoked = rl_is_key_revoked(rl, signer); }
+        authorized = _sv_key_authorized(sv, path, signer);
+    }
+    _sv_unlock(sv);
+
+    # Check: trust store lookup
+    if (stored != 0) {
+        trust_level = stored_level;
         _vresult_add_check_scratch(scratch, "trust_store", 1, "Found in trust store");
     } else {
         _vresult_add_check_scratch(scratch, "trust_store", 0, "Not in trust store");
@@ -493,24 +950,19 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
     var sig_state = 0;
     var sig_kv = 0;   # the KeyVersion whose key verified the signature
     if (stored != 0) {
-        var sig = artifact_signature(stored);
-        var signer = artifact_signer_key_id(stored);
         if (sig != 0) {
             sig_state = 2;
             if (signer != 0) {
-                var kr = load64(sv);
                 var kv = keyring_get_current(kr, signer);
                 if (kv != 0) {
                     var pk = kv_public_key_hex(kv);
                     if (pk != 0) {
                         if (strlen(pk) != 64) {
-                            trust_level = TRUST_UNVERIFIED;
                             _vresult_add_check_scratch(scratch, "signature", 0, "Public key hex wrong length");
                         } else {
                             # Decode pk hex into the scratch pk_bytes slot (no alloc).
                             var pk_ok = hex_decode_into(pk, 64, scratch + _VSC_PK);
                             if (pk_ok == 0) {
-                                trust_level = TRUST_UNVERIFIED;
                                 _vresult_add_check_scratch(scratch, "signature", 0, "Public key hex invalid");
                             } else {
                                 var valid = verify_data(chash, strlen(chash), sig, scratch + _VSC_PK);
@@ -532,7 +984,6 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
                                     }
                                     _vresult_add_check_scratch(scratch, "signature", 1, "Signature valid");
                                 } else {
-                                    trust_level = TRUST_UNVERIFIED;
                                     _vresult_add_check_scratch(scratch, "signature", 0, "Signature invalid");
                                 }
                             }
@@ -554,6 +1005,15 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
     }
     store64(scratch + _VSC_SIG_STATE, sig_state);
 
+    # 3.14.1 (VT-9): a signature that is present but could not be verified — an unknown,
+    # expired or malformed signer key, no signer, or a bad signature — demotes to Unverified
+    # whatever allow_unsigned is, as sv_verify_boot_chain treats it. Until 3.14.1 only the
+    # malformed-key and bad-signature branches demoted, so with allow_unsigned = 1 an artifact
+    # whose signer had expired kept its stored Verified level. A stored Revoked level is kept.
+    if (sig_state == 2) {
+        if (trust_level != TRUST_REVOKED) { trust_level = TRUST_UNVERIFIED; }
+    }
+
     # 3.13.0 (M8): enforce allow_unsigned here, not only in sv_verify_agent. Without a
     # verified signature and with allow_unsigned = 0, the stored trust level no longer
     # counts: the artifact drops to Unverified and the policy check below fails. Before
@@ -569,23 +1029,29 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
         }
     }
 
-    # Check: revocation — the revocation list, then the stored level itself
-    var rl = load64(sv + 16);
+    # Check: revocation — the signer key, any key up its issuance chain (3.14.1, VT-8), the
+    # content hash, then the stored level itself
+    var issuer_revoked = 0;
+    if (signer != 0) {
+        if (key_revoked == 0) {
+            var ckv = _sv_signer_version(kr, signer, sig_kv);
+            if (ckv != 0) {
+                _sv_lock(sv);
+                issuer_revoked = _sv_issuer_revoked(kr, rl, ckv);
+                _sv_unlock(sv);
+            }
+        }
+    }
     var stored_revoked = 0;
     if (stored != 0) {
-        if (artifact_trust_level(stored) == TRUST_REVOKED) { stored_revoked = 1; }
-    }
-    var key_revoked = 0;
-    var hash_revoked = rl_is_artifact_revoked(rl, chash);
-    if (stored != 0) {
-        var signer_r = artifact_signer_key_id(stored);
-        if (signer_r != 0) {
-            key_revoked = rl_is_key_revoked(rl, signer_r);
-        }
+        if (stored_level == TRUST_REVOKED) { stored_revoked = 1; }
     }
     if (key_revoked == 1) {
         trust_level = TRUST_REVOKED;
         _vresult_add_check_scratch(scratch, "revocation", 0, "Signer key revoked");
+    } elif (issuer_revoked == 1) {
+        trust_level = TRUST_REVOKED;
+        _vresult_add_check_scratch(scratch, "revocation", 0, "Issuer key revoked");
     } elif (hash_revoked == 1) {
         trust_level = TRUST_REVOKED;
         _vresult_add_check_scratch(scratch, "revocation", 0, "Content hash revoked");
@@ -596,77 +1062,86 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
         _vresult_add_check_scratch(scratch, "revocation", 1, "Not revoked");
     }
 
-    # Check: key pinning
+    # Check: key pinning (the verdict was taken under the lock above). 3.14.1 (VT-1): a pin
+    # or allowed-type violation also sets restrict_denied, which fails Strict whatever
+    # min_trust is — before, it only lowered the level to Unverified, which a min_trust of
+    # Unverified accepted.
+    var restrict_denied = 0;
     if (stored != 0) {
-        var signer_p = artifact_signer_key_id(stored);
-        var authorized = _sv_key_authorized(sv, path, signer_p);
         if (authorized == 1) {
             _vresult_add_check_scratch(scratch, "key_pin", 1, "Key authorized");
         } else {
             _vresult_add_check_scratch(scratch, "key_pin", 0, "Key not authorized for path");
+            restrict_denied = 1;
             if (trust_level != TRUST_REVOKED) { trust_level = TRUST_UNVERIFIED; }
         }
     }
 
     # Check: allowed-artifact-type
     if (stored != 0) {
-        var signer_atype = artifact_signer_key_id(stored);
-        if (signer_atype != 0) {
-            var kra = load64(sv);
+        if (signer != 0) {
             # The version that verified the signature (an older one inside a rotation's
             # overlap window), else the current one.
             var kva = sig_kv;
-            if (kva == 0) { kva = keyring_get_current(kra, signer_atype); }
+            if (kva == 0) { kva = keyring_get_current(kr, signer); }
             if (kva != 0) {
                 if (kv_is_type_allowed(kva, artifact_type) == 1) {
                     _vresult_add_check_scratch(scratch, "allowed_type", 1, "Key authorized for artifact type");
                 } else {
                     _vresult_add_check_scratch(scratch, "allowed_type", 0, "Key not authorized for artifact type");
+                    restrict_denied = 1;
                     if (trust_level != TRUST_REVOKED) { trust_level = TRUST_UNVERIFIED; }
                 }
             }
         }
     }
 
-    # Check: policy compliance
+    # Check: algorithms (3.14.1, VT-7 / MLDSA-1). Artifact signatures are Ed25519 over the
+    # SHA-256 hex digest, nothing else; a policy that requires Hybrid or ML-DSA-65, or another
+    # hash, cannot be met, so the artifact fails under every enforcement mode. Until 3.14.1 the
+    # policy field was never read and such a policy accepted Ed25519-only artifacts.
+    var alg_ok = 1;
+    if (policy_required_sig_alg(policy) != SIG_ALG_ED25519) { alg_ok = 0; }
+    if (policy_hash_alg(policy) != HASH_ALG_SHA256) { alg_ok = 0; }
+    if (alg_ok == 0) {
+        if (trust_level != TRUST_REVOKED) { trust_level = TRUST_UNVERIFIED; }
+        _vresult_add_check_scratch(scratch, "sig_alg", 0,
+          "Policy requires an algorithm artifacts are not signed with (only Ed25519 over SHA-256)");
+        vresult_set_passed(vr, 0);
+    }
+
+    # Check: policy compliance. 3.14.1 (EDX-4 / VT-10): a min_trust that is not a TrustLevel
+    # fails every artifact under every mode (it ranked like Revoked, so everything met it); a
+    # Revoked artifact fails Strict even when min_trust is Revoked; an unknown enforcement
+    # value is Strict (_sv_enforcement).
     var min_trust = policy_min_trust(policy);
-    var enforcement = policy_enforcement(policy);
-    var meets_min = trust_level_ge(trust_level, min_trust);
-    if (meets_min == 0) {
-        if (enforcement == ENFORCE_STRICT) {
-            _vresult_add_check_scratch(scratch, "policy", 0, "Below minimum trust level");
-            vresult_set_passed(vr, 0);
-        } elif (enforcement == ENFORCE_PERMISSIVE) {
-            _vresult_add_check_scratch(scratch, "policy", 0, "Below minimum (permissive)");
-        } else {
-            _vresult_add_check_scratch(scratch, "policy", 0, "Below minimum (audit only)");
-        }
+    var enforcement = _sv_enforcement(policy);
+    if (trust_level_rank(min_trust) < 0) {
+        _vresult_add_check_scratch(scratch, "policy", 0, "Unknown minimum trust level in policy");
+        vresult_set_passed(vr, 0);
+    } elif (trust_level_ge(trust_level, min_trust) == 0) {
+        _sv_policy_fail(scratch, enforcement, "Below minimum trust level",
+          "Below minimum (permissive)", "Below minimum (audit only)");
+    } elif (trust_level == TRUST_REVOKED) {
+        # Reached only when min_trust is Revoked.
+        _sv_policy_fail(scratch, enforcement, "Revoked",
+          "Revoked (permissive)", "Revoked (audit only)");
     } elif (unsigned_denied == 1) {
         # Reached only when min_trust is Unverified or lower: unsigned still fails.
-        if (enforcement == ENFORCE_STRICT) {
-            _vresult_add_check_scratch(scratch, "policy", 0, "Unsigned artifacts not allowed");
-            vresult_set_passed(vr, 0);
-        } elif (enforcement == ENFORCE_PERMISSIVE) {
-            _vresult_add_check_scratch(scratch, "policy", 0, "Unsigned (permissive)");
-        } else {
-            _vresult_add_check_scratch(scratch, "policy", 0, "Unsigned (audit only)");
-        }
+        _sv_policy_fail(scratch, enforcement, "Unsigned artifacts not allowed",
+          "Unsigned (permissive)", "Unsigned (audit only)");
+    } elif (restrict_denied == 1) {
+        _sv_policy_fail(scratch, enforcement, "Signer not authorized for this path or artifact type",
+          "Signer not authorized (permissive)", "Signer not authorized (audit only)");
     } else {
         _vresult_add_check_scratch(scratch, "policy", 1, "Meets minimum trust level");
     }
 
     artifact_set_trust_level(scratch + _VSC_ARTIFACT, trust_level);
 
-    # NOTE: audit is intentionally NOT emitted here. The 3.2.0
-    # alloc-free contract requires zero allocator activity in the
-    # worker body. `audit_artifact_verified` allocates the event
-    # struct + `alog_record` may grow the audit log's vec — both
-    # would race against concurrent workers. Audit is emitted by
-    # the caller:
-    #   - `sv_verify_artifact` (wrapper) runs audit after `_into`
-    #     returns, on the same thread, no contention.
-    #   - `sv_verify_batch` runs audit on the main thread after
-    #     `thread_join`, serially walking the result slots.
+    # No audit event here: the wrappers record it once the outcome is final —
+    # `sv_verify_artifact` on its own thread after this returns, `sv_verify_batch` on the
+    # calling thread after the join, walking the result slots in order.
     return vr;
 }
 
@@ -674,33 +1149,30 @@ fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
 # Convenience: verify agent binary
 # ================================================================
 
-# Verifies the agent binary at `path` like sv_verify_artifact (ARTIFACT_AGENT_BINARY). If the
-# policy disallows unsigned artifacts and no "signature" check passed, appends a failed
-# "unsigned_agent" check and clears `passed` under every enforcement mode. The audit event
-# is recorded after that, with the final outcome. Returns the VerificationResult (caller
-# does not free).
-fn sv_verify_agent(sv, path): i64 {
-    var policy = load64(sv + 8);
-    var vr = _sv_verify_unaudited(sv, path, ARTIFACT_AGENT_BINARY);
-
-    # Additional check: unsigned agents
-    if (policy_allow_unsigned(policy) == 0) {
-        var checks = vresult_checks(vr);
-        var clen = vec_len(checks);
-        var has_sig = 0;
-        var i = 0;
-        while (i < clen) {
-            var tc = vec_get(checks, i);
-            if (streq(check_name(tc), "signature") == 1) {
-                if (check_passed(tc) == 1) { has_sig = 1; }
-            }
-            i = i + 1;
-        }
-        if (has_sig == 0) {
-            vresult_add_check(vr, trust_check_new("unsigned_agent", 0, "Unsigned agents not allowed"));
+# Verifies the agent binary at `path` like sv_verify_artifact_into (ARTIFACT_AGENT_BINARY) into
+# the caller's `scratch` (verify_scratch_new), allocating nothing and recording no audit event.
+# If the policy disallows unsigned artifacts and the signature did not verify, appends a failed
+# "unsigned_agent" check and clears `passed` under every enforcement mode. Returns the
+# VerificationResult, which lives in `scratch` (3.14.1).
+fn sv_verify_agent_into(sv, path, scratch): i64 {
+    var vr = sv_verify_artifact_into(sv, path, ARTIFACT_AGENT_BINARY, scratch);
+    if (scratch == 0) { return vr; }
+    if (policy_allow_unsigned(load64(sv + 8)) == 0) {
+        if (load64(scratch + _VSC_SIG_STATE) != 1) {
+            _vresult_add_check_scratch(scratch, "unsigned_agent", 0, "Unsigned agents not allowed");
             vresult_set_passed(vr, 0);
         }
     }
+    return vr;
+}
+
+# Verifies the agent binary at `path` like sv_verify_artifact (ARTIFACT_AGENT_BINARY). If the
+# policy disallows unsigned artifacts and no "signature" check passed, appends a failed
+# "unsigned_agent" check and clears `passed` under every enforcement mode. The audit event
+# is recorded after that, with the final outcome. Returns the VerificationResult; release it
+# with verify_result_free (3.14.1: the extra check is now a scratch slot, nothing on the heap).
+fn sv_verify_agent(sv, path): i64 {
+    var vr = sv_verify_agent_into(sv, path, verify_scratch_new());
     _sv_audit_verified(sv, path, ARTIFACT_AGENT_BINARY, vr);
     return vr;
 }
@@ -721,19 +1193,16 @@ fn sv_verify_agent(sv, path): i64 {
 # (argonaut/ark) enforce it themselves before calling in.
 # ================================================================
 
-# Verifies the package at `path` like sv_verify_artifact (ARTIFACT_PACKAGE); a non-zero
-# `expected_hash` hex C-string must also match the content hash (constant-time compare) or
-# `passed` is cleared. The audit event is recorded after the hash check, with the final
-# outcome. Returns the VerificationResult (caller does not free).
-fn sv_verify_package(sv, path, expected_hash): i64 {
-    var vr = _sv_verify_unaudited(sv, path, ARTIFACT_PACKAGE);
-    if (expected_hash == 0) {
-        _sv_audit_verified(sv, path, ARTIFACT_PACKAGE, vr);
-        return vr;
-    }
-
-    var artifact = vresult_artifact(vr);
-    var actual = artifact_content_hash(artifact);
+# Verifies the package at `path` like sv_verify_artifact_into (ARTIFACT_PACKAGE) into the
+# caller's `scratch` (verify_scratch_new), allocating nothing and recording no audit event; a
+# non-zero `expected_hash` hex C-string must also match the content hash (constant-time
+# compare) or a failed "expected_hash" check is added and `passed` is cleared. Returns the
+# VerificationResult, which lives in `scratch` (3.14.1).
+fn sv_verify_package_into(sv, path, expected_hash, scratch): i64 {
+    var vr = sv_verify_artifact_into(sv, path, ARTIFACT_PACKAGE, scratch);
+    if (scratch == 0) { return vr; }
+    if (expected_hash == 0) { return vr; }
+    var actual = artifact_content_hash(vresult_artifact(vr));
     var matches = 0;
     if (actual != 0) {
         if (ct_eq_bytes_lens(actual, strlen(actual), expected_hash, strlen(expected_hash)) == 1) {
@@ -741,13 +1210,37 @@ fn sv_verify_package(sv, path, expected_hash): i64 {
         }
     }
     if (matches == 1) {
-        vresult_add_check(vr, trust_check_new("expected_hash", 1, "Content hash matches expected"));
+        _vresult_add_check_scratch(scratch, "expected_hash", 1, "Content hash matches expected");
     } else {
-        vresult_add_check(vr, trust_check_new("expected_hash", 0, "Hash mismatch"));
+        _vresult_add_check_scratch(scratch, "expected_hash", 0, "Hash mismatch");
         vresult_set_passed(vr, 0);
     }
+    return vr;
+}
+
+# Verifies the package at `path` like sv_verify_artifact (ARTIFACT_PACKAGE); a non-zero
+# `expected_hash` hex C-string must also match the content hash (constant-time compare) or
+# `passed` is cleared. The audit event is recorded after the hash check, with the final
+# outcome. Returns the VerificationResult; release it with verify_result_free (3.14.1).
+fn sv_verify_package(sv, path, expected_hash): i64 {
+    var vr = sv_verify_package_into(sv, path, expected_hash, verify_scratch_new());
     _sv_audit_verified(sv, path, ARTIFACT_PACKAGE, vr);
     return vr;
+}
+
+# Releases the VerificationResult `vr` returned by sv_verify_artifact, sv_verify_agent or
+# sv_verify_package, with the VerifyScratch it lives in (3.14.1, VT-13: nothing could free
+# these, so a long-running verifier grew without bound). Returns 1 if it was freed, 0 if `vr`
+# is 0, the shared out-of-memory result, or one result of a parallel sv_verify_batch (free
+# those with sv_verify_batch_free). A vr from an sv_verify_*_into call lives in the caller's
+# verify_scratch_new block, which this frees. Audit events hold their own copies, so the log
+# stays valid; `vr`, its artifact and its checks must not be used afterwards.
+fn verify_result_free(vr): i64 {
+    if (vr == 0) { return 0; }
+    var s = vr - _VSC_VR;
+    if (load64(s + _VSC_OWNER) != _VSC_OWN_SELF) { return 0; }
+    fl_free(s);
+    return 1;
 }
 
 # ================================================================
@@ -755,21 +1248,23 @@ fn sv_verify_package(sv, path, expected_hash): i64 {
 # ================================================================
 
 # Adds RevocationEntry `entry` to the verifier's revocation list and, on success, records an
-# AUDIT_REVOCATION_ADDED event. Returns SIGIL_ERR_NONE, or SIGIL_ERR_INVALID_INPUT if the
-# entry has neither a key id nor a content hash. Stored trust levels are left unchanged.
+# AUDIT_REVOCATION_ADDED event, both under the verifier's lock. Returns SIGIL_ERR_NONE, or
+# SIGIL_ERR_INVALID_INPUT if the entry has neither a key id nor a content hash. Stored trust
+# levels are left unchanged. A revoked key also revokes every key it issued, on the verify path
+# and in the trust-store queries (3.14.1, VT-8).
 fn sv_add_revocation(sv, entry): i64 {
-    var rl = load64(sv + 16);
-    var result = rl_add(rl, entry);
+    _sv_lock(sv);
+    var result = rl_add(load64(sv + 16), entry);
+    _sv_unlock(sv);
     if (result == SIGIL_ERR_NONE) {
-        var ae = audit_revocation_added(rev_key_id(entry), rev_content_hash(entry), rev_reason(entry));
-        alog_record(load64(sv + 48), ae);
+        _sv_audit_record(sv, audit_revocation_added(rev_key_id(entry), rev_content_hash(entry),
+            rev_reason(entry)));
     }
     return result;
 }
 
-# Returns 1 if the non-zero `key_id` or `content_hash` is on the verifier's revocation list
-# (any revoked_after cutoff is ignored), else 0. Pass 0 to skip either lookup.
-fn sv_check_revocation(sv, key_id, content_hash): i64 {
+# Internal: sv_check_revocation's lookups; the caller holds the verifier's lock.
+fn _sv_check_revocation_locked(sv, key_id, content_hash): i64 {
     var rl = load64(sv + 16);
     if (key_id != 0) {
         if (rl_is_key_revoked(rl, key_id) == 1) { return 1; }
@@ -780,20 +1275,30 @@ fn sv_check_revocation(sv, key_id, content_hash): i64 {
     return 0;
 }
 
+# Returns 1 if the non-zero `key_id` or `content_hash` is on the verifier's revocation list
+# (any revoked_after cutoff is ignored), else 0. Pass 0 to skip either lookup. `key_id` is
+# looked up as itself, not through the keys that issued it.
+fn sv_check_revocation(sv, key_id, content_hash): i64 {
+    _sv_lock(sv);
+    var r = _sv_check_revocation_locked(sv, key_id, content_hash);
+    _sv_unlock(sv);
+    return r;
+}
+
 # Returns the number of entries on the verifier's revocation list.
 fn sv_revocation_count(sv): i64 {
-    return rl_len(load64(sv + 16));
+    _sv_lock(sv);
+    var n = rl_len(load64(sv + 16));
+    _sv_unlock(sv);
+    return n;
 }
 
 # ================================================================
 # Trust store queries
 # ================================================================
 
-# Returns TRUST_REVOKED if `content_hash` — or the trust-store artifact with it, or that
-# artifact's signer key — is revoked (stored Revoked or on the revocation list; any
-# revoked_after cutoff ignored, as on the verify path); else the artifact's stored TrustLevel,
-# or TRUST_UNVERIFIED if there is none. 3.13.1: the revocation list was not consulted.
-fn sv_trust_level_for(sv, content_hash): i64 {
+# Internal: sv_trust_level_for's lookups; the caller holds the verifier's lock.
+fn _sv_trust_level_for_locked(sv, content_hash): i64 {
     if (rl_is_artifact_revoked(load64(sv + 16), content_hash) == 1) { return TRUST_REVOKED; }
     var store = load64(sv + 32);
     var artifact = map_get(store, content_hash);
@@ -802,13 +1307,28 @@ fn sv_trust_level_for(sv, content_hash): i64 {
     return artifact_trust_level(artifact);
 }
 
+# Returns TRUST_REVOKED if `content_hash` — or the trust-store artifact with it, that artifact's
+# signer key, or (3.14.1) a key up that signer's issuance chain — is revoked (stored Revoked or
+# on the revocation list; any revoked_after cutoff ignored, as on the verify path); else the
+# artifact's stored TrustLevel, or TRUST_UNVERIFIED if there is none. 3.13.1: the revocation
+# list was not consulted.
+fn sv_trust_level_for(sv, content_hash): i64 {
+    _sv_lock(sv);
+    var tl = _sv_trust_level_for_locked(sv, content_hash);
+    _sv_unlock(sv);
+    return tl;
+}
+
 # Tallies the trust store into a new SigilStats block (sigil_stats_new): total artifacts,
-# those revoked (stored Revoked, or hash / signer key on the revocation list), and those at
-# Verified or above that are not revoked. 3.13.1: the revocation list was not consulted.
-# Returns the pointer.
+# those revoked (stored Revoked, or hash / signer key / a key up the signer's issuance chain on
+# the revocation list), and those at Verified or above that are not revoked. 3.13.1: the
+# revocation list was not consulted. Returns the pointer, or 0 if memory for it cannot be
+# allocated.
 fn sv_stats(sv): i64 {
-    var store = load64(sv + 32);
     var s = sigil_stats_new();
+    if (s == 0) { return 0; }
+    _sv_lock(sv);
+    var store = load64(sv + 32);
     var keys = map_keys(store);
     var total = vec_len(keys);
     store64(s, total);
@@ -825,6 +1345,7 @@ fn sv_stats(sv): i64 {
     }
     store64(s + 8, verified);
     store64(s + 16, revoked);
+    _sv_unlock(sv);
     return s;
 }
 
@@ -836,13 +1357,19 @@ fn sv_stats(sv): i64 {
 # revoked (stored Revoked, or hash / signer key on the revocation list), below_minimum,
 # pin_violations (signer not authorized by a matching KeyPin), unsigned (no signature while
 # the policy disallows it), else compliant. Uses stored trust levels (no signature re-check);
-# 3.13.1: revocation-list entries now count as revoked.
-# Returns the report; its vecs hold the live TrustedArtifact pointers.
+# 3.13.1: revocation-list entries now count as revoked. 3.14.1: a key up the signer's issuance
+# chain on the revocation list counts too, and while the policy is not policy_is_enforceable
+# every artifact that is not revoked is below_minimum.
+# Returns the report, or 0 if memory for it cannot be allocated; its vecs hold the live
+# TrustedArtifact pointers.
 fn sv_compliance_report(sv): i64 {
     var cr = compliance_report_new();
+    if (cr == 0) { return 0; }
+    _sv_lock(sv);
     var store = load64(sv + 32);
     var policy = load64(sv + 8);
     var min_trust = policy_min_trust(policy);
+    var enforceable = policy_is_enforceable(policy);
     var keys = map_keys(store);
     var total = vec_len(keys);
     store64(cr, total);
@@ -855,9 +1382,11 @@ fn sv_compliance_report(sv): i64 {
         var tl = artifact_trust_level(artifact);
         var path = artifact_path(artifact);
 
+        var meets = trust_level_ge(tl, min_trust);
+        if (enforceable == 0) { meets = 0; }
         if (_sv_artifact_revoked(sv, artifact) == 1) {
             vec_push(load64(cr + 40), artifact);
-        } elif (trust_level_ge(tl, min_trust) == 0) {
+        } elif (meets == 0) {
             vec_push(load64(cr + 24), artifact);
         } else {
             # Check key pin
@@ -881,6 +1410,7 @@ fn sv_compliance_report(sv): i64 {
         i = i + 1;
     }
     store64(cr + 8, compliant);
+    _sv_unlock(sv);
     return cr;
 }
 
@@ -894,8 +1424,10 @@ fn sv_compliance_report(sv): i64 {
 # change was invisible to a subsequent diff. Snapshotting a level
 # plus path byvalue gives a real before/after view.
 
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn _snap_entry_new(trust_level, path): i64 {
     var se = fl_alloc(16);
+    if (se == 0) { return 0; }
     store64(se, trust_level);
     store64(se + 8, path);
     return se;
@@ -906,10 +1438,12 @@ fn snap_entry_trust_level(se): i64 { return load64(se); }
 # Returns the path C-string captured in snapshot entry `se`.
 fn snap_entry_path(se): i64 { return load64(se + 8); }
 
-# Snapshots the trust store into a new hashmap: content hash -> 16-byte entry holding the
-# artifact's trust level and path at this moment (read with snap_entry_*). Returns the map,
-# for a later sv_diff_trust_store.
+# Snapshots the trust store, under the verifier's lock, into a new hashmap: content hash ->
+# 16-byte entry holding the artifact's trust level and path at this moment (read with
+# snap_entry_*). Returns the map, for a later sv_diff_trust_store, or 0 if memory for an entry
+# cannot be allocated (3.14.1).
 fn sv_snapshot_trust_store(sv): i64 {
+    _sv_lock(sv);
     var store = load64(sv + 32);
     var keys = map_keys(store);
     var snap = map_new();
@@ -918,12 +1452,15 @@ fn sv_snapshot_trust_store(sv): i64 {
     while (i < klen) {
         var chash = vec_get(keys, i);
         var artifact = map_get(store, chash);
-        map_set(snap, chash, _snap_entry_new(
-            artifact_trust_level(artifact),
-            artifact_path(artifact)
-            ));
+        var se = _snap_entry_new(artifact_trust_level(artifact), artifact_path(artifact));
+        if (se == 0) {
+            _sv_unlock(sv);
+            return 0;                         # never a partial snapshot
+        }
+        map_set(snap, chash, se);
         i = i + 1;
     }
+    _sv_unlock(sv);
     return snap;
 }
 
@@ -942,8 +1479,10 @@ fn sv_snapshot_trust_store(sv): i64 {
 # Allocates a 32-byte ArtifactChange (fl_alloc) recording `content_hash`, `path` and trust
 # levels `old_tl` -> `new_tl`; -1 for old_tl marks an added artifact, -1 for new_tl a removed
 # one. Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn artifact_change_new(content_hash, path, old_tl, new_tl): i64 {
     var ac = fl_alloc(32);
+    if (ac == 0) { return 0; }
     store64(ac, content_hash);
     store64(ac + 8, path);
     store64(ac + 16, old_tl);
@@ -964,11 +1503,16 @@ fn ac_new_trust_level(ac): i64 { return load64(ac + 24); }
 # BREAKING vs 2.4.x: vecs previously held raw TrustedArtifact pointers;
 # they now hold ArtifactChange records so callers can see both sides
 # of a trust-level transition, not just the current side.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn trust_store_diff_new(): i64 {
     var d = fl_alloc(24);
+    if (d == 0) { return 0; }
     store64(d, vec_new());     # added   (ArtifactChange where old_tl = -1)
     store64(d + 8, vec_new()); # removed (ArtifactChange where new_tl = -1)
     store64(d + 16, vec_new()); # changed (both sides set, old != new)
+    if (load64(d) == 0) { return 0; }
+    if (load64(d + 8) == 0) { return 0; }
+    if (load64(d + 16) == 0) { return 0; }
     return d;
 }
 
@@ -979,20 +1523,23 @@ fn tsdiff_removed(d): i64 { return load64(d + 8); }
 # Returns the vec of ArtifactChange records for artifacts whose trust level changed.
 fn tsdiff_changed(d): i64 { return load64(d + 16); }
 # Returns 1 if diff `d` has no added, removed or changed records, else 0.
-fn tsdiff_is_empty(d): i64 {
+fn tsdiff_is_empty(d): bool {
     if (vec_len(load64(d)) == 0) {
         if (vec_len(load64(d + 8)) == 0) {
-            if (vec_len(load64(d + 16)) == 0) { return 1; }
+            if (vec_len(load64(d + 16)) == 0) { return true; }
         }
     }
-    return 0;
+    return false;
 }
 
-# Diffs the live trust store against `old_snap` (from sv_snapshot_trust_store) into a new
-# TrustStoreDiff: added (hash absent from the snapshot), removed (hash no longer stored) and
-# changed (trust level differs; a path change alone is not reported). Returns the pointer.
+# Diffs the live trust store against `old_snap` (from sv_snapshot_trust_store), under the
+# verifier's lock, into a new TrustStoreDiff: added (hash absent from the snapshot), removed
+# (hash no longer stored) and changed (trust level differs; a path change alone is not
+# reported). Returns the pointer, or 0 if memory for the diff cannot be allocated (3.14.1).
 fn sv_diff_trust_store(sv, old_snap): i64 {
     var diff = trust_store_diff_new();
+    if (diff == 0) { return 0; }
+    _sv_lock(sv);
     var store = load64(sv + 32);
     var current_keys = map_keys(store);
     var old_keys = map_keys(old_snap);
@@ -1011,6 +1558,7 @@ fn sv_diff_trust_store(sv, old_snap): i64 {
               0 - 1,
               artifact_trust_level(new_art)
               );
+            if (ac == 0) { _sv_unlock(sv); return 0; }    # never a partial diff
             vec_push(load64(diff), ac);
         } else {
             var old_tl = snap_entry_trust_level(old_snap_entry);
@@ -1022,6 +1570,7 @@ fn sv_diff_trust_store(sv, old_snap): i64 {
                   old_tl,
                   new_tl
                   );
+                if (ac == 0) { _sv_unlock(sv); return 0; }    # never a partial diff
                 vec_push(load64(diff + 16), ac);
             }
         }
@@ -1041,10 +1590,12 @@ fn sv_diff_trust_store(sv, old_snap): i64 {
               snap_entry_trust_level(old_snap_entry),
               0 - 1
               );
+            if (ac == 0) { _sv_unlock(sv); return 0; }    # never a partial diff
             vec_push(load64(diff + 8), ac);
         }
         i = i + 1;
     }
+    _sv_unlock(sv);
     return diff;
 }
 
@@ -1075,22 +1626,24 @@ fn sv_diff_trust_store(sv, old_snap): i64 {
 #     allow_unsigned = 0 (fail closed).
 #
 # `_rj_parse_string` is reused from policy.cyr — same compilation
-# unit, handles the same escape set (\" \\ \n \r \t \b \f \u00XX)
-# as json_write_escaped in trust.cyr.
+# unit: strict RFC 8259 escapes, \u decoded to UTF-8; a malformed or
+# unclosed string yields rj+0 = 0.
 # ================================================================
 
 # Loads the JSON array at `path` (sv_save_trust_store's format; see the block above) into
 # the trust store, adding or replacing entries by hash with the saved trust level as-is,
 # SystemCore included, plus the saved signature and signer when present. Incomplete or
-# malformed records are skipped. Returns the number of artifacts loaded (0 on IO failure
+# malformed records are skipped. The file is read through one descriptor checked first
+# (_sv_open_store: on Linux a regular file, not a symlink, owned by root or the effective
+# user, writable by neither group nor others), and each entry is installed under the
+# verifier's lock. Returns the number of artifacts loaded (0 on IO failure, a refused file,
 # or an empty file).
 fn sv_load_trust_store(sv, path): i64 {
-    if (_sv_store_file_safe(path) == 0) { return 0; }
     var rjb[32];
     memset(&rjb, 0, 32);
     var rj = &rjb;
     var n = 0;
-    var buf = _rj_read_file(path, &n);
+    var buf = _sv_read_store_file(path, &n);
     if (buf == 0) { return 0; }
     if (n <= 0) { fl_free(buf); return 0; }
     var store = load64(sv + 32);
@@ -1114,6 +1667,7 @@ fn sv_load_trust_store(sv, path): i64 {
         var sighex = 0;
         var signer = 0;
         var closed = 0;
+        var bad_str = 0;
 
         while (pos < n) {
             var c = load8(buf + pos) & 0xFF;
@@ -1140,6 +1694,7 @@ fn sv_load_trust_store(sv, path): i64 {
                 if (vc == 34) {
                     pos = _rj_parse_string(rj, buf, pos, n);
                     var v = load64(rj);
+                    if (v == 0) { bad_str = 1; }   # a malformed string: never half a record
                     if (streq(k, "hash") == 1) { hash = v; }
                     elif (streq(k, "path") == 1) { apath = v; }
                     elif (streq(k, "sig") == 1) { sighex = v; }
@@ -1167,9 +1722,12 @@ fn sv_load_trust_store(sv, path): i64 {
             }
         }
 
-        # Install only a complete record: closed, with a hash AND a path, and a well-formed
-        # signature when one is given.
+        # Install only a complete record: closed, with a hash AND a path, every string member
+        # well formed, and a well-formed signature when one is given. A malformed "sig" string
+        # parses to 0, which read as "unsigned" and would keep the record's trust level
+        # (3.14.1, with policy.cyr's strict string parser).
         var ok = closed;
+        if (bad_str == 1) { ok = 0; }
         if (hash == 0) { ok = 0; }
         elif (strlen(hash) == 0) { ok = 0; }
         if (apath == 0) { ok = 0; }
@@ -1180,16 +1738,20 @@ fn sv_load_trust_store(sv, path): i64 {
                 if (strlen(sighex) != 128) { ok = 0; }
                 else {
                     sig = alloc(64);
-                    if (hex_decode_into(sighex, 128, sig) == 0) { ok = 0; }
+                    if (sig == 0) { ok = 0; }
+                    elif (hex_decode_into(sighex, 128, sig) == 0) { ok = 0; }
                 }
             }
         }
-        if (ok == 1) {
-            var art = trusted_artifact_new(apath, atype, hash);
+        var art = 0;
+        if (ok == 1) { art = trusted_artifact_new(apath, atype, hash); }
+        if (art != 0) {
             artifact_set_trust_level(art, trust);
             if (sig != 0) { artifact_set_signature(art, sig); }
             if (signer != 0) { artifact_set_signer(art, signer); }
+            _sv_lock(sv);
             map_set(store, hash, art);
+            _sv_unlock(sv);
             loaded = loaded + 1;
         }
 
@@ -1208,20 +1770,107 @@ fn sv_load_trust_store(sv, path): i64 {
     return loaded;
 }
 
-# Internal: 0 if the trust-store file at `path` is writable by group or others, else 1. The
-# store is not signed, so whoever can write it sets every artifact's stored trust level
-# (SystemCore included); sv_load_trust_store refuses such a file (3.13.1), as ssh refuses a
-# group- or world-writable key. A path that cannot be stat'd is left to the read that
-# follows. Windows and agnos have no POSIX mode here, so the check is skipped there.
-fn _sv_store_file_safe(path): i64 {
+# Internal: opens the trust-store file at `path` for reading after checking it, and returns the
+# descriptor, or -1 if it cannot be opened or is refused (3.14.1, VT-11). The store is not
+# signed, so whoever can write it sets every artifact's stored trust level (SystemCore
+# included). On Linux and macOS it is opened once — O_NOFOLLOW (a symlink is refused),
+# O_NONBLOCK (a FIFO cannot block the open), O_CLOEXEC — and that descriptor's fstat must show
+# a regular file, owned by root or the effective user, writable by neither group nor others;
+# the same descriptor is then read, so the file checked is the file read. Until 3.14.1 a path
+# stat (following symlinks, mode bits only) was followed by a second open of the path, and a
+# stat failure, another user's 0644 file, a symlink or a FIFO (which hung the load) all got
+# through. Windows and agnos have no POSIX mode or owner, so the file is taken as opened.
+fn _sv_open_store(path): i64 {
+    if (path == 0) { return 0 - 1; }
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_AGNOS
-    var st[144];
-    if (xstat(path, &st) != 0) { return 1; }
-    if ((load32(&st + STAT_MODE) & 0x12) != 0) { return 0; }   # S_IWGRP | S_IWOTH
+    var fd = file_open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0);
+    if (fd < 0) { return 0 - 1; }
+    var st[256];
+    memset(&st, 0, 256);
+    if (sys_fstat(fd, &st) != 0) {
+        file_close(fd);
+        return 0 - 1;
+    }
+    var mode = load32(&st + STAT_MODE);
+    var refuse = 0;
+    if ((mode & 0xF000) != 0x8000) { refuse = 1; }   # not S_IFREG
+    if ((mode & 0x12) != 0) { refuse = 1; }          # S_IWGRP | S_IWOTH
+    var uid = load32(&st + STAT_UID);
+    if (uid != 0) {
+        if (uid != sys_geteuid()) { refuse = 1; }
+    }
+    if (refuse == 1) {
+        file_close(fd);
+        return 0 - 1;
+    }
+    return fd;
     #endif
     #endif
-    return 1;
+    # Windows and agnos: no POSIX mode or owner to check.
+    #ifdef CYRIUS_TARGET_WIN
+    var wfd = file_open(path, O_RDONLY, 0);
+    if (wfd < 0) { return 0 - 1; }
+    return wfd;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    var afd = file_open(path, O_RDONLY, 0);
+    if (afd < 0) { return 0 - 1; }
+    return afd;
+    #endif
+}
+
+# Internal: reads the trust-store file at `path` whole through _sv_open_store's descriptor, up
+# to RJ_MAX_FILE_BYTES (larger is refused, never truncated), into a NUL-terminated fl_alloc
+# buffer the caller fl_frees, with its length in `*out_len`. Returns the buffer, or 0.
+fn _sv_read_store_file(path, out_len): i64 {
+    store64(out_len, 0);
+    var fd = _sv_open_store(path);
+    if (fd < 0) { return 0; }
+    var cap = 4096;
+    var buf = fl_alloc(cap + 1);
+    if (buf == 0) {
+        file_close(fd);
+        return 0;
+    }
+    var total = 0;
+    while (1 == 1) {
+        if (total == cap) {
+            if (cap > RJ_MAX_FILE_BYTES) {
+                fl_free(buf);
+                file_close(fd);
+                return 0;
+            }
+            var ncap = cap + cap;
+            if (ncap > RJ_MAX_FILE_BYTES) { ncap = RJ_MAX_FILE_BYTES + 1; }
+            var nb = fl_alloc(ncap + 1);
+            if (nb == 0) {
+                fl_free(buf);
+                file_close(fd);
+                return 0;
+            }
+            memcpy(nb, buf, total);
+            fl_free(buf);
+            buf = nb;
+            cap = ncap;
+        }
+        var n = file_read(fd, buf + total, cap - total);
+        if (n < 0) {
+            fl_free(buf);
+            file_close(fd);
+            return 0;
+        }
+        if (n == 0) { break; }
+        total = total + n;
+    }
+    file_close(fd);
+    if (total > RJ_MAX_FILE_BYTES) {
+        fl_free(buf);
+        return 0;
+    }
+    store8(buf + total, 0);
+    store64(out_len, total);
+    return buf;
 }
 
 # Writes the trust store to `path` as a JSON array of {hash, path, type, trust} objects,
@@ -1229,8 +1878,10 @@ fn _sv_store_file_safe(path): i64 {
 # artifact. A NULL path is written as "". The file is built in memory and replaced atomically
 # (file_write_atomic: an existing file keeps its mode; a failed write leaves it intact).
 # Returns SIGIL_ERR_NONE, or SIGIL_ERR_IO if the write fails (3.13.1: individual write
-# results were ignored and success returned).
+# results were ignored and success returned). The store is read under the verifier's lock; the
+# file is written after it is released.
 fn sv_save_trust_store(sv, path): i64 {
+    _sv_lock(sv);
     var store = load64(sv + 32);
     var keys = map_keys(store);
     var klen = vec_len(keys);
@@ -1275,6 +1926,7 @@ fn sv_save_trust_store(sv, path): i64 {
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]");
+    _sv_unlock(sv);
     if (file_write_atomic(path, load64(sb), load64(sb + 8)) != 0) { return SIGIL_ERR_IO; }
     return SIGIL_ERR_NONE;
 }
@@ -1282,59 +1934,42 @@ fn sv_save_trust_store(sv, path): i64 {
 # ================================================================
 # Batch verification
 # ================================================================
-# `sv_verify_batch` fans out across `_SIGIL_BATCH_WORKERS` threads
-# at `count >= _SIGIL_BATCH_PARALLEL_THRESHOLD`; below the
-# threshold it runs serial inline. The 5.5.x-era
-# `-D SIGIL_BATCH_PARALLEL` cmdline gate was dropped in 3.0 once
-# cyrius 5.5.37 raised the fixup-table cap (quirk #5) — the
-# parallel path is now the default and the test +bench files
-# (`tests/tcyr/batch_parallel.tcyr`, `tests/bcyr/batch_parallel.bcyr`)
-# exercise it without a build flag.
+# `sv_verify_batch` fans out across `_SIGIL_BATCH_WORKERS` threads at
+# `count >= _SIGIL_BATCH_PARALLEL_THRESHOLD` (up to `_SIGIL_BATCH_POOL_MAX`
+# artifacts); smaller batches, larger ones, and any batch whose memory
+# cannot be allocated run serially. `tests/tcyr/batch_parallel.tcyr` and
+# `tests/bcyr/batch_parallel.bcyr` exercise it; no build flag is needed.
 #
-# Threading safety contract (mutex-free since 3.6):
-# - 3.0 serialised the whole `sv_verify_artifact` call inside a
-#   batch mutex because the call chain hit `alloc` / `vec_push` /
-#   `fl_alloc` / `vec_new`, none of which are thread-safe under
-#   cyrius (CLAUDE.md quirk #7). The mutex covered the dominant
-#   `ed25519_verify` + `sha256_transform` work, so the parallel
-#   path gave throughput parity with serial — no real speedup.
-# - 3.2.0 lifted all per-artifact allocs out of the worker:
-#   `sv_verify_artifact_into(sv, path, type, scratch)` runs
-#   alloc-free against a pre-allocated `VerifyScratch` pool.
-#   Workers do not touch `alloc` / `fl_alloc` / `vec_new` /
-#   `vec_grow`. The batch mutex still wrapped each artifact
-#   because the crypto modules used module-global working state.
-# - 3.3 confirmed (`tests/tcyr/var_array_semantics.tcyr`, cyrius
-#   parse_fn.cyr) that **`var X[N]` inside a function is a static
-#   function-scope global**, NOT a stack-local (CLAUDE.md quirk
-#   #1) — so the crypto primitives' transient working arrays are
-#   shared across threads. That was the sole remaining reason for
-#   the mutex, which remained in place until there was a way to give
-#   each worker its own working state. (Superseded: since cyrius
-#   6.3.15 an array local inside the 122,880-byte frame budget IS a
-#   per-call stack local — CLAUDE.md quirk #1 as revised at 3.12.3.
-#   3.14.0 retired the banking below.)
-# - 3.6 drops the mutex. cyrius 6.0.52 shipped thread-local storage
-#   (lib/thread_local.cyr); src/crypto_scratch.cyr uses it to give
-#   each worker a private *bank* (lane) of every racing crypto
-#   array (sha256/sha512 schedules, the SHA-NI block scratch, and
-#   the Ed25519 field/group/verify temporaries). Each worker calls
-#   `crypto_bank_set` once at entry; the primitives slice their
-#   working buffers by `cbank()`. ge_identity was also made
-#   alloc-free (it called u256_from → alloc). With disjoint banks
-#   and no worker-side alloc, the inner verify is data-race-free
-#   and runs fully parallel. See src/crypto_scratch.cyr.
-# - `map_get` on the trust store is the only worker-side access
-#   to a shared container. Safe under the documented contract
-#   that no thread calls `map_set` on the trust store during a
-#   batch — open-addressing reads are stable on unmutated
-#   storage. The integration test populates the store before
-#   fan-out and never mutates during; downstream callers must
-#   do the same.
-# - Audit emission lifts to the main thread post-join.
+# Threading model (3.14.1):
+# - The crypto keeps every working buffer on the stack of the call
+#   (ADR 0010, 3.14.0): no lane, pool or pin, nothing to serialise.
+# - Each artifact is verified into its own VerifyScratch, all of them
+#   allocated as one pool on the calling thread before the spawn, so a
+#   worker allocates nothing and every vr stays put for the batch's
+#   lifetime. The allocators are thread-safe (cyrius 6.0.64 bump, 6.5.19
+#   freelist): this is for throughput, not safety.
+# - The verifier-owned state (trust store, revocation list, key pins,
+#   audit log) is read and written under the verifier's lock (VT-5), so
+#   sv_add_revocation, sv_register_*, sv_add_key_pin and the rest may run
+#   while a batch does. The caller's keyring and policy are read without
+#   it: do not change them while any verify runs.
+# - Audit events are recorded on the calling thread after the join.
+# - A worker thread that cannot be started runs its range on the calling
+#   thread instead (VT-4).
+#
+# History: 3.0 serialised each artifact under a batch mutex; 3.2.0 moved
+# the per-artifact allocations into the VerifyScratch; 3.6 dropped the
+# mutex by giving each worker a crypto lane (`crypto_bank_set`, sliced by
+# `cbank()`); 3.13.14 replaced the pinned lanes with a pool; 3.14.0
+# retired lanes altogether, once array locals were known to be per-call
+# stack storage (cyrius 6.3.15, CLAUDE.md quirk #1 as revised at 3.12.3).
 
-var _SIGIL_BATCH_PARALLEL_THRESHOLD = 4;
-var _SIGIL_BATCH_WORKERS = 4;
+const _SIGIL_BATCH_PARALLEL_THRESHOLD = 4;
+const _SIGIL_BATCH_WORKERS = 4;
+# The largest batch verified in parallel; a larger one runs serially (3.14.1, VT-12: the pool,
+# count * VerifyScratch bytes, was unbounded and its size could overflow). 0 = ALLOC_MAX /
+# _VSC_SIZE (about 2.5 million artifacts).
+var _SIGIL_BATCH_POOL_MAX = 0;
 
 # Worker entry (3.2.0 alloc-free). arg is a 48-byte packed record:
 #   +0   sv
@@ -1350,10 +1985,9 @@ fn _batch_worker(arg): i64 {
     var end = load64(arg + 24);
     var slots = load64(arg + 32);
     var scratch_base = load64(arg + 40);
-    # No lane pin (3.13.14): a lane-scoped call takes a lane from the pool for
-    # as long as it runs (src/crypto_scratch.cyr), and the function-scope
-    # banked arrays are per-call stack storage. Through 3.13.13 each worker
-    # pinned lane 1..workers for life with crypto_bank_set.
+    # Nothing to set up per thread: since 3.14.0 every crypto working buffer is per-call stack
+    # storage (ADR 0010). Through 3.13.13 each worker pinned a crypto lane for life with
+    # crypto_bank_set, and 3.13.14 took one from a pool per call.
     var i = start;
     while (i < end) {
         var path = load64(artifacts + i * 16);
@@ -1372,124 +2006,208 @@ fn _batch_worker(arg): i64 {
     return 0;
 }
 
-# Verifies `count` artifacts from `artifacts`, a packed array of 16-byte {path, type}
-# records. At count >= _SIGIL_BATCH_PARALLEL_THRESHOLD it fans out across up to
-# _SIGIL_BATCH_WORKERS threads (one pre-allocated VerifyScratch per artifact); smaller
-# batches run serially through sv_verify_artifact. Returns a new vec of VerificationResult
-# pointers in input order and records one audit event per artifact on the calling thread.
-# The trust store must not be mutated while a batch runs.
-fn sv_verify_batch(sv, artifacts, count): i64 {
-    if (count >= _SIGIL_BATCH_PARALLEL_THRESHOLD) {
-        # Pre-warm crypto module init on the main thread so the lazy
-        # `_*_inited` guards don't race across workers, and any
-        # init-time `alloc` (curve constants, K-tables, the fixed-base
-        # comb) happens single-threaded (CLAUDE.md quirk #7:
-        # alloc/fl_alloc are not thread-safe). Each guard short-
-        # circuits after first call.
-        ed25519_init();
-        sha256_global_init();
-        sha512_global_init();
-        # Warm the SHA-NI CPUID probe + self-test so the cache and
-        # the K-table allocation happen on the main thread.
-        sha_ni_available();
-        # Install the main thread's TLS block (src/crypto_scratch.cyr).
-        # Since 3.14.0 no verify path reads it — every working buffer is
-        # per-call stack storage — so this only saves the slow path a
-        # later handle-less Poly1305 stream on this thread would take.
-        # Workers get their own block via CLONE_SETTLS.
-        crypto_tls_main_init();
-        var workers = _SIGIL_BATCH_WORKERS;
-        if (count < workers) { workers = count; }
+# Internal: starts one batch worker over the 48-byte record `a`. Returns the thread handle, or 0
+# if no thread was started (thread_create refused — RLIMIT_NPROC, a cgroup pids.max, memory —
+# or, always, on cx; or a test hook refused it).
+fn _sv_batch_spawn(a): i64 {
+    #ifdef SIGIL_TEST_HOOKS
+    if (_sv_test_spawn_refuse > 0) {
+        _sv_test_spawn_refuse = _sv_test_spawn_refuse - 1;
+        return 0;
+    }
+    #endif
+    return thread_create(&_batch_worker, a);
+}
 
-        # Pre-allocate everything on main thread before spawn —
-        # stdlib `alloc` / `fl_alloc` is not thread-safe (CLAUDE.md
-        # quirk #7). The scratch_pool is `count * _VSC_SIZE` bytes
-        # (one scratch per artifact, not per worker, so each vr
-        # ptr stays stable for the whole batch). For count=64 →
-        # 48 KB; count=1024 → 768 KB. Memory cost vs. the 3.0
-        # heap-allocated path is comparable — same per-artifact
-        # struct surface, just in one contiguous block.
-        var slots = alloc(count * 8);
-        var args = alloc(workers * 48);   # 6 slots
-        var ts = alloc(workers * 8);
-        var scratch_pool = alloc(count * _VSC_SIZE);
-        var pi = 0;
-        while (pi < count) {
-            # Wire each scratch's inline vec_hdr to its inline
-            # vec_data. Per-call `_verify_scratch_reset` only zeros
-            # len / check_idx; this one-time wire-up happens here
-            # before spawn so workers never touch shared init code.
-            var s = scratch_pool + pi * _VSC_SIZE;
-            store64(s + _VSC_VEC_HDR + 0, s + _VSC_VEC_DATA);
-            store64(s + _VSC_VEC_HDR + 8, 0);
-            store64(s + _VSC_VEC_HDR + 16, 16);
-            pi = pi + 1;
-        }
+# Internal: the batch pool, `n` bytes of fl_alloc memory (0 if refused).
+fn _sv_pool_alloc(n): i64 {
+    #ifdef SIGIL_TEST_HOOKS
+    if (_sv_test_pool_refuse > 0) {
+        _sv_test_pool_refuse = _sv_test_pool_refuse - 1;
+        return 0;
+    }
+    #endif
+    return fl_alloc(n);
+}
 
-        var per = count / workers;
-        if ((count % workers) != 0) { per = per + 1; }
+# Internal: an empty result vec with room for `n` (at least 1) results whose header and storage
+# are both fl_alloc'd, so sv_verify_batch_free can release them. The header carries a fourth
+# word, the storage it was made with, so storage a caller's vec_push moved (to the bump heap)
+# is told apart and left alone. Returns 0 if memory is refused.
+fn _sv_results_new(n): i64 {
+    var cap = n;
+    if (cap < 1) { cap = 1; }
+    var v = fl_alloc(32);
+    if (v == 0) { return 0; }
+    var data = fl_alloc(cap * 8);
+    if (data == 0) {
+        fl_free(v);
+        return 0;
+    }
+    store64(v, data);
+    store64(v + 8, 0);
+    store64(v + 16, cap);
+    store64(v + 24, data);
+    return v;
+}
 
-        var wi = 0;
-        while (wi < workers) {
-            var pstart = wi * per;
-            var pend = pstart + per;
-            if (pend > count) { pend = count; }
-            var a = args + wi * 48;
-            store64(a, sv);
-            store64(a + 8, artifacts);
-            store64(a + 16, pstart);
-            store64(a + 24, pend);
-            store64(a + 32, slots);
-            store64(a + 40, scratch_pool);
-            store64(ts + wi * 8, thread_create(&_batch_worker, a));
-            wi = wi + 1;
-        }
+# Internal: the parallel half of sv_verify_batch. Verifies `count` artifacts across up to
+# _SIGIL_BATCH_WORKERS threads, records one audit event per artifact on the calling thread, and
+# pushes the results onto `results` in input order. Returns 1, or 0 — with nothing verified,
+# recorded or pushed — if its memory cannot be allocated (3.14.1, VT-12: the four allocations
+# were unchecked and stored through 0).
+fn _sv_batch_parallel(sv, artifacts, count, results): i64 {
+    # Warm the lazily built tables on the calling thread first. Their initialisation is
+    # race-free from any thread (_sigil_once_*, 3.13.6), so this is for latency: the workers
+    # start with the tables built instead of waiting on the first one to build them.
+    ed25519_init();
+    sha256_global_init();
+    sha512_global_init();
+    sha_ni_available();
+    # Install the calling thread's TLS block (src/crypto_scratch.cyr). Since 3.14.0 no verify
+    # path reads it — every working buffer is per-call stack storage — so this only saves the
+    # slow path a later handle-less Poly1305 stream on this thread would take. Workers get
+    # their own block via CLONE_SETTLS.
+    crypto_tls_main_init();
+    var workers = _SIGIL_BATCH_WORKERS;
+    if (workers < 1) { workers = 1; }
+    if (count < workers) { workers = count; }
 
-        wi = 0;
-        while (wi < workers) {
-            thread_join(load64(ts + wi * 8));
-            wi = wi + 1;
-        }
-
-        # Emit audit records serially on the main thread now that
-        # all workers have completed. The audit log's allocations
-        # never race because we're back to a single-threaded
-        # context. Matches the `sv_verify_artifact` wrapper's
-        # audit-after-verify shape.
-        var ai = 0;
-        while (ai < count) {
-            var avr = load64(slots + ai * 8);
-            var apath = load64(artifacts + ai * 16);
-            var aatype = load64(artifacts + ai * 16 + 8);
-            var aart = vresult_artifact(avr);
-            var ae_b = audit_artifact_verified(apath, aatype,
-              artifact_trust_level(aart),
-              vresult_passed(avr),
-              artifact_content_hash(aart));
-            alog_record(load64(sv + 48), ae_b);
-            ai = ai + 1;
-        }
-
-        var presults = vec_new();
-        var pri = 0;
-        while (pri < count) {
-            vec_push(presults, load64(slots + pri * 8));
-            pri = pri + 1;
-        }
-        return presults;
+    # Everything the workers touch is allocated here, before the spawn, so they allocate
+    # nothing. The pool is `count * _VSC_SIZE` bytes (one scratch per artifact, not per worker,
+    # so each vr stays put for the whole batch): count=64 -> 52 KiB, count=1024 -> 832 KiB. All
+    # of it is fl_alloc memory (3.14.1, VT-13: the pool was bump memory nothing could free);
+    # the pool goes with the results to sv_verify_batch_free, the rest is freed below.
+    var slots = fl_alloc(count * 8);
+    var args = fl_alloc(workers * 48);   # 6 slots
+    var ts = fl_alloc(workers * 8);
+    var pool = _sv_pool_alloc(count * _VSC_SIZE);
+    var have = 1;
+    if (slots == 0) { have = 0; }
+    if (args == 0) { have = 0; }
+    if (ts == 0) { have = 0; }
+    if (pool == 0) { have = 0; }
+    if (have == 0) {
+        fl_free(slots);
+        fl_free(args);
+        fl_free(ts);
+        fl_free(pool);
+        return 0;
+    }
+    var pi = 0;
+    while (pi < count) {
+        _vsc_wire(pool + pi * _VSC_SIZE, _VSC_OWN_POOL, pool);
+        pi = pi + 1;
     }
 
-    # Serial path — taken when `count < _SIGIL_BATCH_PARALLEL_THRESHOLD`.
-    var results = vec_new();
+    var per = count / workers;
+    if ((count % workers) != 0) { per = per + 1; }
+
+    var wi = 0;
+    while (wi < workers) {
+        var pstart = wi * per;
+        var pend = pstart + per;
+        if (pend > count) { pend = count; }
+        var a = args + wi * 48;
+        store64(a, sv);
+        store64(a + 8, artifacts);
+        store64(a + 16, pstart);
+        store64(a + 24, pend);
+        store64(a + 32, slots);
+        store64(a + 40, pool);
+        var th = _sv_batch_spawn(a);
+        if (th == 0) {
+            # No thread (pids / memory limits; always on cx): verify this range here instead.
+            # 3.14.1 (VT-4): the range was left unverified, its slots stayed 0, and the audit
+            # loop below dereferenced address 0 — the trust daemon crashed under a pids limit.
+            _batch_worker(a);
+        }
+        store64(ts + wi * 8, th);
+        wi = wi + 1;
+    }
+
+    wi = 0;
+    while (wi < workers) {
+        var tj = load64(ts + wi * 8);
+        if (tj != 0) { thread_join(tj); }
+        wi = wi + 1;
+    }
+
+    # Every slot is filled now. Record the audit events serially on the calling thread, in
+    # input order, then hand the results over.
+    var ai = 0;
+    while (ai < count) {
+        var avr = load64(slots + ai * 8);
+        _sv_audit_verified(sv, load64(artifacts + ai * 16), load64(artifacts + ai * 16 + 8), avr);
+        vec_push(results, avr);
+        ai = ai + 1;
+    }
+    fl_free(slots);
+    fl_free(args);
+    fl_free(ts);
+    return 1;
+}
+
+# Verifies `count` artifacts from `artifacts`, a packed array of 16-byte {path, type}
+# records. At count >= _SIGIL_BATCH_PARALLEL_THRESHOLD (and up to _SIGIL_BATCH_POOL_MAX) it fans
+# out across up to _SIGIL_BATCH_WORKERS threads, one pre-allocated VerifyScratch per artifact;
+# smaller and larger batches, and one whose memory cannot be allocated, run serially through
+# sv_verify_artifact. A worker thread that cannot be started runs its share on the calling
+# thread. Returns a new vec of VerificationResult pointers in input order — release it with
+# sv_verify_batch_free — or 0 if memory for the vec cannot be allocated; records one audit event
+# per artifact on the calling thread. A negative count is 0. The caller's keyring and policy
+# must not change while a batch runs; the verifier's own state may (it is locked).
+fn sv_verify_batch(sv, artifacts, count): i64 {
+    var n = count;
+    if (n < 0) { n = 0; }
+    if (n > ALLOC_MAX / 8) { return 0; }
+    var results = _sv_results_new(n);
+    if (results == 0) { return 0; }
+    if (n >= _SIGIL_BATCH_PARALLEL_THRESHOLD) {
+        var pmax = _SIGIL_BATCH_POOL_MAX;
+        if (pmax <= 0) { pmax = ALLOC_MAX / _VSC_SIZE; }
+        if (n <= pmax) {
+            if (_sv_batch_parallel(sv, artifacts, n, results) == 1) { return results; }
+        }
+    }
+
+    # Serial path — below the threshold, above the pool bound, or when the pool was refused.
     var i = 0;
-    while (i < count) {
+    while (i < n) {
         var path = load64(artifacts + i * 16);
         var atype = load64(artifacts + i * 16 + 8);
-        var vr = sv_verify_artifact(sv, path, atype);
-        vec_push(results, vr);
+        vec_push(results, sv_verify_artifact(sv, path, atype));
         i = i + 1;
     }
     return results;
+}
+
+# Releases a result vec returned by sv_verify_batch: every VerificationResult in it, the memory
+# they live in (a parallel batch's pool, or each serial result's own scratch) and the vec itself
+# (3.14.1, VT-13: a batch's results and pool could never be freed). Returns the number of
+# results released, or 0 for a 0 vec. Pass only a vec from sv_verify_batch, once; do not use it
+# or its results afterwards, and do not also verify_result_free its results. Audit events hold
+# their own copies and stay valid.
+fn sv_verify_batch_free(results): i64 {
+    if (results == 0) { return 0; }
+    var n = vec_len(results);
+    var pool = 0;
+    var i = 0;
+    while (i < n) {
+        var vr = vec_get(results, i);
+        if (vr != 0) {
+            var s = vr - _VSC_VR;
+            var own = load64(s + _VSC_OWNER);
+            if (own == _VSC_OWN_SELF) { fl_free(s); }
+            elif (own == _VSC_OWN_POOL) { pool = load64(s + _VSC_POOL); }
+        }
+        i = i + 1;
+    }
+    if (pool != 0) { fl_free(pool); }
+    var data = load64(results);
+    if (data == load64(results + 24)) { fl_free(data); }
+    fl_free(results);
+    return n;
 }
 
 # ================================================================
@@ -1504,35 +2222,48 @@ fn sv_verify_batch(sv, artifacts, count): i64 {
 fn _sv_boot_component(sv, path, s, expected_out): i64 {
     store64(expected_out, "");
     if (path == 0) { return MSTATUS_ERROR; }
+    if (s == 0) { return MSTATUS_ERROR; }   # no VerifyScratch could be allocated: fail closed
     var store = load64(sv + 32);
 
     # Current content hash of the component, into the scratch hex slot.
     if (hash_file_into(path, s + _VSC_HASH, s + _VSC_SHA_CTX) == 0) {
+        _sv_lock(sv);
         store64(expected_out, _sv_first_hash_for_path(store, path));
+        _sv_unlock(sv);
         return MSTATUS_FILE_NOT_FOUND;
     }
+    # One locked look at the trust store: the entry for this content, and for a path
+    # mismatch the hash to report.
+    _sv_lock(sv);
     var stored = map_get(store, s + _VSC_HASH);
     var path_ok = 0;
+    var shash = 0;
+    var slevel = TRUST_UNVERIFIED;
+    var stype = 0;
     if (stored != 0) {
         var sp = artifact_path(stored);
         if (sp != 0) { path_ok = streq(sp, path); }
+        shash = artifact_content_hash(stored);
+        slevel = artifact_trust_level(stored);
+        stype = artifact_type(stored);
     }
+    var first = "";
+    if (path_ok == 0) { first = _sv_first_hash_for_path(store, path); }
+    _sv_unlock(sv);
     if (path_ok == 0) {
         # Not the content of any trust-store version of THIS path (unknown content, or
         # content registered under a different path — a substitution).
-        var first = _sv_first_hash_for_path(store, path);
         store64(expected_out, first);
         if (strlen(first) == 0) { return MSTATUS_ERROR; }   # component unknown
         return MSTATUS_MISMATCH;
     }
-    var shash = artifact_content_hash(stored);
     store64(expected_out, shash);
     # A stored Revoked entry fails outright (sv_verify_artifact_into also refuses it since
     # 3.13.1; this early exit keeps the boot report's status explicit).
-    if (artifact_trust_level(stored) == TRUST_REVOKED) { return MSTATUS_ERROR; }
+    if (slevel == TRUST_REVOKED) { return MSTATUS_ERROR; }
 
     # Same check chain as sv_verify_artifact, with the stored entry's artifact type.
-    var vr = sv_verify_artifact_into(sv, path, artifact_type(stored), s);
+    var vr = sv_verify_artifact_into(sv, path, stype, s);
     var a = vresult_artifact(vr);
     # The file was re-read: it must still be the matched version.
     if (streq(artifact_content_hash(a), shash) == 0) { return MSTATUS_MISMATCH; }
@@ -1562,20 +2293,30 @@ fn _sv_boot_component(sv, path, s, expected_out): i64 {
 }
 
 # Content hash of the first trust-store entry (map_keys order) whose path is `path`, or "".
+# Walks the map's slots in place (map_entries / map_cap; slot = { key, value, state }, state 1 =
+# occupied) — the order map_keys returns — so it allocates nothing (3.14.1, VT-13: it built a
+# map_keys vec of the whole store, bump memory, for every failing boot component). Callers hold
+# the verifier's lock.
 fn _sv_first_hash_for_path(store, path): i64 {
-    var keys = map_keys(store);
-    var klen = vec_len(keys);
+    var entries = map_entries(store);
+    var cap = map_cap(store);
     var j = 0;
-    while (j < klen) {
-        var chash = vec_get(keys, j);
-        var ap = artifact_path(map_get(store, chash));
-        if (ap != 0) {
-            if (streq(ap, path) == 1) { return chash; }
+    while (j < cap) {
+        var ep = entries + j * 24;
+        if (load64(ep + 16) == 1) {
+            var ap = artifact_path(load64(ep + 8));
+            if (ap != 0) {
+                if (streq(ap, path) == 1) { return load64(ep); }
+            }
         }
         j = j + 1;
     }
     return "";
 }
+
+# Internal: the IntegrityMeasurement sv_verify_boot_chain reports when one cannot be allocated
+# (always written with the same constants).
+var _sv_nomem_meas[24];
 
 # Verifies each boot component in `components` (a vec of path C-strings) and returns a new
 # IntegrityReport: total = component count, verified = components that passed, mismatches =
@@ -1589,9 +2330,13 @@ fn _sv_first_hash_for_path(store, path): i64 {
 # Several entries for one path (old + new versions) are resolved by content: the entry whose
 # hash equals the file's is used and the others are ignored; retire an old version by
 # revoking it. The verifier's integrity verifier (policy and last report) is not touched.
-# Returns an empty report when the policy's verify_on_boot is off.
+# Returns an empty report when the policy's verify_on_boot is off. If no VerifyScratch can be
+# allocated every component is reported as an error (3.14.1). Returns 0 if memory for the
+# report cannot be allocated; a failed component whose record cannot be is reported through a
+# shared static one (no path, MSTATUS_ERROR), never dropped (audit SWEEP-11).
 fn sv_verify_boot_chain(sv, components): i64 {
     var report = integrity_report_new();
+    if (report == 0) { return 0; }
     var policy = load64(sv + 8);
     if (policy_verify_on_boot(policy) == 0) { return report; }
 
@@ -1608,6 +2353,12 @@ fn sv_verify_boot_chain(sv, components): i64 {
             verified = verified + 1;
         } else {
             var rm = measurement_new(path, expected);
+            if (rm == 0) {
+                rm = &_sv_nomem_meas;
+                store64(rm, "");
+                store64(rm + 8, "");
+                st = MSTATUS_ERROR;
+            }
             store64(rm + 16, st);
             if (st == MSTATUS_MISMATCH) { vec_push(load64(report + 16), rm); }
             else { vec_push(load64(report + 24), rm); }

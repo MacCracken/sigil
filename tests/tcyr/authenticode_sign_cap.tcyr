@@ -1,0 +1,210 @@
+# authenticode_sign_cap.tcyr — 3.14.1 (AUTH-7, AUTH-3). The capacity-checked sign entry points,
+# and the per-call verify arena.
+#
+# `authenticode_pe_sign_ex`, `authenticode_pe_sign_p256_ex` and `efi_auth_from_esl_ex` take the
+# size of `out` and write nothing at or past it: the legacy entry points could only document a
+# size rule. Each case fills `out` with a guard byte and checks every byte from the capacity on
+# is still the guard. The legacy entry points are pinned too: their output is byte-identical to
+# the `_ex` form's at an exact capacity.
+#
+# `_ac_arena_on` builds the arena each verify draws its cert structs from, over storage in the
+# verify's own stack frame (AUTH-3). It writes lib/alloc.cyr's arena header itself, because lib
+# creates arenas only on the bump heap; this group pins that lib's arena_alloc / arena_reset /
+# arena_used read that header the way sigil writes it, so a toolchain that changes the layout
+# fails HERE rather than in a verify.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+include "src/authenticode.cyr"
+include "src/efi_sigdb.cyr"
+
+# 1 if every byte of buf[from, to) is 0xA5.
+fn _t_guard(buf, from, to): i64 {
+    var i = from;
+    var ok = 1;
+    while (i < to) {
+        if ((load8(buf + i) & 0xFF) != 0xA5) { ok = 0; }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn main() {
+    alloc_init();
+    _ac_oids_init();
+
+    var kd = hex_decode("308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100b83374f47407cffcecf5314d291cd1abb388a42edf932a8355c91a93aaee5d51a8db60b0ec215a05b298d36b58155a316c6b5b09f0a77230dccd5661eca20cb3b483190fa7836e6d782c5c5cfbea1457337c1825c09688c711ea335688157bcbd0a6536eb3958166985ca7bb030b68bbc8707a91091ef7e95ad69a02fcc6159763ad9edce3938ba80c95bbf4e3d0dd01e17bc01bc30c1ad5bfe32f92600e3e6ff8a12e8c6ff5a273f0a197ec33e634443fcc092ec1f212e9da0aa588427a499df5a05cf5fcba9ddfa3f4e1a2e04710720b4c2863857ef7eaf5f60f895693914b7b01fa538299a71ddcd37b3363ad919ed45dc86528f304c99dd936eee207f7810203010001028201001320009a2afbeeabe79c73a07bcecab445a13fcec016e3189ccd130dd6f705c8673c53d73ac521b82ab974661650ad3b297322122fa2eb17c8ad273566a0d2a9cbe9baade5ea1f0a8daa2972dc130b469c895b667c0f05278a24236d6e16b0f251f91afb88f8d2652917a1b0a899c4278f21a290317ebe25c3f1392f6b3853e065272be7b1b262ce7c1fefa3c1fe1bca4415ce2f25ba462c41692fb428fb200f75d5c06f23cb979f914aae9ecce7b25ad9a0dcf868dc2d8865f0aca1910476cadbb04019e5aca3271323cfa34c60944c10803379f5b614e0bd95e5cf01de34ca0edf118c077994b49a0594158f14732d0aca8e5f05b80f2306e0124904dca25302818100f488ed6a96d69169d5f4b1d36aedcfa1c0b8ac93b2bbffffcf4baa837de1381749ca062a9ea40436a511224499cd844d4baee8a022b0d34cf265383e23e0cdecd3838adf42a524752d86672d01f4eb08c39bb87b1137c4f16a5c8f3a9e56bfe9a64b570dd291a9109878e325d88072b3dc56611d1e0448c23419309076e79d2f02818100c0d65c9370e8acef30ccf4187e8dd8a24a8ebbd60529303dd95cc4b87a2d6fe4659506d3c43c83e10c800a7374e83390b279510ab4d3f0facf90b6965620f2ec59ebc4ef2cf63c4f3b634b4c03622105da2e0ef31cefccab02ab2664e42c16c42b509c0b8aafe4b007de965ad03b3cff3f99f457bf1eef14391506af69d76a4f0281802c01a0483850f0e64cfcb62bc7e8781f31e18a1d226336d4c0676b8e324f1f9b014a7c059b7b04cf18b196ab25ca986e989a277ef9ff3c67728fc8a9562794a774010e32d37988b015bb4442134212320791b4876137da175ffebc3fde52da42a00c9ae3ffeafab3e3dc8d74381c15884cb4b6d1589f88c07a43b63ba94a513d0281806e785f007826532b93a15614d22b2077988ebc3c97284962a52ae7e766d6b0caff06a8aa9838b2b4321d07dfac917938e3856c4fddd7acad824b3cce52f8fd3139323fd764c28b3a38a361776258cce235633d5d38ae876950560be0b07631749ffbc5e936c21d185ae9c0e8b571ba37df8faad2b9c256e416ef5cad10cd3f3102818100be2f4408f8a2826a1493340a6d7038efcbbf2bf35b1670ffb53a28107cc3c5d00c48e446139abd01dbbaf7889f89076348a52e6207b08715642316e1838dbd87dbb1a5e64381b369818c45c3b4e1458c6b3ffb4399ed4e6f6b8ad2dc63a89920e107dd13e51cb6a13752e5fcec4e3f9b081f8895653f8e666ec89934da02d7c0", 2434);
+    var cert = hex_decode("3082033830820220a00302010202145bf073ffd3b6147f912c5851588669ce8f77f921300d06092a864886f70d01010b050030253123302106035504030c1a536967696c2041757468656e7469636f64652054657374206462301e170d3236303733313033353930385a170d3436303732363033353930385a30253123302106035504030c1a536967696c2041757468656e7469636f6465205465737420646230820122300d06092a864886f70d01010105000382010f003082010a0282010100b83374f47407cffcecf5314d291cd1abb388a42edf932a8355c91a93aaee5d51a8db60b0ec215a05b298d36b58155a316c6b5b09f0a77230dccd5661eca20cb3b483190fa7836e6d782c5c5cfbea1457337c1825c09688c711ea335688157bcbd0a6536eb3958166985ca7bb030b68bbc8707a91091ef7e95ad69a02fcc6159763ad9edce3938ba80c95bbf4e3d0dd01e17bc01bc30c1ad5bfe32f92600e3e6ff8a12e8c6ff5a273f0a197ec33e634443fcc092ec1f212e9da0aa588427a499df5a05cf5fcba9ddfa3f4e1a2e04710720b4c2863857ef7eaf5f60f895693914b7b01fa538299a71ddcd37b3363ad919ed45dc86528f304c99dd936eee207f7810203010001a360305e301d0603551d0e04160414e42c72ba7cf99b5996468bf97b06d1d658ee0a14301f0603551d23041830168014e42c72ba7cf99b5996468bf97b06d1d658ee0a14300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300d06092a864886f70d01010b05000382010100145b0aa825b4f0759e57dd6e65b0d3cd56d2b25fa27e90d1f7749aa38a70e5f78520c566b42bac0791c896e9099a31223d8e2e8b0b24cd5333ac52223cd87579f73215f1a8598328685b3f51260a132c954d86e8951cb5d099b5dc8ea58394e4fe67942a4ee71f79c590e329e8349a12492e4f05ef191740433d68bbb0d8c99ee7789b8e693150da5a6a4520a705a502f01bb8c4de64d63bac896fe5b6ae4ea88893b29a654802766c1ce0795d8996cb2d063cd55ab41030ad30721bc152b5a78cf28cd3ddfe77a316ed4e1afbb3d7406c2e76a4f1e00c15103ee9a43937723974d41f2a9d9f35271909f54ee65080b35d4dd47a883eed194efadf20ea87ebef", 1656);
+    var clen = 1656 / 2;
+    var key = alloc(2384);
+    assert_eq(rsa_privkey_from_der(kd, 2434 / 2, key) >= 0, 1, "db RSA-2048 key parses");
+    var es = hex_decode("8d41b0af1b1c286e252c5bdcc5106623f81302edf3662383a25939b2534a61a8", 64);
+    var ecert = hex_decode("308201b83082015ea00302010202142d8c1ce23573b814afb2bad85cc481614e9c85e9300a06082a8648ce3d040302302b3129302706035504030c20536967696c2041757468656e7469636f646520502d3235362054657374206462301e170d3236303733313033353931385a170d3436303732363033353931385a302b3129302706035504030c20536967696c2041757468656e7469636f646520502d32353620546573742064623059301306072a8648ce3d020106082a8648ce3d030107034200040fb5a98b3d2a18f66b0f7a6c5963cc6166cc11ae199b33cb004146e899ee33e15e58bf71eebf68b941e230fdd440356bf3a2d47c08ac5e7ba3ee667112e7317ea360305e301d0603551d0e04160414ca04c994792e807e266133a6e9b202ab77cf51d8301f0603551d23041830168014ca04c994792e807e266133a6e9b202ab77cf51d8300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300a06082a8648ce3d04030203480030450221008914d3935849e3b38d551c6b92477958827634696b551b96841c8040b007172c02205ab11e61660d9f4180e035e830298173eb6a5665f664d22cbe98db33c15bcc9b", 888);
+    var eclen = 888 / 2;
+
+    # The 256-byte synthetic PE32+ of authenticode.tcyr.
+    var pe[256];
+    var j = 0;
+    while (j < 256) { store8(&pe + j, j); j = j + 1; }
+    store8(&pe + 0x3c, 0x40); store8(&pe + 0x3d, 0); store8(&pe + 0x3e, 0); store8(&pe + 0x3f, 0);
+    store8(&pe + 0x40, 0x50); store8(&pe + 0x41, 0x45); store8(&pe + 0x42, 0); store8(&pe + 0x43, 0);
+    store8(&pe + 0x46, 0);    store8(&pe + 0x47, 0);
+    store8(&pe + 0x54, 0x98); store8(&pe + 0x55, 0);
+    store8(&pe + 0x58, 0x0b); store8(&pe + 0x59, 0x02);
+    var k = 0;
+    while (k < 8) { store8(&pe + 0xE8 + k, 0); k = k + 1; }
+
+    # ============================================================
+    test_group("authenticode_pe_sign_ex: RSA");
+    var ref = alloc(8192);
+    var ref_len = 0;
+    assert_eq(authenticode_pe_sign(&pe, 256, key, cert, clen, ref, &ref_len), 0, "legacy sign");
+    var out = alloc(8192);
+    var olen = 7;
+    memset(out, 0xA5, 8192);
+    assert_eq(authenticode_pe_sign_ex(&pe, 256, key, cert, clen, out, ref_len, &olen), 0,
+      "_ex at the exact capacity signs");
+    assert_eq(olen, ref_len, "  same length as the legacy entry");
+    assert_eq(memeq(out, ref, ref_len), 1, "  byte-identical to the legacy entry");
+    assert_eq(_t_guard(out, ref_len, 8192), 1, "  nothing past the capacity");
+    assert_eq(authenticode_pe_verify(out, olen, cert, clen, 0), 1, "  and verifies");
+
+    memset(out, 0xA5, 8192);
+    olen = 7;
+    assert_eq(authenticode_pe_sign_ex(&pe, 256, key, cert, clen, out, ref_len - 1, &olen), 0 - 1,
+      "_ex one byte short refuses");
+    assert_eq(olen, 0, "  out_len 0");
+    assert_eq(_t_guard(out, ref_len - 1, 8192), 1, "  nothing written at or past the capacity");
+
+    memset(out, 0xA5, 8192);
+    assert_eq(authenticode_pe_sign_ex(&pe, 256, key, cert, clen, out, 100, &olen), 0 - 1,
+      "_ex with room for less than the image refuses");
+    assert_eq(_t_guard(out, 100, 8192), 1, "  nothing written at or past the capacity");
+    assert_eq(_t_guard(out, 0, 100), 1, "  nothing written at all");
+    assert_eq(authenticode_pe_sign_ex(&pe, 256, key, cert, clen, out, 0 - 1, &olen), 0 - 1,
+      "_ex with a negative capacity refuses");
+
+    # ============================================================
+    test_group("authenticode_pe_sign_p256_ex");
+    var eref = alloc(8192);
+    var eref_len = 0;
+    assert_eq(authenticode_pe_sign_p256(&pe, 256, es, ecert, eclen, eref, &eref_len), 0, "legacy P-256 sign");
+    memset(out, 0xA5, 8192);
+    assert_eq(authenticode_pe_sign_p256_ex(&pe, 256, es, ecert, eclen, out, eref_len, &olen), 0,
+      "_ex at the exact capacity signs");
+    assert_eq(memeq(out, eref, eref_len), 1, "  byte-identical to the legacy entry (RFC 6979)");
+    assert_eq(_t_guard(out, eref_len, 8192), 1, "  nothing past the capacity");
+    assert_eq(authenticode_pe_verify(out, olen, ecert, eclen, 0), 1, "  and verifies");
+    memset(out, 0xA5, 8192);
+    assert_eq(authenticode_pe_sign_p256_ex(&pe, 256, es, ecert, eclen, out, eref_len - 1, &olen), 0 - 1,
+      "_ex one byte short refuses");
+    assert_eq(_t_guard(out, eref_len - 1, 8192), 1, "  nothing written at or past the capacity");
+
+    # ============================================================
+    test_group("efi_auth_from_esl_ex");
+    var owner[16];
+    memset(&owner, 0x22, 16);
+    var esl = alloc(44 + clen);
+    var esll = efi_signature_list_from_cert(cert, clen, &owner, esl);
+    var name[8];
+    store8(&name, 0x64); store8(&name + 1, 0); store8(&name + 2, 0x62); store8(&name + 3, 0);
+    var guid[16];
+    memset(&guid, 0x33, 16);
+    var tm[16];
+    efi_time(2026, 12, 10, 0, 0, 0, &tm);
+    var ctx[56];
+    store64(&ctx + EFI_AC_VARNAME, &name);
+    store64(&ctx + EFI_AC_VNLEN, 4);
+    store64(&ctx + EFI_AC_GUID, &guid);
+    store64(&ctx + EFI_AC_ATTRS, 0x27);
+    store64(&ctx + EFI_AC_TIME, &tm);
+    store64(&ctx + EFI_AC_ESL, esl);
+    store64(&ctx + EFI_AC_ESLLEN, esll);
+    var aref = alloc(8192);
+    var aref_len = 0;
+    assert_eq(efi_auth_from_esl(&ctx, key, cert, clen, aref, &aref_len), 0, "legacy .auth");
+    memset(out, 0xA5, 8192);
+    assert_eq(efi_auth_from_esl_ex(&ctx, key, cert, clen, out, aref_len, &olen), 0,
+      "_ex at the exact capacity builds");
+    assert_eq(olen, aref_len, "  same length");
+    assert_eq(memeq(out, aref, aref_len), 1, "  byte-identical to the legacy entry");
+    assert_eq(_t_guard(out, aref_len, 8192), 1, "  nothing past the capacity");
+    memset(out, 0xA5, 8192);
+    olen = 7;
+    assert_eq(efi_auth_from_esl_ex(&ctx, key, cert, clen, out, aref_len - 1, &olen), 0 - 1,
+      "_ex one byte short refuses");
+    assert_eq(olen, 0, "  out_len 0");
+    assert_eq(_t_guard(out, 0, 8192), 1, "  nothing written at all");
+
+    # ============================================================
+    test_group("_ac_arena_on: lib's arena reads the header sigil writes");
+    var hdr[64];
+    var buf[1040];
+    var a = _ac_arena_on(&hdr, &buf, 1040);
+    assert_eq(a, &hdr, "arena over 1040 bytes of stack builds");
+    var base = (&buf + 15) & (0 - 16);
+    var usable = 1040 - (base - &buf);
+    assert_eq(arena_used(a), 0, "  starts empty");
+    assert_eq(arena_remaining(a), usable, "  remaining == the aligned buffer");
+    var p1 = arena_alloc(a, 304);
+    assert_eq(p1, base, "  first block at the aligned base");
+    var p2 = arena_alloc(a, 13);
+    assert_eq(p2, base + 304, "  second block follows it");
+    assert_eq(arena_used(a), 304 + 16, "  used counts 8-byte-rounded blocks");
+    var inside = 1;
+    var got = 0;
+    var q = arena_alloc(a, 64);
+    while (q != 0) {
+        if (q < base) { inside = 0; }
+        if (q + 64 > base + usable) { inside = 0; }
+        got = got + 1;
+        q = arena_alloc(a, 64);
+    }
+    assert_eq(inside, 1, "  every block lies inside the buffer");
+    assert_eq(got, (usable - 320) / 64, "  exhaustion returns 0 exactly when the buffer is full");
+    arena_reset(a);
+    assert_eq(arena_used(a), 0, "  reset empties it");
+    assert_eq(arena_alloc(a, 8), base, "  and the next block is the base again");
+    arena_free(a);
+    assert_eq(arena_alloc(a, 8), 0, "  a freed arena serves nothing");
+    var tiny[48];
+    assert_eq(_ac_arena_on(&hdr, &tiny, 48), 0, "a buffer under 64 usable bytes is refused");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

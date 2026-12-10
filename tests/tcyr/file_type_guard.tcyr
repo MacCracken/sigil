@@ -1,0 +1,206 @@
+# file_type_guard.tcyr — a measured, verified or loaded path must name a regular file (3.14.1:
+# VT-6, POLSYS-4, SWEEP-9).
+#
+# hash_file / hash_file_into / hash_file_with, the JSONL loaders behind rl_load / crl_load /
+# alog_load / sv_load_trust_store (_rj_read_file) and certpin_compute_spki_pin opened the path
+# with a bare O_RDONLY and read to EOF. A FIFO with no writer blocked open(2) for good, so
+# sv_verify_artifact and iv_verify_all never returned and the integrity monitor went silent; a
+# symlink to /dev/zero was read until the process died. They now open O_RDONLY | O_NONBLOCK |
+# O_CLOEXEC and refuse anything fstat does not call a regular file.
+#
+# Every probe runs in a forked child under a deadline, so a regression shows as "hung" rather than
+# hanging the suite. POSIX targets only: Windows has no fork and no FIFO in the file namespace, and
+# agnos has no FIFOs or device nodes (lib/syscalls_x86_64_agnos.cyr, sys_mknodat).
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+
+var FTG_DEADLINE_MS = 5000;
+
+var _ftg_reg = 0;
+var _ftg_fifo = 0;
+var _ftg_zero = 0;
+var _ftg_link = 0;
+
+# Runs `fp(arg)` in a forked child. Returns the child's exit code, 200 if it died on a signal, 201
+# if it had not exited within the deadline (it is then killed: a FIFO open that blocks), or 202
+# if fork failed.
+#ifndef CYRIUS_TARGET_AGNOS   # no three-argument waitpid there; only the POSIX rows call it
+fn _ftg_run(fp, arg): i64 {
+    var pid = sys_fork();
+    if (pid < 0) { return 202; }
+    if (pid == 0) { sys_exit_group(callptr(fp, arg)); }
+    var st = 0;
+    var deadline = clock_now_ms() + FTG_DEADLINE_MS;
+    var reaped = 0;
+    while (clock_now_ms() <= deadline) {
+        var r = sys_waitpid(pid, &st, WNOHANG);
+        if (r > 0) { reaped = 1; break; }
+        if (r < 0) { break; }
+        sleep_ms(5);
+    }
+    if (reaped == 0) {
+        sys_kill(pid, SIGKILL);
+        sys_waitpid(pid, &st, 0);
+        return 201;
+    }
+    var status = st & 0xFFFF;
+    if ((status & 0x7F) != 0) { return 200; }
+    return (status >> 8) & 0xFF;
+}
+#endif
+
+# Child bodies: each returns 0 when the call refused the path promptly, 1 when it accepted it.
+fn _ftg_hash_file(p): i64 {
+    if (hash_file(p) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_hash_file_into(p): i64 {
+    var hx[72];
+    var ctx[144];
+    if (hash_file_into(p, &hx, &ctx) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_hash_file_512(p): i64 {
+    if (hash_file_with(p, HASH_ALG_SHA512) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_rl_load(p): i64 {
+    if (rl_load(p) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_crl_load(p): i64 {
+    if (crl_load(p) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_alog_load(p): i64 {
+    if (alog_load(audit_log_new(), p) < 0) { return 0; }
+    return 1;
+}
+fn _ftg_spki_pin(p): i64 {
+    var tag, v = certpin_compute_spki_pin(p);
+    if (is_err_result(tag) == 1) { return 0; }
+    return 1;
+}
+fn _ftg_baseline(p): i64 {
+    var iv = integrity_verifier_new(integrity_policy_new());
+    if (iv_add_baseline(iv, p) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_trust_store(p): i64 {
+    var sv = sigil_verifier_new(keyring_new(0), trust_policy_new());
+    if (sv_load_trust_store(sv, p) == 0) { return 0; }
+    return 1;
+}
+fn _ftg_verify_artifact(p): i64 {
+    var sv = sigil_verifier_new(keyring_new(0), trust_policy_new());
+    var vr = sv_verify_artifact(sv, p, ARTIFACT_PACKAGE);
+    if (vresult_passed(vr) == 0) { return 0; }
+    return 1;
+}
+
+# iv_verify_all over a policy of one good regular file and the path `p` (its expected hash is the
+# regular file's): returns 0 when the run completes with one verified file and one error.
+fn _ftg_verify_all(p): i64 {
+    var iv = integrity_verifier_new(integrity_policy_new());
+    var h = iv_add_baseline(iv, _ftg_reg);
+    if (h == 0) { return 3; }
+    ipolicy_add(iv_policy(iv), p, h);
+    var rep = iv_verify_all(iv);
+    if (ireport_total(rep) != 2) { return 4; }
+    if (ireport_verified(rep) != 1) { return 5; }
+    if (vec_len(ireport_errors(rep)) != 1) { return 6; }
+    return 0;
+}
+
+fn _ftg_write(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 384);
+    if (fd < 0) { return 0 - 1; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    ed25519_init();
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    assert(scratch_init("ftg") != 0, "scratch directory created");
+    _ftg_reg = scratch_path("reg.txt");
+    _ftg_fifo = scratch_path("fifo");
+    _ftg_zero = scratch_path("zero");
+    _ftg_link = scratch_path("link.txt");
+    assert_eq(_ftg_write(_ftg_reg, "hello\n"), 0, "regular file written");
+    assert_eq(sys_mknodat(AT_FDCWD, _ftg_fifo, 4096 | 384, 0), 0, "FIFO made");   # S_IFIFO | 0600
+    assert_eq(xsymlink("/dev/zero", _ftg_zero), 0, "symlink to a character device made");
+    assert_eq(xsymlink(_ftg_reg, _ftg_link), 0, "symlink to the regular file made");
+
+    test_group("VT-6: hash_file* refuse a FIFO promptly");
+    assert_eq(_ftg_run(&_ftg_hash_file, _ftg_fifo), 0, "hash_file(FIFO) -> 0, no hang");
+    assert_eq(_ftg_run(&_ftg_hash_file_into, _ftg_fifo), 0, "hash_file_into(FIFO) -> 0, no hang");
+    assert_eq(_ftg_run(&_ftg_hash_file_512, _ftg_fifo), 0, "hash_file_with(FIFO, sha512) -> 0, no hang");
+
+    test_group("VT-6: hash_file* refuse a symlink to a character device");
+    assert_eq(_ftg_run(&_ftg_hash_file, _ftg_zero), 0, "hash_file(-> /dev/zero) -> 0, not read forever");
+    assert_eq(_ftg_run(&_ftg_hash_file_into, _ftg_zero), 0, "hash_file_into(-> /dev/zero) -> 0");
+    assert_eq(_ftg_run(&_ftg_hash_file_512, _ftg_zero), 0, "hash_file_with(-> /dev/zero) -> 0");
+
+    test_group("VT-6: a directory is refused, a regular file and a link to one still hash");
+    assert_eq(hash_file(scratch_dir()), 0, "hash_file(directory) -> 0");
+    assert_streq(hash_file(_ftg_reg), sha256_hex("hello\n", 6), "hash_file(regular) is its SHA-256");
+    assert_streq(hash_file(_ftg_link), sha256_hex("hello\n", 6), "a symlink to a regular file still hashes");
+    var hx[72];
+    var hctx[144];
+    assert_eq(hash_file_into(_ftg_reg, &hx, &hctx), 1, "hash_file_into(regular) ok");
+    assert_streq(&hx, sha256_hex("hello\n", 6), "hash_file_into digest");
+
+    test_group("VT-6: sv_verify_artifact on a FIFO fails promptly");
+    assert_eq(_ftg_run(&_ftg_verify_artifact, _ftg_fifo), 0, "sv_verify_artifact(FIFO) fails, no hang");
+    assert_eq(_ftg_run(&_ftg_verify_artifact, _ftg_zero), 0, "sv_verify_artifact(-> /dev/zero) fails");
+
+    test_group("POLSYS-4: iv_verify_all completes over a FIFO and reports it");
+    assert_eq(_ftg_run(&_ftg_verify_all, _ftg_fifo), 0, "FIFO in the policy: one verified, one error, no hang");
+    assert_eq(_ftg_run(&_ftg_verify_all, _ftg_zero), 0, "/dev/zero link in the policy: one error, no hang");
+    assert_eq(_ftg_run(&_ftg_baseline, _ftg_fifo), 0, "iv_add_baseline(FIFO) -> 0, no hang");
+
+    test_group("SWEEP-9: the JSONL loaders and the SPKI pin refuse a FIFO promptly");
+    assert_eq(_ftg_run(&_ftg_rl_load, _ftg_fifo), 0, "rl_load(FIFO) -> 0, no hang");
+    assert_eq(_ftg_run(&_ftg_crl_load, _ftg_fifo), 0, "crl_load(FIFO) -> 0, no hang");
+    assert_eq(_ftg_run(&_ftg_alog_load, _ftg_fifo), 0, "alog_load(FIFO) -> -1, no hang");
+    assert_eq(_ftg_run(&_ftg_trust_store, _ftg_fifo), 0, "sv_load_trust_store(FIFO) -> 0, no hang");
+    assert_eq(_ftg_run(&_ftg_spki_pin, _ftg_fifo), 0, "certpin_compute_spki_pin(FIFO) -> Err, no hang");
+    assert_eq(_ftg_run(&_ftg_spki_pin, _ftg_zero), 0, "certpin_compute_spki_pin(-> /dev/zero) -> Err");
+    assert_eq(_ftg_run(&_ftg_rl_load, scratch_dir()), 0, "rl_load(directory) -> 0");
+
+    test_group("VT-6: hash_fd_into hashes the open regular file, from offset 0, and nothing else");
+    var hfx[72];
+    var hfc[144];
+    var rfd = file_open(_ftg_reg, O_RDONLY, 0);
+    assert(rfd >= 0, "regular file opened");
+    var skip[8];
+    assert_eq(file_read(rfd, &skip, 3), 3, "three bytes read first");
+    assert_eq(hash_fd_into(rfd, &hfx, &hfc), 1, "hash_fd_into(regular fd) ok");
+    assert_streq(&hfx, sha256_hex("hello\n", 6), "the digest covers the whole file: the fd is rewound first");
+    assert_eq(hash_fd_into(rfd, &hfx, &hfc), 1, "a second call rewinds again");
+    assert_streq(&hfx, sha256_hex("hello\n", 6), "same digest");
+    file_close(rfd);
+    var ffd = file_open(_ftg_fifo, O_RDONLY | O_NONBLOCK, 0);
+    assert(ffd >= 0, "FIFO opened non-blocking");
+    assert_eq(hash_fd_into(ffd, &hfx, &hfc), 0, "hash_fd_into(FIFO fd) -> 0");
+    file_close(ffd);
+    var dfd = file_open(scratch_dir(), O_RDONLY, 0);
+    if (dfd >= 0) {
+        assert_eq(hash_fd_into(dfd, &hfx, &hfc), 0, "hash_fd_into(directory fd) -> 0");
+        file_close(dfd);
+    }
+    assert_eq(hash_fd_into(0 - 1, &hfx, &hfc), 0, "hash_fd_into(-1) -> 0");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    #endif
+    #endif
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

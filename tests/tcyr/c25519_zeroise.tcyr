@@ -1,0 +1,321 @@
+# c25519_zeroise.tcyr — no Curve25519 secret left in dead stack after the call (3.14.1).
+#
+# Through 3.14.0 neither x25519 nor ed25519_sign cleared the frames of the field and point
+# operations they ran: after x25519 returned, all four limbs of the shared secret were in the
+# dead stack below the caller, and after ed25519_sign two limbs of the secret scalar a
+# (3.14.1 audit EDX-3 / X25519-6). ed25519_keypair left [a]B's projective point in its own frame
+# and ed25519_sign left [r]B's (SWEEP-8). 3.14.1 runs each entry point's work in a worker and
+# then burns _C25519_BURN bytes below its own frame (_c25519_burn_stack, bigint_ext.cyr), the
+# shape ECDH and ECDSA signing have had since 3.13.8 (architecture note 004).
+#
+# Method, as ecdh.tcyr's "zeroisation" group: paint 96 KB of stack below the caller with 0x5a,
+# note which words already hold something else, make the call, spill the vector and scratch
+# registers into the region (tests/regdump.cyr), then
+#   - count the words that equal a limb of a secret the test recomputes itself (the clamped
+#     scalar, the nonce prefix, the nonce hash, the reduced nonce, the shared secret, and the
+#     extended coordinates of [a]B and [r]B — the library's own ge_scalarmult_base, run by the
+#     test before the scan, gives the same projective representation), and
+#   - count the words the call wrote that survive below the burn (a call tree that outgrew the
+#     burn shows up here, rather than being scanned exactly as far as the burn reaches).
+# Both must be 0. The last group runs the entry points from 8 threads at once and compares
+# every result with the serial one.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/x25519.cyr"
+include "tests/regdump.cyr"
+
+fn _h(s): i64 { return hex_decode(s, strlen(s)); }
+
+# Bytes of dead stack scanned: eight times the burn, so a call tree that outgrows the burn is
+# caught rather than scanned exactly as far as the burn reaches.
+var DZ_SCAN = 65536;
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion). Returns 0.
+fn _dz_wipe(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _dz_wipe(lv - 1); }
+    return 0;
+}
+
+# Marks the words of the DZ_SCAN bytes below `ref` that already hold something other than the
+# 0x5a fill or zero (_dz_wipe's own frame slots), so _dz_dirty counts only what the call wrote.
+var _dz_map = 0;
+fn _dz_base(ref): i64 {
+    if (_dz_map == 0) { _dz_map = alloc(DZ_SCAN / 8); }
+    var i = 8;
+    while (i <= DZ_SCAN) {
+        var v = load64(ref - i);
+        var b = 0;
+        if (v != 0x5a5a5a5a5a5a5a5a) { if (v != 0) { b = 1; } }
+        store8(_dz_map + i / 8 - 1, b);
+        i = i + 8;
+    }
+    return 0;
+}
+
+# Words in [ref - hi, ref - lo) that are neither the fill nor zero and were not marked by
+# _dz_base: something the call wrote that the burn did not overwrite.
+fn _dz_dirty(ref, lo, hi): i64 {
+    var c = 0;
+    var i = lo + 8;
+    while (i <= hi) {
+        var v = load64(ref - i);
+        var hit = 1;
+        if (v == 0x5a5a5a5a5a5a5a5a) { hit = 0; }
+        if (v == 0) { hit = 0; }
+        if (v == ref - i) { hit = 0; }   # a PE stack probe's own-address store (cyrius ESUBRSP)
+        if (load8(_dz_map + i / 8 - 1) != 0) { hit = 0; }
+        c = c + hit;
+        i = i + 8;
+    }
+    return c;
+}
+
+# Copies the DZ_SCAN bytes below `ref` to the heap. The comparison with the secret limbs then
+# reads the copy, never the live stack: the comparing function's own frame lies in the scanned
+# region, and a local holding a limb there (cyrius keeps it in a register on x86_64, in a stack
+# slot on aarch64) would otherwise be found as residue. This function holds no secret. Returns 0.
+var _dz_snap = 0;
+fn _dz_snapshot(ref): i64 {
+    if (_dz_snap == 0) { _dz_snap = alloc(DZ_SCAN); }
+    memcpy(_dz_snap, ref - DZ_SCAN, DZ_SCAN);
+    return 0;
+}
+
+# Words of the last _dz_snapshot equal to any of the `nlimbs` 8-byte limbs at `sec` (zero limbs
+# are skipped: the burn writes zeros).
+fn _dz_count(sec, nlimbs): i64 {
+    var found = 0;
+    var k = 0;
+    while (k < nlimbs) {
+        var v = load64(sec + k * 8);
+        if (v != 0) {
+            var i = 0;
+            while (i < DZ_SCAN) {
+                if (load64(_dz_snap + i) == v) { found = found + 1; }
+                i = i + 8;
+            }
+        }
+        k = k + 1;
+    }
+    return found;
+}
+
+var _dz_last_dirty = 0;
+
+# The burn's 16 KB pad sits directly below the entry point's frame and is wiped from its top
+# for _C25519_BURN bytes; its low end and its own slots just below are the burn's, not the
+# call's. The dirty count skips them.
+fn _dz_dirty_after(ref): i64 {
+    return _dz_dirty(ref, _C25519_BURN + 512, 16384) + _dz_dirty(ref, 16384 + 1024, DZ_SCAN);
+}
+
+# x25519(k, u, out), then the limbs of the clamped k and of the result in the dead stack.
+fn _residue_x25519(k, u, out, secrets, nl): i64 {
+    var ref[8];
+    _dz_base(&ref);
+    x25519(k, u, out);
+    regdump_spill();
+    _dz_snapshot(&ref);
+    var found = _dz_count(secrets, nl);
+    _dz_last_dirty = _dz_dirty_after(&ref);
+    return found;
+}
+
+fn _residue_sign(sk, msg, ml, sig, secrets, nl): i64 {
+    var ref[8];
+    _dz_base(&ref);
+    ed25519_sign(sk, msg, ml, sig);
+    regdump_spill();
+    _dz_snapshot(&ref);
+    var found = _dz_count(secrets, nl);
+    _dz_last_dirty = _dz_dirty_after(&ref);
+    return found;
+}
+
+fn _residue_keypair(seed, sk, pk, secrets, nl): i64 {
+    var ref[8];
+    _dz_base(&ref);
+    ed25519_keypair(seed, sk, pk);
+    regdump_spill();
+    _dz_snapshot(&ref);
+    var found = _dz_count(secrets, nl);
+    _dz_last_dirty = _dz_dirty_after(&ref);
+    return found;
+}
+
+# ---------------- concurrent callers ----------------
+var _cc_in = 0;     # NT x 96: seed (32) || x25519 scalar (32) || peer u (32)
+var _cc_ref = 0;    # NT x 128: sk (64) || sig (64)
+var _cc_xref = 0;   # NT x 32: x25519 result
+var _cc_bad = 0;    # NT x 8
+var _cc_done = 0;   # NT x 8
+
+fn _cc_worker(arg): i64 {
+    var idx = load64(arg);
+    var inp = _cc_in + idx * 96;
+    var sk[64];
+    var pk[32];
+    var sig[64];
+    var xo[32];
+    var bad = 0;
+    var r = 0;
+    while (r < 3) {
+        ed25519_keypair(inp, &sk, &pk);
+        if (memeq(&sk, _cc_ref + idx * 128, 64) == 0) { bad = bad + 1; }
+        ed25519_sign(&sk, inp + 32, 64, &sig);
+        if (memeq(&sig, _cc_ref + idx * 128 + 64, 64) == 0) { bad = bad + 1; }
+        if (ed25519_verify(&pk, inp + 32, 64, &sig) != 1) { bad = bad + 1; }
+        x25519(inp + 32, inp + 64, &xo);
+        if (memeq(&xo, _cc_xref + idx * 32, 32) == 0) { bad = bad + 1; }
+        r = r + 1;
+    }
+    store64(_cc_bad + idx * 8, bad);
+    store64(_cc_done + idx * 8, r);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    crypto_tls_main_init();
+    ed25519_init();
+
+    # ============================================================
+    test_group("x25519 — no limb of the scalar or the shared secret left in dead stack");
+    var xk = _h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");   # RFC 7748 6.1 Alice
+    var xu = _h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");   # Bob's public key
+    var xo = alloc(32);
+    var xs = alloc(64);   # clamped k (4 limbs) || shared secret (4 limbs)
+    memcpy(xs, xk, 32);
+    store8(xs, load8(xs) & 248);
+    store8(xs + 31, (load8(xs + 31) & 127) | 64);
+    memcpy(xs + 32, _h("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"), 32);
+    _dz_wipe(6);
+    assert_eq(_residue_x25519(xk, xu, xo, xs, 8), 0, "x25519: no limb of k or of the shared secret in 64 KB of dead stack");
+    assert_eq(_dz_last_dirty, 0, "x25519: nothing it wrote survives past its burn");
+    assert_eq(memeq(xo, xs + 32, 32), 1, "x25519: the RFC 7748 6.1 shared secret");
+
+    # x25519_base: the scalar only (the result is a public key)
+    var xb = alloc(32);
+    memset(xb, 0, 32);
+    store8(xb, 9);
+    _dz_wipe(6);
+    assert_eq(_residue_x25519(xk, xb, xo, xs, 4), 0, "x25519 with u = 9: no limb of k in dead stack");
+    assert_eq(_dz_last_dirty, 0, "x25519 with u = 9: nothing it wrote survives past its burn");
+
+    # ============================================================
+    test_group("ed25519_keypair — no limb of a, the nonce prefix or [a]B left in dead stack");
+    var seed = _h("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");   # RFC 8032 TEST 1
+    var kps = alloc(192);   # a, prefix (az: 8 limbs) || [a]B extended (16 limbs)
+    var az = kps;
+    sha512(seed, 32, az);
+    store8(az, load8(az) & 0xF8);
+    store8(az + 31, (load8(az + 31) & 0x7F) | 0x40);
+    ge_scalarmult_base(kps + 64, az);
+    var sk = alloc(64);
+    var pk = alloc(32);
+    _dz_wipe(6);
+    assert_eq(_residue_keypair(seed, sk, pk, kps, 24), 0, "keypair: no limb of a, prefix or [a]B in 64 KB of dead stack");
+    assert_eq(_dz_last_dirty, 0, "keypair: nothing it wrote survives past its burn");
+    assert_eq(memeq(pk, _h("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"), 32), 1, "keypair: the RFC 8032 TEST 1 public key");
+
+    # ============================================================
+    test_group("ed25519_sign — no limb of a, the prefix, the nonce hash, r, [r]B or [a]B left in dead stack");
+    var msg = _h("af82");   # RFC 8032 TEST 3 message, any message will do
+    var sig = alloc(64);
+    # a, prefix (az: 8 limbs) || nonce hash (8) || r (4) || [r]B (16) || [a]B (16)
+    var sec = alloc(416);
+    memcpy(sec, az, 64);
+    var nctx = alloc(208);
+    sha512_init_into(nctx);
+    sha512_update(nctx, az + 32, 32);
+    sha512_update(nctx, msg, 2);
+    sha512_finalize(nctx, sec + 64);
+    sc_reduce(sec + 128, sec + 64);
+    ge_scalarmult_base(sec + 160, sec + 128);
+    memcpy(sec + 288, kps + 64, 128);
+    var ml = 0;
+    while (ml < 3) {
+        _dz_wipe(6);
+        assert_eq(_residue_sign(sk, msg, 2, sig, sec, 52), 0, "sign: no limb of a / prefix / nonce hash / r / [r]B / [a]B in 64 KB of dead stack");
+        assert_eq(_dz_last_dirty, 0, "sign: nothing it wrote survives past its burn");
+        ml = ml + 1;
+    }
+    assert_eq(ed25519_verify(pk, msg, 2, sig), 1, "sign: the signature verifies");
+
+    # ============================================================
+    test_group("concurrent callers — 8 threads x 3 rounds == serial results");
+    var NT = 8;
+    _cc_in = alloc(NT * 96);
+    _cc_ref = alloc(NT * 128);
+    _cc_xref = alloc(NT * 32);
+    _cc_bad = alloc(NT * 8);
+    _cc_done = alloc(NT * 8);
+    memset(_cc_done, 0, NT * 8);
+    var i = 0;
+    var cseed[8];
+    var ch[64];
+    while (i < NT) {
+        store64(&cseed, 0x25519 + i);
+        sha512(&cseed, 8, _cc_in + i * 96);        # seed (32) || x25519 scalar (32)
+        store64(&cseed, 0x77777 + i);
+        sha512(&cseed, 8, &ch);
+        memcpy(_cc_in + i * 96 + 64, &ch, 32);     # peer u
+        var pkt = alloc(32);
+        ed25519_keypair(_cc_in + i * 96, _cc_ref + i * 128, pkt);
+        ed25519_sign(_cc_ref + i * 128, _cc_in + i * 96 + 32, 64, _cc_ref + i * 128 + 64);
+        x25519(_cc_in + i * 96 + 32, _cc_in + i * 96 + 64, _cc_xref + i * 32);
+        i = i + 1;
+    }
+    var args = alloc(NT * 8);
+    var ths = alloc(NT * 8);
+    i = 0;
+    while (i < NT) {
+        store64(args + i * 8, i);
+        store64(ths + i * 8, thread_create(&_cc_worker, args + i * 8));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NT) { thread_join(load64(ths + i * 8)); i = i + 1; }
+    var cbad = 0;
+    var cdone = 0;
+    i = 0;
+    while (i < NT) {
+        cbad = cbad + load64(_cc_bad + i * 8);
+        cdone = cdone + load64(_cc_done + i * 8);
+        i = i + 1;
+    }
+    assert_eq(cbad, 0, "8 concurrent keypair / sign / verify / x25519 callers match the serial results");
+    assert_eq(cdone, NT * 3, "every worker ran all 3 rounds");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

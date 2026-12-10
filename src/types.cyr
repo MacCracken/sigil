@@ -48,9 +48,14 @@ fn hash_alg_name(alg): i64 {
 # value 2 is intentionally left unassigned rather than
 # renumbered so that any persisted state carrying `level: 3`
 # (Unverified) or `level: 4` (Revoked) decodes identically
-# pre- and post-3.0. Old `level: 2` entries decode as
-# "unknown" / rank 0 — safe degraded default for a deprecated
-# level.
+# pre- and post-3.0. Old `level: 2` entries decode as "unknown".
+#
+# 3.14.1 (EDX-4): an unknown level ranks -1, below Revoked, and
+# trust_level_ge fails closed on it in either position. Until
+# 3.14.1 it ranked 0, Revoked's rank — harmless for an artifact's
+# level, but a policy whose minimum was 2 (a pre-3.0 config) or any
+# other unknown value was met by everything, revoked artifacts
+# included.
 
 enum TrustLevel {
     TRUST_SYSTEM_CORE = 0;
@@ -60,19 +65,26 @@ enum TrustLevel {
 }
 
 # Maps a TrustLevel enum value to its comparable integer rank
-# (SystemCore=4 > Verified=3 > Unverified=1 > Revoked=0).
+# (SystemCore=4 > Verified=3 > Unverified=1 > Revoked=0), or -1 for a value that is not a
+# TrustLevel, the removed Community value 2 included (3.14.1; it was 0, Revoked's rank).
 fn trust_level_rank(level): i64 {
     if (level == TRUST_SYSTEM_CORE) { return 4; }
     if (level == TRUST_VERIFIED) { return 3; }
     if (level == TRUST_UNVERIFIED) { return 1; }
     if (level == TRUST_REVOKED) { return 0; }
-    return 0;
+    return 0 - 1;
 }
 
-# Returns 1 if trust level `a` ranks at least as high as `b`, else 0.
-fn trust_level_ge(a, b): i64 {
-    if (trust_level_rank(a) >= trust_level_rank(b)) { return 1; }
-    return 0;
+# Returns 1 if trust level `a` ranks at least as high as `b`, else 0. Fails closed on a value
+# that is not a TrustLevel: an unknown `b` is a minimum nothing meets, and an unknown `a` meets
+# nothing (3.14.1; both ranked as Revoked, so an unknown minimum was met by every level).
+fn trust_level_ge(a, b): bool {
+    var rb = trust_level_rank(b);
+    if (rb < 0) { return false; }
+    var ra = trust_level_rank(a);
+    if (ra < 0) { return false; }
+    if (ra >= rb) { return true; }
+    return false;
 }
 
 # Returns a static display name C-string for a TrustLevel enum value
@@ -143,17 +155,32 @@ fn artifact_type_name(t): i64 {
 #   +64  required_sig_alg      (i64, SignatureAlgorithm enum)
 #
 # required_sig_alg added in 2.10.0 alongside ML-DSA-65 landing.
-# Default is SIG_ALG_ED25519 so legacy policies behave exactly as
-# before. Consumers opting in to PQC set it to SIG_ALG_HYBRID
-# (requires both Ed25519 and ML-DSA-65 signatures to verify) or
-# SIG_ALG_ML_DSA_65 (PQC-only, future state).
+# Default is SIG_ALG_ED25519. Artifact signatures are Ed25519 over
+# the SHA-256 hex digest and nothing else: TrustedArtifact holds no
+# ML-DSA-65 signature and the keyring no ML-DSA-65 key. So a policy
+# that requires SIG_ALG_HYBRID or SIG_ALG_ML_DSA_65, or names a
+# hash_algorithm other than HASH_ALG_SHA256, cannot be met, and
+# sv_verify_* fail every artifact under it, under every enforcement
+# mode, with a failed "sig_alg" check (3.14.1, VT-7 / MLDSA-1).
+# Until 3.14.1 this comment promised that SIG_ALG_HYBRID required
+# both signatures, while sv_verify_* never read the field and
+# accepted Ed25519-only artifacts. policy_is_enforceable reports
+# whether a policy can be met.
+#
+# An enforcement value that is not a TrustEnforcement is enforced
+# as ENFORCE_STRICT, and a minimum_trust_level that is not a
+# TrustLevel fails every artifact under every mode (3.14.1, EDX-4 /
+# VT-10; both failed open before). The setters store any value as
+# given, so a caller can read back what it configured.
 
 # Allocates a 72-byte TrustPolicy with secure defaults: strict
 # enforcement, minimum trust Verified, unsigned artifacts rejected,
 # verify-on-boot/install/execute and revocation checks all on, SHA-256,
-# and Ed25519 as the required signature algorithm. Returns the pointer.
+# and Ed25519 as the required signature algorithm. Returns the pointer, or 0 if memory for it
+# cannot be allocated.
 fn trust_policy_new(): i64 {
     var p = fl_alloc(72);
+    if (p == 0) { return 0; }
     store64(p, ENFORCE_STRICT);
     store64(p + 8, TRUST_VERIFIED);
     store64(p + 16, 0);
@@ -185,9 +212,11 @@ fn policy_hash_alg(p): i64 { return load64(p + 56); }
 # Returns the required signature algorithm (SignatureAlgorithm) of `p`.
 fn policy_required_sig_alg(p): i64 { return load64(p + 64); }
 
-# Sets the enforcement mode of policy `p` to `v`; returns `p`.
+# Sets the enforcement mode of policy `p` to `v`; returns `p`. A value that is not a
+# TrustEnforcement is stored as given and enforced as ENFORCE_STRICT (3.14.1).
 fn policy_set_enforcement(p, v): i64 { store64(p, v); return p; }
-# Sets the minimum acceptable trust level of policy `p` to `v`; returns `p`.
+# Sets the minimum acceptable trust level of policy `p` to `v`; returns `p`. A value that is not
+# a TrustLevel is stored as given and makes sv_verify_* fail every artifact (3.14.1).
 fn policy_set_min_trust(p, v): i64 { store64(p + 8, v); return p; }
 # Sets the allow-unsigned flag of policy `p` to `v`; returns `p`.
 fn policy_set_allow_unsigned(p, v): i64 { store64(p + 16, v); return p; }
@@ -199,10 +228,24 @@ fn policy_set_verify_on_install(p, v): i64 { store64(p + 32, v); return p; }
 fn policy_set_verify_on_execute(p, v): i64 { store64(p + 40, v); return p; }
 # Sets the revocation-check flag of policy `p` to `v`; returns `p`.
 fn policy_set_revocation_check(p, v): i64 { store64(p + 48, v); return p; }
-# Sets the hash algorithm of policy `p` to `v`; returns `p`.
+# Sets the hash algorithm of policy `p` to `v`; returns `p`. Only HASH_ALG_SHA256 can be met:
+# any other value makes sv_verify_* fail every artifact (3.14.1).
 fn policy_set_hash_alg(p, v): i64 { store64(p + 56, v); return p; }
-# Sets the required signature algorithm of policy `p` to `v`; returns `p`.
+# Sets the required signature algorithm of policy `p` to `v`; returns `p`. Only SIG_ALG_ED25519
+# can be met: SIG_ALG_HYBRID or SIG_ALG_ML_DSA_65 makes sv_verify_* fail every artifact (3.14.1).
 fn policy_set_required_sig_alg(p, v): i64 { store64(p + 64, v); return p; }
+
+# Returns 1 if policy `p` names only what sv_verify_* can enforce, else 0 (3.14.1): its minimum
+# trust level is a TrustLevel, its required signature algorithm is SIG_ALG_ED25519 and its hash
+# algorithm HASH_ALG_SHA256 (artifact signatures are Ed25519 over the SHA-256 hex digest). While
+# this is 0, sv_verify_* fail every artifact under every enforcement mode. An enforcement value
+# that is not a TrustEnforcement does not make it 0: that is enforced as ENFORCE_STRICT.
+fn policy_is_enforceable(p): bool {
+    if (trust_level_rank(load64(p + 8)) < 0) { return false; }
+    if (load64(p + 64) != SIG_ALG_ED25519) { return false; }
+    if (load64(p + 56) != HASH_ALG_SHA256) { return false; }
+    return true;
+}
 
 # ================================================================
 # TrustCheck (24 bytes)
@@ -213,9 +256,11 @@ fn policy_set_required_sig_alg(p, v): i64 { store64(p + 64, v); return p; }
 #   +16  detail   (C-string pointer)
 
 # Allocates a 24-byte TrustCheck recording a named check, its pass/fail
-# result (`passed` 0 or 1), and a `detail` C-string. Returns the pointer.
+# result (`passed` 0 or 1), and a `detail` C-string. Returns the pointer, or 0 if memory for
+# it cannot be allocated.
 fn trust_check_new(name, passed, detail): i64 {
     var tc = fl_alloc(24);
+    if (tc == 0) { return 0; }
     store64(tc, name);
     store64(tc + 8, passed);
     store64(tc + 16, detail);
@@ -249,9 +294,10 @@ fn check_detail(tc): i64 { return load64(tc + 16); }
 
 # Allocates a 48-byte TrustedArtifact for `path` (an ArtifactType and a
 # hex content-hash C-string), with no signature/signer and an initial
-# trust level of Unverified. Returns the pointer.
+# trust level of Unverified. Returns the pointer, or 0 if memory for it cannot be allocated.
 fn trusted_artifact_new(path, artifact_type, content_hash): i64 {
     var a = fl_alloc(48);
+    if (a == 0) { return 0; }
     store64(a, path);
     store64(a + 8, artifact_type);
     store64(a + 16, content_hash);
@@ -293,12 +339,16 @@ fn artifact_set_trust_level(a, level): i64 { store64(a + 40, level); return a; }
 
 # Allocates a 32-byte VerificationResult binding a TrustedArtifact, an
 # overall pass/fail flag, an empty vec of per-check results, and the
-# `verified_at` epoch-seconds timestamp. Returns the pointer.
+# `verified_at` epoch-seconds timestamp. Returns the pointer, or 0 if memory for it cannot be
+# allocated.
 fn verification_result_new(artifact, passed, verified_at): i64 {
+    var checks = vec_new();
+    if (checks == 0) { return 0; }
     var vr = fl_alloc(32);
+    if (vr == 0) { return 0; }
     store64(vr, artifact);
     store64(vr + 8, passed);
-    store64(vr + 16, vec_new());
+    store64(vr + 16, checks);
     store64(vr + 24, verified_at);
     return vr;
 }
@@ -327,18 +377,19 @@ fn vresult_set_passed(vr, passed): i64 {
 }
 
 # ================================================================
-# SigilStats (40 bytes)
+# SigilStats (32 bytes)
 # ================================================================
 # Layout:
 #   +0   total_artifacts   (i64)
 #   +8   verified_count    (i64)
 #   +16  revoked_count     (i64)
-#   +24  trust_level_counts (hashmap pointer)
+#   +24  reserved (always 0; no hashmap is allocated)
 
 # Allocates a SigilStats counter block with all counts zeroed. Returns
-# the pointer.
+# the pointer, or 0 if memory for it cannot be allocated.
 fn sigil_stats_new(): i64 {
     var s = fl_alloc(32);
+    if (s == 0) { return 0; }
     store64(s, 0);
     store64(s + 8, 0);
     store64(s + 16, 0);

@@ -3,23 +3,27 @@
 # Sigil 3.2.5 — bite 5 of the TEE attestation arc (origin:
 # `docs/development/3.2-tee-arc.md`).
 #
-# TDX quotes share the SGX DCAP signature-section layout — the
-# quoting enclave that signs a TD-quote runs on Intel SGX
-# hardware on the same host, so the AK / PCK / QE-report dance is
-# byte-identical to SGX (see `src/sgx.cyr`). What differs:
+# The quoting enclave that signs a TD-quote (Intel's TD-QE) runs on
+# Intel SGX hardware on the same host, so the AK / PCK / QE-report
+# checks are the SGX ones (see `src/sgx.cyr`). What differs:
 #   • Header byte 0..1: version = 4 (vs SGX's 3)
 #   • Header byte 4..7: tee_type = 0x00000081 (TDX) (vs SGX's
 #     all-zero reserved word)
 #   • Quote body: a 584-byte TD_QUOTE_BODY (vs SGX's 384-byte
 #     EnclaveReport) carrying MRTD / MRSEAM / RTMR0..3 etc.
+#   • Signature section: after the signature and the AK, a v4 quote
+#     carries a Certification Data header {u16 type = 6, u32 size}
+#     — QE Report Certification Data — which wraps the QE report,
+#     its PCK signature, the QE auth data and the inner Certification
+#     Data {u16 type = 5, u32 size, PCK chain}. A v3 SGX quote has the
+#     QE report straight after the AK. Until 3.14.1 this parser read
+#     the v3 layout, so it refused every genuine TDX quote (TEE-2).
 #
-# Scope (per the 3.2.3 / 3.2.4 pattern): parser-only with a
-# verify orchestrator that takes a pre-validated PCK pubkey. The
-# X.509 chain walk from the in-quote PCK leaf up to Intel SGX
-# Root CA is currently the caller's responsibility — TDX shares
-# the SGX cert chain so reusing kavach's external walk is the
-# natural fit. Owning the walk inside sigil is a roadmap backlog
-# item ("TDX / SGX in-quote PCK X.509 chain walk").
+# Scope: the parser, the three internal signature checks against a
+# caller-trusted PCK key (`tdx_quote_verify_with_pck`), and since 3.5
+# the end-to-end `tdx_quote_verify_full(_into)`, which walks the
+# in-quote PCK chain to the caller's Intel SGX Root CA and, since
+# 3.14.1, requires Intel's TD-QE identity in the QE report.
 #
 # Both att_key_type variants are supported as of 3.5:
 #   • att_key_type = 2 (ECDSA P-256 / SHA-256) — TDX 1.0 default.
@@ -33,7 +37,9 @@
 # bytes 32..63 zero — the P-256 layout carried over. The 64-byte slot
 # could hold the full 48-byte digest; no real type-3 quote has been
 # available to check Intel's layout against (only a synthesized
-# fixture), so revisit this if one differs.
+# fixture), so revisit this if one differs. Intel's own verifier
+# (DCAP QVL, QuoteConstants.h ALLOWED_ATTESTATION_KEY_TYPES) accepts
+# type 2 only.
 #
 # Surface:
 #   fn tdx_quote_parse(buf, buf_len, out): i64
@@ -43,58 +49,105 @@
 #         AK→quote-body). PCK pubkey is 64 B raw Qx||Qy big-
 #         endian, externally validated by the caller's X.509
 #         chain walk. Dispatches internally on att_key_type to
-#         the P-256 or P-384 AK path.
+#         the P-256 or P-384 AK path. Does NOT check which enclave
+#         the QE report belongs to: see
+#         `tdx_quote_qe_identity_is_intel`.
 #   fn tdx_quote_verify_full(quote, root_ca_der, root_ca_der_len,
 #                              now_unix): i64
 #       — end-to-end: parses the in-quote PEM PCK chain (must be
 #         cert_data_type 5), walks it anchored at the caller-
-#         provided Intel SGX Root CA, extracts the PCK pubkey
-#         from the leaf, and chains into tdx_quote_verify_with_pck.
+#         provided Intel SGX Root CA, requires Intel's TD-QE
+#         identity, extracts the PCK pubkey from the leaf, and
+#         chains into tdx_quote_verify_with_pck. TCB Info, the PCK
+#         CRL and the TD policy stay the caller's job.
+#
+# Layout of the v4 signature section (Intel DCAP DCAP_1.16
+# QuoteVerification/QVL/Src/AttestationLibrary/src/QuoteVerification/
+# QuoteConstants.h: PCK_ID_QE_REPORT_CERTIFICATION_DATA = 6,
+# PCK_ID_PCK_CERT_CHAIN = 5; google/go-tdx-guest abi/abi.go:
+# qeReportCertificationDataType = 0x6; checked against a production
+# quote, go-tdx-guest testing/testdata/tdx_prod_quote_SPR_E4.dat):
+#   signature_data_len (u32 LE)
+#   ecdsa_signature (64 or 96 B)      — over header || TD body, by AK
+#   attestation_key (64 or 96 B)      — Qx || Qy of AK
+#   certification_data_type (u16 LE)  — 6
+#   certification_data_size (u32 LE)  — the rest of the section
+#     qe_report (384 B)               — the TD-QE's enclave report
+#     qe_report_signature (64 B)      — over qe_report, by the PCK
+#     qe_auth_data_size (u16 LE) + qe_auth_data
+#     qe_cert_data_type (u16 LE)      — 5 (PCK chain, PEM)
+#     qe_cert_data_size (u32 LE) + qe_cert_data
 
 # ================================================================
 # Format constants
 # ================================================================
 
-var TDX_QUOTE_HEADER_SIZE        = 48;
-var TDX_QUOTE_BODY_SIZE          = 584;   # TD_QUOTE_BODY
-var TDX_QUOTE_SIGNED_PREFIX_SIZE = 632;   # header + body
+const TDX_QUOTE_HEADER_SIZE = 48;
+const TDX_QUOTE_BODY_SIZE = 584;   # TD_QUOTE_BODY
+const TDX_QUOTE_SIGNED_PREFIX_SIZE = 632;   # header + body
 
 # Per-attestation-key widths. att_key_type=2 → P-256 (64 B); =3 → P-384 (96 B).
-var TDX_AK_SIZE_P256             = 64;
-var TDX_AK_SIZE_P384             = 96;
-var TDX_ECDSA_SIG_SIZE_P256      = 64;
-var TDX_ECDSA_SIG_SIZE_P384      = 96;
+const TDX_AK_SIZE_P256 = 64;
+const TDX_AK_SIZE_P384 = 96;
+const TDX_ECDSA_SIG_SIZE_P256 = 64;
+const TDX_ECDSA_SIG_SIZE_P384 = 96;
 
 # Legacy aliases retained for outside-module call sites that
 # already use the P-256 names (the original 3.2.5 surface).
-var TDX_AK_SIZE                  = 64;
-var TDX_ECDSA_SIG_SIZE           = 64;
+const TDX_AK_SIZE = 64;
+const TDX_ECDSA_SIG_SIZE = 64;
 
-var TDX_MIN_QUOTE_SIZE           = 48 + 584 + 4 + 64 + 64 + 384 + 64 + 2 + 2 + 4;
+# header + body + sig_data_len + sig + AK + {type 6, size} + qe_report + qe_report_sig +
+# auth size + {type, size} of the inner certification data.
+var TDX_MIN_QUOTE_SIZE           = 48 + 584 + 4 + 64 + 64 + 6 + 384 + 64 + 2 + 2 + 4;
 
-var TDX_QUOTE_VERSION_V4         = 4;
-var TDX_ATT_KEY_TYPE_ECDSA_P256  = 2;
-var TDX_ATT_KEY_TYPE_ECDSA_P384  = 3;
-var TDX_TEE_TYPE_TDX             = 0x81;
+const TDX_QUOTE_VERSION_V4 = 4;
+const TDX_ATT_KEY_TYPE_ECDSA_P256 = 2;
+const TDX_ATT_KEY_TYPE_ECDSA_P384 = 3;
+const TDX_TEE_TYPE_TDX = 0x81;
 # qe_cert_data_type 5 = PCK Cert Chain (PEM) — Intel DCAP spec.
-var TDX_CERT_TYPE_PCK_PEM        = 5;
+const TDX_CERT_TYPE_PCK_PEM = 5;
+# Certification Data type 6 = QE Report Certification Data — the v4 wrapper around the QE
+# report, its signature, the auth data and the type-5 PCK chain.
+const TDX_CERT_TYPE_QE_REPORT = 6;
+
+# Header offset of the 16-byte qe_vendor_id; QE report field offsets (SGX enclave report).
+const TDX_HEADER_OFF_QE_VENDOR_ID = 12;
+const TDX_QE_OFF_MISC_SELECT = 16;
+const TDX_QE_OFF_ATTRIBUTES = 48;
+const TDX_QE_OFF_MR_SIGNER = 128;
+const TDX_QE_OFF_ISV_PROD_ID = 256;
+const TDX_QE_OFF_ISV_SVN = 258;
+
+# Intel's TD quoting enclave (TD-QE) identity, which `tdx_quote_verify_full` requires of the QE
+# report (TEE-1, 3.14.1). It is NOT the SGX QE3's: a different MRSIGNER and ISVPRODID 2.
+#   MRSIGNER and ISVPRODID: Intel PCS TD-QE Identity, GET
+#     https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity (id "TD_QE", read
+#     2026-12-10) — "mrsigner":"DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5",
+#     "isvprodid":2; the same values are in google/go-tdx-guest
+#     testing/testdata/sample_qeIdentity_response and in the QE report of the production quote
+#     testing/testdata/tdx_prod_quote_SPR_E4.dat.
+#   qe_vendor_id: Intel DCAP DCAP_1.16 QuoteConstants.h INTEL_QE_VENDOR_ID (as `src/sgx.cyr`).
+const TDX_INTEL_QE_MRSIGNER_HEX = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5";
+const TDX_INTEL_QE_ISVPRODID = 2;
+const TDX_INTEL_QE_VENDOR_ID_HEX = "939a7233f79c4ca9940a0db3957f0607";
 
 # Field offsets inside TD_QUOTE_BODY (per Intel TDX 1.0 quote spec).
-var TDX_BODY_OFF_TEE_TCB_SVN     = 0;
-var TDX_BODY_OFF_MRSEAM          = 16;
-var TDX_BODY_OFF_MRSEAMSIGNER    = 64;
-var TDX_BODY_OFF_SEAM_ATTRIBUTES = 112;
-var TDX_BODY_OFF_TD_ATTRIBUTES   = 120;
-var TDX_BODY_OFF_XFAM            = 128;
-var TDX_BODY_OFF_MRTD            = 136;
-var TDX_BODY_OFF_MRCONFIGID      = 184;
-var TDX_BODY_OFF_MROWNER         = 232;
-var TDX_BODY_OFF_MROWNERCONFIG   = 280;
-var TDX_BODY_OFF_RTMR0           = 328;
-var TDX_BODY_OFF_RTMR1           = 376;
-var TDX_BODY_OFF_RTMR2           = 424;
-var TDX_BODY_OFF_RTMR3           = 472;
-var TDX_BODY_OFF_REPORT_DATA     = 520;
+const TDX_BODY_OFF_TEE_TCB_SVN = 0;
+const TDX_BODY_OFF_MRSEAM = 16;
+const TDX_BODY_OFF_MRSEAMSIGNER = 64;
+const TDX_BODY_OFF_SEAM_ATTRIBUTES = 112;
+const TDX_BODY_OFF_TD_ATTRIBUTES = 120;
+const TDX_BODY_OFF_XFAM = 128;
+const TDX_BODY_OFF_MRTD = 136;
+const TDX_BODY_OFF_MRCONFIGID = 184;
+const TDX_BODY_OFF_MROWNER = 232;
+const TDX_BODY_OFF_MROWNERCONFIG = 280;
+const TDX_BODY_OFF_RTMR0 = 328;
+const TDX_BODY_OFF_RTMR1 = 376;
+const TDX_BODY_OFF_RTMR2 = 424;
+const TDX_BODY_OFF_RTMR3 = 472;
+const TDX_BODY_OFF_REPORT_DATA = 520;
 
 # ================================================================
 # TdxQuote struct — 256 bytes
@@ -109,11 +162,13 @@ var TDX_BODY_OFF_REPORT_DATA     = 520;
 #   56  signature_data_len
 #   64  ecdsa_sig_off            — raw r||s: 64 B (att_key_type 2) or 96 B (3)
 #   72  ak_off                   — Qx||Qy: 64 B (att_key_type 2) or 96 B (3)
-#   80  qe_report_off            — 384 B (SGX enclave report shape)
+#   80  qe_report_off            — 384 B (SGX enclave report shape), inside
+#                                  the type-6 certification data
 #   88  qe_report_sig_off        — 64 B raw r||s
 #   96  qe_auth_data_off
 #  104  qe_auth_data_len
-#  112  qe_cert_data_type
+#  112  qe_cert_data_type        — the INNER certification data's type
+#                                  (5 = PCK chain); the outer one is always 6
 #  120  qe_cert_data_off
 #  128  qe_cert_data_len
 #  136..255  reserved
@@ -141,6 +196,29 @@ fn _tdx_load_u32(buf, off): i64 {
     | ((load8(buf + off + 1) & 0xFF) << 8)
     | ((load8(buf + off + 2) & 0xFF) << 16)
     | ((load8(buf + off + 3) & 0xFF) << 24);
+}
+
+# Value of one lowercase hex digit, or -1.
+fn _tdx_hex_nibble(c): i64 {
+    if (c >= 48) { if (c <= 57) { return c - 48; } }    # '0'..'9'
+    if (c >= 97) { if (c <= 102) { return c - 87; } }   # 'a'..'f'
+    return 0 - 1;
+}
+
+# 1 if the `n` bytes at `p` equal the 2n lowercase hex digits at `hex`, else 0. Every byte is
+# compared (OR-accumulated, no early exit); a non-hex digit never matches.
+fn _tdx_eq_hex(p, hex, n): i64 {
+    var diff = 0;
+    var i = 0;
+    while (i < n) {
+        var hi = _tdx_hex_nibble(load8(hex + 2 * i) & 0xFF);
+        var lo = _tdx_hex_nibble(load8(hex + 2 * i + 1) & 0xFF);
+        diff = diff | (hi & 0x100) | (lo & 0x100);   # -1 sets bit 8: a non-hex digit
+        diff = diff | ((load8(p + i) & 0xFF) ^ (((hi & 0xF) << 4) | (lo & 0xF)));
+        i = i + 1;
+    }
+    if (diff == 0) { return 1; }
+    return 0;
 }
 
 # ================================================================
@@ -229,14 +307,63 @@ fn tdx_quote_cert_data_ptr(q): i64      { return load64(q + 0) + load64(q + 120)
 # Accessor: qe_cert_data length in bytes (u32 from the quote).
 fn tdx_quote_cert_data_len(q): i64      { return load64(q + 128); }
 
+# Accessor: pointer to the header's 16-byte qe_vendor_id (quote +12). Intel's QE has
+# 939A7233F79C4CA9940A0DB3957F0607.
+fn tdx_quote_qe_vendor_id_ptr(q): i64   { return load64(q + 0) + TDX_HEADER_OFF_QE_VENDOR_ID; }
+
+# Accessor: pointer to the 32-byte MRSIGNER of the QE report (+128). Intel's TD-QE has
+# DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5.
+fn tdx_quote_qe_mr_signer_ptr(q): i64 {
+    return tdx_quote_qe_report_ptr(q) + TDX_QE_OFF_MR_SIGNER;
+}
+
+# Accessor: ISVPRODID of the QE report (u16 at QE report +256); Intel's TD-QE is 2.
+fn tdx_quote_qe_isv_prod_id(q): i64 {
+    return _tdx_load_u16(tdx_quote_qe_report_ptr(q), TDX_QE_OFF_ISV_PROD_ID);
+}
+
+# Accessor: ISVSVN of the QE report (u16 at QE report +258) — the TD-QE's TCB level, which
+# Intel's TD-QE Identity collateral grades (UpToDate / OutOfDate / Revoked).
+fn tdx_quote_qe_isv_svn(q): i64 {
+    return _tdx_load_u16(tdx_quote_qe_report_ptr(q), TDX_QE_OFF_ISV_SVN);
+}
+
+# Accessor: pointer to the 16-byte ATTRIBUTES of the QE report (+48); compare under the mask
+# from Intel's TD-QE Identity collateral.
+fn tdx_quote_qe_attributes_ptr(q): i64 {
+    return tdx_quote_qe_report_ptr(q) + TDX_QE_OFF_ATTRIBUTES;
+}
+
+# Accessor: MISCSELECT of the QE report (u32 at QE report +16); compare under the mask from
+# Intel's TD-QE Identity collateral.
+fn tdx_quote_qe_misc_select(q): i64 {
+    return _tdx_load_u32(tdx_quote_qe_report_ptr(q), TDX_QE_OFF_MISC_SELECT);
+}
+
+# 1 if a parsed quote's QE is Intel's TD-QE: header qe_vendor_id
+# 939A7233F79C4CA9940A0DB3957F0607, QE report MRSIGNER
+# DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5 and ISVPRODID 2; else 0
+# (also for a struct `tdx_quote_parse` did not fill). Reads the fields only: the QE report is
+# authenticated by `tdx_quote_verify_with_pck`'s PCK check.
+fn tdx_quote_qe_identity_is_intel(q): i64 {
+    if (tdx_quote_buf(q) == 0) { return 0; }
+    var ok = _tdx_eq_hex(tdx_quote_qe_vendor_id_ptr(q), TDX_INTEL_QE_VENDOR_ID_HEX, 16);
+    ok = ok & _tdx_eq_hex(tdx_quote_qe_mr_signer_ptr(q), TDX_INTEL_QE_MRSIGNER_HEX, 32);
+    if (tdx_quote_qe_isv_prod_id(q) != TDX_INTEL_QE_ISVPRODID) { ok = 0; }
+    return ok;
+}
+
 # ================================================================
 # tdx_quote_parse — single-pass linear walk.
 # ================================================================
 
-# Parse a TDX v4 quote (`buf_len` bytes at `buf`) into the 256-byte TdxQuote at `out`.
-# Returns 1 on success; 0 if malformed or unsupported (version != 4, tee_type != 0x81,
-# att_key_type not 2/3, or bad lengths). Byte fields are not copied: accessors point into
-# `buf`, which must outlive `out`. On 0, `out` may be partly filled and must not be used.
+# Parse a TDX v4 quote (`buf_len` bytes at `buf`, exactly the quote: no padding after its
+# signature section) into the 256-byte TdxQuote at `out`. The signature section must be Intel's
+# v4 layout: sig || AK || Certification Data type 6 wrapping the QE report, its signature, the
+# auth data and the inner certification data. Returns 1 on success; 0 if malformed or
+# unsupported (version != 4, tee_type != 0x81, att_key_type not 2/3, outer type != 6, or bad
+# lengths). Byte fields are not copied: accessors point into `buf`, which must outlive `out`.
+# On 0, `out` is left all zero, which every verify entry point refuses.
 fn tdx_quote_parse(buf, buf_len, out): i64 {
     memset(out, 0, 256);
 
@@ -260,13 +387,8 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
         sig_w = TDX_ECDSA_SIG_SIZE_P384;
     }
 
-    store64(out + 0,  buf);
-    store64(out + 8,  buf_len);
-    store64(out + 16, version);
-    store64(out + 24, att_key_type);
-    store64(out + 32, tee_type);
-    store64(out + 40, 0);
-    store64(out + 48, TDX_QUOTE_HEADER_SIZE);
+    # Nothing is stored into `out` until every check has passed (bottom of the function), so
+    # a refused quote leaves no buffer pointer for a verify call to use (3.14.1, TEE-3).
 
     # signature_data_len
     var sig_len_off = TDX_QUOTE_HEADER_SIZE + TDX_QUOTE_BODY_SIZE;
@@ -280,26 +402,34 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
     # Fixed-part minimum depends on att_key_type. The QE report's
     # own signature (qe_report_sig) is always 64 B (Intel PCK is
     # P-256 across all variants); only ecdsa_sig + ak widen.
-    var sig_min_fixed = sig_w + ak_w + 384 + TDX_ECDSA_SIG_SIZE_P256
+    var sig_min_fixed = sig_w + ak_w + 6 + 384 + TDX_ECDSA_SIG_SIZE_P256
     + 2 + 2 + 4;
     if (sig_data_len < sig_min_fixed) { return 0; }
-
-    store64(out + 56, sig_data_len);
 
     var cur = sig_data_off;
     var sig_section_end = sig_data_off + sig_data_len;
 
     # ecdsa_signature (64 or 96 B per att_key_type)
-    store64(out + 64, cur);
+    var ecdsa_sig_off = cur;
     cur = cur + sig_w;
     # attestation_key (64 or 96 B per att_key_type)
-    store64(out + 72, cur);
+    var ak_off = cur;
     cur = cur + ak_w;
+
+    # Certification Data: u16 type (6 = QE Report Certification Data) + u32 size, spanning the
+    # rest of the signature section exactly. sig_min_fixed puts these 6 bytes, the QE report
+    # and its signature inside the section.
+    var outer_type = _tdx_load_u16(buf, cur);
+    var outer_len  = _tdx_load_u32(buf, cur + 2);
+    if (outer_type != TDX_CERT_TYPE_QE_REPORT) { return 0; }
+    if (cur + 6 + outer_len != sig_section_end) { return 0; }
+    cur = cur + 6;
+
     # qe_report (384 B — SGX enclave report shape)
-    store64(out + 80, cur);
+    var qe_report_off = cur;
     cur = cur + 384;
     # qe_report_signature (64 B — always P-256, Intel PCK is P-256)
-    store64(out + 88, cur);
+    var qe_report_sig_off = cur;
     cur = cur + TDX_ECDSA_SIG_SIZE_P256;
 
     # qe_auth_data: u16 size + bytes
@@ -307,17 +437,33 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
     var auth_len = _tdx_load_u16(buf, cur);
     if (auth_len < 0) { return 0; }
     if (cur + 2 + auth_len > sig_section_end) { return 0; }
-    store64(out + 96, cur + 2);
-    store64(out + 104, auth_len);
+    var auth_off = cur + 2;
     cur = cur + 2 + auth_len;
 
-    # qe_cert_data: u16 type + u32 size + bytes
+    # Inner certification data (type 5 = PCK chain for verify_full): u16 type + u32 size +
+    # bytes, ending exactly where the type-6 span (= the signature section) ends.
     if (cur + 6 > sig_section_end) { return 0; }
     var cert_type = _tdx_load_u16(buf, cur);
     var cert_len  = _tdx_load_u32(buf, cur + 2);
     if (cert_len < 0) { return 0; }
     if (cur + 6 + cert_len > sig_section_end) { return 0; }
     if (cur + 6 + cert_len != sig_section_end) { return 0; }
+
+    # Every check passed: fill the struct.
+    store64(out + 0,  buf);
+    store64(out + 8,  buf_len);
+    store64(out + 16, version);
+    store64(out + 24, att_key_type);
+    store64(out + 32, tee_type);
+    store64(out + 40, 0);
+    store64(out + 48, TDX_QUOTE_HEADER_SIZE);
+    store64(out + 56, sig_data_len);
+    store64(out + 64, ecdsa_sig_off);
+    store64(out + 72, ak_off);
+    store64(out + 80, qe_report_off);
+    store64(out + 88, qe_report_sig_off);
+    store64(out + 96, auth_off);
+    store64(out + 104, auth_len);
     store64(out + 112, cert_type);
     store64(out + 120, cur + 6);
     store64(out + 128, cert_len);
@@ -332,7 +478,7 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
 # ================================================================
 
 # SGX-style report-data offset inside the QE report.
-var TDX_QE_REPORT_OFF_REPORT_DATA = 320;
+const TDX_QE_REPORT_OFF_REPORT_DATA = 320;
 
 # Concurrency (audit H2): this path keeps NO module-level mutable state.
 # The binding hash is streamed (SHA-256 or SHA-384 over AK then
@@ -346,9 +492,10 @@ var TDX_QE_REPORT_OFF_REPORT_DATA = 320;
 # Verify a successfully parsed quote against a caller-trusted PCK key (`pck_pk`: 64-byte BE
 # P-256 Qx||Qy): PCK sig over the QE report, AK binding in QE report_data, AK sig over
 # header || TD body (632 B); the AK steps use SHA-384 / P-384 when att_key_type is 3.
-# Returns 1 iff all pass, else 0. Thread-safe: all scratch is per-call stack, provided the
-# SHA-256 / SHA-512 and ECDSA P-256 / P-384 tables are warmed on the main thread before
-# fan-out (e.g. one serial verify; ADR 0007).
+# Returns 1 iff all pass, else 0. It does not check the QE's identity — the PCK certifies any
+# enclave with PROVISIONKEY — so a caller of this function also requires
+# `tdx_quote_qe_identity_is_intel(quote) == 1` (`tdx_quote_verify_full` does). Thread-safe:
+# all scratch is per-call stack and the lazy SHA / ECDSA tables are once-guarded.
 fn tdx_quote_verify_with_pck(quote, pck_pk): i64 {
     # A struct that tdx_quote_parse never filled has no buffer: every accessor below would
     # dereference an address near 0 (3.13.1).
@@ -437,10 +584,19 @@ fn tdx_quote_verify_with_pck(quote, pck_pk): i64 {
 # tdx_quote_verify_full — end-to-end verify (3.5).
 #
 # TDX shares the SGX PCK cert chain, so structurally identical to
-# `sgx_quote_verify_full`: parses the in-quote PEM PCK chain via
+# `sgx_quote_verify_full`: requires Intel's TD-QE identity (3.14.1,
+# TEE-1), parses the in-quote PEM PCK chain via
 # `pem_decode_certs`, anchors verification on the caller-provided
 # Intel SGX Root CA via `x509_verify_chain`, extracts the PCK
 # pubkey from the leaf and chains into `tdx_quote_verify_with_pck`.
+#
+# What this does NOT decide, and stays the caller's job (Intel's
+# collateral, fetched from Intel PCS): TCB Info for the PCK
+# certificate's TCB level and the TD body's TEE_TCB_SVN (an
+# OutOfDate or Revoked platform verifies here); the TD-QE's ISVSVN
+# TCB level and its MISCSELECT / ATTRIBUTES under Intel's masks
+# (`tdx_quote_qe_*` accessors); the PCK CRL and Root CA CRL; the TD
+# policy (MRTD, RTMRs, MRCONFIGID / MROWNER, TDATTRIBUTES.DEBUG).
 #
 # The internal verify automatically dispatches on att_key_type
 # (type=2 → P-256/SHA-256, type=3 → P-384/SHA-384), so both TDX 1.0
@@ -453,26 +609,40 @@ fn tdx_quote_verify_with_pck(quote, pck_pk): i64 {
 # use.
 # ================================================================
 
-var TDX_VERIFY_FULL_MAX_CERTS = 4;
+const TDX_VERIFY_FULL_MAX_CERTS = 4;
 
-fn _tdx_cert_is_self_issued(c): i64 {
+fn _tdx_cert_is_self_issued(c): bool {
     var buf = load64(c + 0);
     var iss_off = load64(c + 48); var iss_len = load64(c + 56);
     var sub_off = load64(c + 64); var sub_len = load64(c + 72);
     return _x509_dn_eq(buf, iss_off, iss_len, buf, sub_off, sub_len);
 }
 
-# tdx_quote_verify_full — one-shot wrapper (global bump scratch). NOT thread-safe.
+# tdx_quote_verify_full_into with `arena` 0: per-call scratch comes from the global bump heap
+# and stays there, so a loop uses the `_into` form. Thread-safe (the bump allocator is locked).
+# Returns 1 iff the quote verifies, as `tdx_quote_verify_full_into`.
 fn tdx_quote_verify_full(quote, root_ca_der, root_ca_der_len, now_unix): i64 {
     return tdx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, 0);
 }
 
-# tdx_quote_verify_full_into — drift-free variant: all per-call scratch is drawn from the caller's
-# `arena` (stdlib handle; `arena == 0` ⇒ global bump). Returns 1 on full success, 0 otherwise.
-# 3.7.3. Safe to call from several threads, each with its own arena, once one call has run on the
-# main thread (the lazy PEM / SHA / ECDSA tables); the chain check's digest is per-call since
-# 3.13.1.
+# Verify a parsed TDX v4 quote end to end: the in-quote PCK chain (inner certification data
+# type 5, PEM) must chain to the caller's Intel SGX Root CA (`root_ca_der`), the QE report must
+# be Intel's TD-QE (`tdx_quote_qe_identity_is_intel`: qe_vendor_id, MRSIGNER, ISVPRODID 2), and
+# the three `tdx_quote_verify_with_pck` checks must pass under the PCK leaf's key. Returns 1 iff
+# all pass, else 0 (incl. `arena` exhaustion). `now_unix` 0 skips the validity windows. NOT
+# checked — the caller's job: TCB Info for the PCK certificate and TEE_TCB_SVN, the TD-QE's
+# ISVSVN TCB level, the PCK and Root CA CRLs, and the TD policy (MRTD / RTMRs / TDATTRIBUTES
+# DEBUG). Scratch comes from `arena` (`arena_reset` between calls; 0 = global bump heap).
+# Thread-safe with one arena per thread.
 fn tdx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, arena): i64 {
+    # A struct tdx_quote_parse never filled, or refused, has no buffer.
+    if (tdx_quote_buf(quote) == 0) { return 0; }
+    # Step 0 — the QE report must be Intel's TD quoting enclave. The PCK signs the report of
+    # any enclave with PROVISIONKEY, so without this a host-launched enclave could vouch for an
+    # AK of its choosing (TEE-1, 3.14.1). Every step must pass, so the order is not a matter
+    # of safety.
+    if (tdx_quote_qe_identity_is_intel(quote) != 1) { return 0; }
+
     # Step 1 — cert_data_type must be PEM PCK chain.
     if (tdx_quote_cert_data_type(quote) != TDX_CERT_TYPE_PCK_PEM) { return 0; }
 

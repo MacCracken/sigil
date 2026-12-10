@@ -1,0 +1,115 @@
+# revocation_api.tcyr — the 3.14.1 revocation API additions.
+#
+#   POLSYS-6   rl_load_bad_count / crl_load_bad_count are process globals, so a load on another
+#              thread could overwrite the one signal that a CRL lost revocations before this
+#              thread read it. rl_from_jsonl_ex / crl_from_jsonl_ex / rl_load_ex / crl_load_ex
+#              hand the count back through a caller pointer instead.
+#   SWEEP-12   crl_is_stale read an unknown clock (clock_epoch_secs() == 0, an agnos RTC that
+#              cannot be read) as "not stale"; unknown time now means stale (_crl_is_stale_at).
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+include "tests/threads.cyr"
+
+var RA_ROUNDS = 400;
+
+var _ra_bad3 = "{\"version\":1,\"issuer\":\"ca\",\"issued_at\":1,\"next_update\":0}\n{\"key_id\":\"k1\"}\n{\"key_id\":x}\n{\"key_id\":\"k2\"\n{\"content_hash\":\"sha256:00\"}\n";
+var _ra_bad0 = "{\"version\":1,\"issuer\":\"ca\",\"issued_at\":1,\"next_update\":0}\n{\"key_id\":\"k1\"}\n{\"key_id\":\"k2\"}\n";
+var _ra_go = 0;
+var _ra_ready = 0;
+var _ra_wrong = 0;
+
+# Thread body: RA_ROUNDS parses of one CRL text, counting rounds whose per-call bad count is not
+# `want`. arg = 0 parses the 3-bad text, 1 the clean one.
+fn _ra_worker(arg): i64 {
+    var txt = _ra_bad3;
+    var want = 3;
+    if (arg == 1) { txt = _ra_bad0; want = 0; }
+    var n = strlen(txt);
+    atomic_fetch_add(&_ra_ready, 1);
+    while (atomic_load(&_ra_go) == 0) { }
+    var r = 0;
+    while (r < RA_ROUNDS) {
+        var bad = 0 - 1;
+        var c = crl_from_jsonl_ex(txt, n, &bad);
+        if (c == 0) { atomic_fetch_add(&_ra_wrong, 1); }
+        if (bad != want) { atomic_fetch_add(&_ra_wrong, 1); }
+        var rbad = 0 - 1;
+        rl_from_jsonl_ex(txt, n, &rbad);
+        if (rbad != want + 1) { atomic_fetch_add(&_ra_wrong, 1); }   # the header line is bad for rl_*
+        r = r + 1;
+    }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    assert(scratch_init("revapi") != 0, "scratch directory created");
+
+    test_group("POLSYS-6: the _ex loaders hand back their own bad count");
+    var bad = 0 - 1;
+    var c3 = crl_from_jsonl_ex(_ra_bad3, strlen(_ra_bad3), &bad);
+    assert(c3 != 0, "the CRL parses");
+    assert_eq(bad, 3, "three entry lines rejected");
+    if (c3 != 0) { assert_eq(vec_len(crl_entries(c3)), 1, "one kept"); }
+    assert_eq(crl_load_bad_count(), 3, "the global still reports it for single-threaded callers");
+    bad = 0 - 1;
+    var r3 = rl_from_jsonl_ex(_ra_bad3, strlen(_ra_bad3), &bad);
+    assert_eq(bad, 4, "rl_from_jsonl_ex: the header line and the three bad lines");
+    assert_eq(rl_len(r3), 1, "one entry kept");
+    assert_eq(rl_load_bad_count(), 4, "and the global agrees");
+    bad = 0 - 1;
+    assert_eq(crl_from_jsonl_ex("{}\n", 3, &bad), 0, "a CRL with no issuer is refused");
+    assert_eq(bad, 0, "with a bad count of 0");
+    assert(rl_from_jsonl_ex(_ra_bad0, strlen(_ra_bad0), 0) != 0, "a null count pointer is allowed");
+    var p = scratch_path("bad3.crl");
+    file_write_all(p, _ra_bad3, strlen(_ra_bad3));
+    bad = 0 - 1;
+    var cl = crl_load_ex(p, &bad);
+    assert(cl != 0, "crl_load_ex loads");
+    assert_eq(bad, 3, "crl_load_ex count");
+    bad = 0 - 1;
+    var rlx = rl_load_ex(p, &bad);
+    assert(rlx != 0, "rl_load_ex loads");
+    assert_eq(bad, 4, "rl_load_ex count");
+    bad = 0 - 1;
+    assert_eq(rl_load_ex(scratch_path("missing.jsonl"), &bad), 0, "rl_load_ex of a missing file is 0");
+    assert_eq(bad, 0, "with a bad count of 0");
+
+    test_group("POLSYS-6: concurrent loads each read their own count");
+    if (test_threads_concurrent() == 0) {
+        println("  SKIP: thread bodies run inline at thread_create on this target");
+    } else {
+        var t0 = thread_create(&_ra_worker, 0);
+        var t1 = thread_create(&_ra_worker, 1);
+        var t2 = thread_create(&_ra_worker, 0);
+        var t3 = thread_create(&_ra_worker, 1);
+        while (atomic_load(&_ra_ready) < 4) { }
+        atomic_store(&_ra_go, 1);
+        thread_join(t0);
+        thread_join(t1);
+        thread_join(t2);
+        thread_join(t3);
+        assert_eq(atomic_load(&_ra_wrong), 0, "no thread ever saw another load's count");
+    }
+
+    test_group("SWEEP-12: an unknown clock makes a CRL with a next_update stale");
+    var c = crl_new(1, "ca");
+    crl_set_next_update(c, 1000);
+    assert_eq(_crl_is_stale_at(c, 0), 1, "clock 0 (unknown): stale, was fresh");
+    assert_eq(_crl_is_stale_at(c, 0 - 5), 1, "a negative clock: stale");
+    assert_eq(_crl_is_stale_at(c, 999), 0, "before next_update: fresh");
+    assert_eq(_crl_is_stale_at(c, 1000), 0, "at next_update: fresh");
+    assert_eq(_crl_is_stale_at(c, 1001), 1, "after next_update: stale");
+    assert_eq(crl_is_stale(c), 1, "crl_is_stale with the real clock: stale");
+    var cn = crl_new(1, "ca");
+    assert_eq(_crl_is_stale_at(cn, 0), 0, "a CRL with no next_update is never stale");
+    crl_set_next_update(cn, clock_epoch_secs() + 3600);
+    assert_eq(crl_is_stale(cn), 0, "next_update an hour away: fresh");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

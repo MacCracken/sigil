@@ -1,0 +1,198 @@
+# ima_file_integrity.tcyr — ima_verify_file_integrity decodes the security.ima value and hashes
+# the file with sigil's own SHA-256 (3.14.1, audits OSI-8 / SWEEP-10).
+#
+# `getfattr --only-values` prints the attribute's RAW bytes — for a kernel-written digest,
+# 0x04 (IMA_XATTR_DIGEST_NG) 0x04 (HASH_ALGO_SHA256) and 32 digest bytes. The function
+# strlen'd that binary and compared it with sha256sum's 64-character hex, so a correctly hashed
+# file never matched: every one came back Ok(0). The path also reached getfattr and sha256sum
+# with no "--" in front of it.
+#
+# security.* needs root, so the end-to-end rows use a user.* attribute through the internal
+# entry the public one wraps, and run only where /usr/bin/setfattr exists and the scratch
+# filesystem takes user xattrs.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/ima_core.cyr"
+include "src/sha256.cyr"
+include "tests/scratch.cyr"
+
+# SHA-256 of "sigil ima xattr fixture\n" (coreutils sha256sum).
+var FIXTURE_SHA256 = "961ae9c9aa8572229593069e83e95d6f68c9bee0bb9fce452b0ca10c31585380";
+
+fn hexv(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    return c - 87;
+}
+
+fn unhex_into(h, out): i64 {
+    var n = strlen(h) / 2;
+    var i = 0;
+    while (i < n) {
+        store8(out + i, (hexv(load8(h + i * 2)) << 4) | hexv(load8(h + i * 2 + 1)));
+        i = i + 1;
+    }
+    return n;
+}
+
+# Set user attribute `attr` of `path` to the hex value `hexval` with /usr/bin/setfattr.
+# 1 on success, 0 when the tool is missing or the filesystem refuses.
+fn set_attr(path, attr, hexval): i64 {
+    if (sys_access("/usr/bin/setfattr", 1) != 0) { return 0; }
+    var v = str_builder_new();
+    str_builder_add_cstr(v, "0x");
+    str_builder_add_cstr(v, hexval);
+    var args = vec_new();
+    vec_push(args, "/usr/bin/setfattr");
+    vec_push(args, "-n");
+    vec_push(args, attr);
+    vec_push(args, "-v");
+    vec_push(args, str_data(str_builder_build(v)));
+    vec_push(args, "--");
+    vec_push(args, path);
+    var t, r = agnosys_run_checked(args, "setfattr");
+    return is_err_result(t) == 0;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("ima_file_integrity") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    var d[32];
+    unhex_into(FIXTURE_SHA256, &d);
+
+    # ============================================================
+    # The xattr decoder
+    # ============================================================
+    test_group("security.ima forms");
+    var x[64];
+    store8(&x, 4);
+    store8(&x + 1, 4);
+    memcpy(&x + 2, &d, 32);
+    assert_eq(_ima_xattr_check(&x, 34, &d), 1, "0x04 0x04 + the file's SHA-256: match");
+    store8(&x + 33, load8(&x + 33) ^ 1);
+    assert_eq(_ima_xattr_check(&x, 34, &d), 0, "one digest bit off: no match");
+    store8(&x + 33, load8(&x + 33) ^ 1);
+    store8(&x + 2, load8(&x + 2) ^ 128);
+    assert_eq(_ima_xattr_check(&x, 34, &d), 0, "first digest byte off: no match");
+    store8(&x + 2, load8(&x + 2) ^ 128);
+    assert_eq(_ima_xattr_check(&x, 33, &d), 0 - 2, "a short SHA-256 value: malformed");
+    assert_eq(_ima_xattr_check(&x, 35, &d), 0 - 2, "a long SHA-256 value: malformed");
+    assert_eq(_ima_xattr_check(&x, 1, &d), 0 - 2, "one byte: malformed");
+    store8(&x + 1, 5);
+    assert_eq(_ima_xattr_check(&x, 50, &d), 0 - 1, "digest-ng SHA-384: not checked here");
+    store8(&x, 3);
+    assert_eq(_ima_xattr_check(&x, 34, &d), 0 - 1, "EVM_IMA_XATTR_DIGSIG (a signature): not checked");
+    store8(&x, 1);
+    assert_eq(_ima_xattr_check(&x, 21, &d), 0 - 1, "IMA_XATTR_DIGEST (SHA-1): not checked");
+    store8(&x, 6);
+    assert_eq(_ima_xattr_check(&x, 34, &d), 0 - 1, "IMA_VERITY_DIGSIG: not checked");
+
+    # ============================================================
+    # sigil's own SHA-256 of the file, and the getfattr argv
+    # ============================================================
+    test_group("file hash and getfattr argv");
+    var fpath = scratch_path("fixture.txt");
+    assert_eq(file_write_all(fpath, "sigil ima xattr fixture\n", 24), 24, "wrote the fixture");
+    var h[32];
+    assert_eq(_ima_sha256_file(fpath, &h), 0, "hashed it");
+    assert_eq(memeq(&h, &d, 32), 1, "the SHA-256 coreutils computes");
+    var bpath = scratch_path("big.bin");
+    var bb = fl_alloc(100000);
+    memset(bb, 90, 100000);
+    file_write_all(bpath, bb, 100000);
+    var h2[32];
+    var h3[32];
+    assert_eq(_ima_sha256_file(bpath, &h2), 0, "a 100,000-byte file streams");
+    sha256(bb, 100000, &h3);
+    assert_eq(memeq(&h2, &h3, 32), 1, "and matches the one-shot hash of its bytes");
+    fl_free(bb);
+    assert(_ima_sha256_file(scratch_path("absent"), &h2) < 0, "a missing file is an error");
+    var av = _ima_getfattr_argv("security.ima", "-x");
+    assert_eq(vec_len(av), 7, "seven argv words");
+    assert_eq(streq(vec_get(av, 0), "/usr/bin/getfattr"), 1, "getfattr by absolute path");
+    assert_eq(streq(vec_get(av, 5), "--"), 1, "\"--\" ends the options");
+    assert_eq(streq(vec_get(av, 6), "-x"), 1, "so a path such as \"-x\" is an operand");
+
+    # ============================================================
+    # End to end over a user.* attribute
+    # ============================================================
+    test_group("end to end (user.ima)");
+    var vstr = str_builder_new();
+    str_builder_add_cstr(vstr, "0404");
+    str_builder_add_cstr(vstr, FIXTURE_SHA256);
+    var good = str_data(str_builder_build(vstr));
+    if (set_attr(fpath, "user.ima", good) == 1) {
+        var t1, v1 = _ima_verify_xattr(fpath, "user.ima");
+        assert_eq(is_err_result(t1), 0, "a digest-ng SHA-256 value is checked");
+        if (is_err_result(t1) == 0) { assert_eq(v1, 1, "and the correctly hashed file MATCHES (was Ok(0))"); }
+        file_write_all(fpath, "sigil ima xattr fixturE\n", 24);
+        var t2, v2 = _ima_verify_xattr(fpath, "user.ima");
+        assert_eq(is_err_result(t2), 0, "a changed file is checked");
+        if (is_err_result(t2) == 0) { assert_eq(v2, 0, "and does not match"); }
+        set_attr(fpath, "user.ima", "030204aabbccdd0002beef");
+        var t3, v3 = _ima_verify_xattr(fpath, "user.ima");
+        assert_eq(is_err_result(t3), 1, "a signature value is Err (not_supported), not Ok(0)");
+        # A file named like an option, reached by a relative path from its own directory.
+        var dash = scratch_path("-n");
+        file_write_all(dash, "sigil ima xattr fixture\n", 24);
+        if (set_attr(dash, "user.ima", good) == 1) {
+            #ifndef CYRIUS_TARGET_WIN
+            var cwd[4096];
+            var cl = xreadlink("/proc/self/cwd", &cwd, 4095);
+            if (cl > 0) {
+                store8(&cwd + cl, 0);
+                assert_eq(sys_chdir(scratch_dir()), 0, "into the scratch directory");
+                var t4, v4 = _ima_verify_xattr("-n", "user.ima");
+                assert_eq(is_err_result(t4), 0, "the relative path \"-n\" is read as a file");
+                if (is_err_result(t4) == 0) { assert_eq(v4, 1, "and matches"); }
+                assert_eq(sys_chdir(&cwd), 0, "cwd restored");
+            } else {
+                println("  SKIP: no /proc/self/cwd");
+            }
+            #endif
+        }
+    } else {
+        println("  SKIP: no /usr/bin/setfattr, or no user xattrs on the scratch filesystem");
+    }
+
+    # ============================================================
+    # The public entry
+    # ============================================================
+    test_group("ima_verify_file_integrity");
+    var e1, ev1 = ima_verify_file_integrity("");
+    assert_eq(is_err_result(e1), 1, "an empty path is Err");
+    var e2, ev2 = ima_verify_file_integrity(scratch_path("absent"));
+    assert_eq(is_err_result(e2), 1, "a missing file is Err");
+    var e3, ev3 = ima_verify_file_integrity(bpath);
+    assert_eq(is_err_result(e3), 1, "a file without security.ima is Err");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

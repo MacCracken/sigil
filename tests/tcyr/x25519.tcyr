@@ -7,6 +7,14 @@
 #   3-6. RFC 7748 §6.1 — full Diffie-Hellman: derive Alice's and
 #        Bob's public keys from the base point, then confirm both
 #        sides compute the same shared secret.
+#   7.   RFC 7748 §5.2 — the iterated vector, after 1 and 1,000 rounds
+#        (every ladder step feeds the next: a field-arithmetic slip anywhere
+#        shows up here).
+#   8.   3.14.1 (SWEEP-6) — a small-order peer point gives the all-zero
+#        secret and x25519 returns -1 with `out` all zero; the RFC vectors
+#        return 0. Non-canonical u (>= p, or with the top bit set) is taken
+#        mod p (RFC 7748 §5). Expected values from an independent Python
+#        model of RFC 7748 §5.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -82,6 +90,81 @@ fn main() {
     var shared_ba[32];
     x25519(&bob_priv, &alice_pub, &shared_ba);
     assert_streq(hex_encode(&shared_ba, 32), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "bob*alice_pub");
+
+    test_group("X25519 return codes on the RFC vectors");
+    var rr[32];
+    assert_eq(x25519(&k1, &u1, &rr), 0, "5.2 v1 returns 0");
+    assert_eq(x25519(&alice_priv, &bob_pub, &rr), 0, "6.1 alice*bob_pub returns 0");
+    assert_eq(x25519_base(&alice_priv, &rr), 0, "x25519_base returns 0");
+
+    # ============================================================
+    # RFC 7748 §5.2 — iterated: k = u = 9, then (k, u) = (x25519(k, u), k)
+    # ============================================================
+    test_group("X25519 §5.2 iterated 1 and 1000");
+    var ik[32];
+    var iu[32];
+    var inext[32];
+    memset(&ik, 0, 32);
+    store8(&ik, 9);
+    memset(&iu, 0, 32);
+    store8(&iu, 9);
+    var it = 0;
+    while (it < 1000) {
+        x25519(&ik, &iu, &inext);
+        memcpy(&iu, &ik, 32);
+        memcpy(&ik, &inext, 32);
+        it = it + 1;
+        if (it == 1) {
+            assert_streq(hex_encode(&ik, 32), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", "rfc7748 5.2 after 1 iteration");
+        }
+    }
+    assert_streq(hex_encode(&ik, 32), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", "rfc7748 5.2 after 1000 iterations");
+
+    test_group("X25519 small-order peer points refused (3.14.1, SWEEP-6)");
+    var lk[32];
+    memset(&lk, 0x41, 32);
+    var lo[32];
+    var lu[32];
+    var lows = alloc(8 * 8);
+    store64(lows, "0000000000000000000000000000000000000000000000000000000000000000");
+    store64(lows + 8, "0100000000000000000000000000000000000000000000000000000000000000");
+    store64(lows + 16, "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
+    store64(lows + 24, "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157");
+    store64(lows + 32, "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    store64(lows + 40, "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    store64(lows + 48, "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    store64(lows + 56, "0000000000000000000000000000000000000000000000000000000000000080");
+    var refused = 0;
+    var zeroed = 0;
+    var li = 0;
+    while (li < 8) {
+        hex_decode_into(load64(lows + li * 8), 64, &lu);
+        memset(&lo, 0xAA, 32);
+        if (x25519(&lk, &lu, &lo) == 0 - 1) { refused = refused + 1; }
+        var acc = 0;
+        var bi = 0;
+        while (bi < 32) {
+            acc = acc | (load8(&lo + bi) & 0xFF);
+            bi = bi + 1;
+        }
+        if (acc == 0) { zeroed = zeroed + 1; }
+        li = li + 1;
+    }
+    assert_eq(refused, 8, "all 8 small-order / non-canonical-zero u return -1");
+    assert_eq(zeroed, 8, "and leave out all zero");
+
+    test_group("X25519 non-canonical u is taken mod p");
+    var nc[32];
+    hex_decode_into("f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", 64, &lu);
+    assert_eq(x25519(&lk, &lu, &nc), 0, "u = p + 9: rc 0");
+    assert_streq(hex_encode(&nc, 32), "7a1a4e709bf085ac494aba0469b9b1eda0ab1f78b16aabb79ffeda90623e8522", "u = p + 9 gives x25519(k, 9)");
+    memset(&lu, 0, 32);
+    store8(&lu, 9);
+    x25519(&lk, &lu, &nc);
+    assert_streq(hex_encode(&nc, 32), "7a1a4e709bf085ac494aba0469b9b1eda0ab1f78b16aabb79ffeda90623e8522", "u = 9");
+    memset(&lu, 0xFF, 32);
+    x25519(&lk, &lu, &nc);
+    assert_streq(hex_encode(&nc, 32), "06a147ce33a4cceff70d9c42150cdc508cf30840b63c693be053374d53da4719", "u = ff..ff (top bit masked, then mod p) gives x25519(k, 18)");
 
     return assert_summary();
 }

@@ -18,7 +18,7 @@
 #
 # Zetas table: 256 i32 constants from the pq-crystals reference,
 # stored here as a little-endian hex literal and decoded once into
-# an `alloc`-backed buffer at first use. This pattern mirrors
+# a static 2048-byte module table at first use. This pattern mirrors
 # src/aes_gcm.cyr's S-box bring-up — keeps the fixup count tiny
 # (one literal) and avoids 256 store-and-hope init statements.
 
@@ -26,9 +26,9 @@
 # Module state
 # ================================================================
 
-var _mldsa_zetas = 0;           # alloc'd, 256 * 8 = 2048 bytes, sign-extended i64
-# Init state, advanced only by atomics: 0 = not built, 1 = one thread is
-# building it, 2 = `_mldsa_zetas` is published and read-only forever.
+var _mldsa_zetas_tab: i64[256];  # the 256 sign-extended zetas (2048 B), built once
+var _mldsa_zetas = 0;           # &_mldsa_zetas_tab once published
+# Init state (_sigil_once_*): 0 = not built, 1 = building, 2 = published, read-only forever.
 var _mldsa_ntt_inited = 0;
 
 # ================================================================
@@ -75,36 +75,28 @@ fn _mldsa_decode_i32_le(hex_str, idx): i64 {
 # ================================================================
 # Init — decode the zetas hex literal once into the module buffer.
 # ================================================================
+# The table is static rather than `alloc`'d (3.14.1, finding MLDSA-10):
+# a refused `alloc` would have had the first NTT store through address
+# 0, and a build must not fail between its claim and its publish. It
+# holds public constants, written once and then only read.
 
-# Decode the 256 zetas (ζ^brv8(k) · 2^32 mod Q, centered, ζ = 1753) into a 2048-byte
-# `alloc`'d table on first call; later calls return at once. Returns 0. Thread-safe: the
-# builder wins a 0 → 1 CAS, and racing first callers spin until it publishes state 2.
+# Decode the 256 zetas (ζ^brv8(k) · 2^32 mod Q, centered, ζ = 1753) into the static
+# 2048-byte table on first call; later calls return at once. Returns 0. Thread-safe and
+# race-free on first use (_sigil_once_*, src/crypto_scratch.cyr): one caller builds, racing
+# first callers spin until it publishes. The build cannot fail, so nothing returns between
+# the claim and the publish.
 fn mldsa_ntt_init(): i64 {
-    if (atomic_load(&_mldsa_ntt_inited) == 2) {
-        # x86 loads are acquire already; aarch64 needs the barrier so
-        # the table reads below cannot pass the flag read.
-        #ifdef CYRIUS_ARCH_AARCH64
-        atomic_fence();
-        #endif
-        return 0;
+    if (atomic_load(&_mldsa_ntt_inited) == 2) { return _sigil_once_acquired(); }
+    if (_sigil_once_claim(&_mldsa_ntt_inited) == 0) { return 0; }
+    var tab = &_mldsa_zetas_tab;
+    var hex = _mldsa_zetas_hex();
+    var i = 0;
+    while (i < 256) {
+        store64(tab + i * 8, _mldsa_decode_i32_le(hex, i));
+        i = i + 1;
     }
-    if (atomic_cas(&_mldsa_ntt_inited, 0, 1) == 1) {
-        var tab = alloc(256 * 8);
-        var hex = _mldsa_zetas_hex();
-        var i = 0;
-        while (i < 256) {
-            store64(tab + i * 8, _mldsa_decode_i32_le(hex, i));
-            i = i + 1;
-        }
-        _mldsa_zetas = tab;
-        # Publish: every table store is visible before state 2 is.
-        atomic_fence();
-        atomic_store(&_mldsa_ntt_inited, 2);
-        return 0;
-    }
-    # Lost the race: another thread is building the table (a few µs).
-    while (atomic_load(&_mldsa_ntt_inited) != 2) { }
-    atomic_fence();
+    _mldsa_zetas = tab;
+    _sigil_once_publish(&_mldsa_ntt_inited);
     return 0;
 }
 

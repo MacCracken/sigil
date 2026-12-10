@@ -38,8 +38,10 @@ fn mstatus_name(s): i64 {
 
 # Allocates a 24-byte IntegrityMeasurement with status MSTATUS_PENDING. The `path` and
 # `expected_hash` C-string pointers are stored as-is (not copied). Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn measurement_new(path, expected_hash): i64 {
     var m = fl_alloc(24);
+    if (m == 0) { return 0; }
     store64(m, path);
     store64(m + 8, expected_hash);
     store64(m + 16, MSTATUS_PENDING);
@@ -63,11 +65,14 @@ fn meas_status(m): i64 { return load64(m + 16); }
 
 # Allocates a 24-byte IntegrityPolicy with an empty measurement vec, a 300-second check
 # interval and enforcement off (0). Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn integrity_policy_new(): i64 {
     var p = fl_alloc(24);
+    if (p == 0) { return 0; }
     store64(p, vec_new());
     store64(p + 8, 300);
     store64(p + 16, 0);
+    if (load64(p) == 0) { return 0; }
     return p;
 }
 
@@ -85,8 +90,10 @@ fn ipolicy_set_interval(p, v): i64 { store64(p + 8, v); return p; }
 
 # Appends a new MSTATUS_PENDING measurement of `path` against `expected_hash` (a lowercase
 # SHA-256 hex C-string, as hash_file returns) to policy `p`; duplicates are kept. Returns `p`.
+# Returns 0 with nothing added if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn ipolicy_add(p, path, expected_hash): i64 {
     var m = measurement_new(path, expected_hash);
+    if (m == 0) { return 0; }
     vec_push(load64(p), m);
     return p;
 }
@@ -124,12 +131,16 @@ fn ipolicy_remove(p, path): i64 {
 
 # Allocates a 32-byte IntegrityReport with zero total/verified counts and empty mismatch and
 # error vecs. Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn integrity_report_new(): i64 {
     var r = fl_alloc(32);
+    if (r == 0) { return 0; }
     store64(r, 0);
     store64(r + 8, 0);
     store64(r + 16, vec_new());
     store64(r + 24, vec_new());
+    if (load64(r + 16) == 0) { return 0; }
+    if (load64(r + 24) == 0) { return 0; }
     return r;
 }
 
@@ -144,13 +155,13 @@ fn ireport_mismatches(r): i64 { return load64(r + 16); }
 fn ireport_errors(r): i64 { return load64(r + 24); }
 
 # Returns 1 if report `r` has no mismatches and no errors (an empty report is clean), else 0.
-fn ireport_is_clean(r): i64 {
+fn ireport_is_clean(r): bool {
     if (vec_len(load64(r + 16)) == 0) {
         if (vec_len(load64(r + 24)) == 0) {
-            return 1;
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
 # ================================================================
@@ -163,8 +174,10 @@ fn ireport_is_clean(r): i64 {
 
 # Allocates a 24-byte IntegrityVerifier over `policy` (stored, not copied) with no last report
 # and no callback. Returns the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn integrity_verifier_new(policy): i64 {
     var v = fl_alloc(24);
+    if (v == 0) { return 0; }
     store64(v, policy);
     store64(v + 8, 0);
     store64(v + 16, 0);
@@ -192,19 +205,25 @@ fn iv_set_policy(v, policy): i64 {
     return v;
 }
 
-# Verify a single file against policy
+# Verifies the file at `path` against the first policy measurement for that path: returns
+# MSTATUS_VERIFIED when its SHA-256 matches, MSTATUS_MISMATCH when it does not,
+# MSTATUS_FILE_NOT_FOUND when it cannot be opened or read or is not a regular file (hash_file_into
+# refuses a FIFO or device without blocking; 3.14.1), or MSTATUS_ERROR when the policy has no
+# measurement for `path`. The policy's stored status is left as it was. Hashes into stack
+# buffers, so nothing is left on the heap (3.14.1, POLSYS-13: a 65-byte digest per call was).
 fn iv_verify_file(v, path): i64 {
     var policy = load64(v);
     var measurements = load64(policy);
     var mlen = vec_len(measurements);
+    var hx[72];
+    var hctx[144];
     var i = 0;
     while (i < mlen) {
         var m = vec_get(measurements, i);
         if (streq(load64(m), path) == 1) {
-            var h = hash_file(path);
-            if (h == 0) { return MSTATUS_FILE_NOT_FOUND; }
+            if (hash_file_into(path, &hx, &hctx) == 0) { return MSTATUS_FILE_NOT_FOUND; }
             var expected = load64(m + 8);
-            if (ct_eq_bytes_lens(h, strlen(h), expected, strlen(expected)) == 1) {
+            if (ct_eq_bytes_lens(&hx, 64, expected, strlen(expected)) == 1) {
                 return MSTATUS_VERIFIED;
             }
             return MSTATUS_MISMATCH;
@@ -225,35 +244,50 @@ fn _iv_notify(v, m): i64 {
 # kept as its last report). Each policy measurement's status is updated — Verified, Mismatch
 # or FileNotFound (3.13.1: only Verified was written back, so a file tampered after a clean
 # run still read Verified in meas_status) — and the callback is called once per violation.
+# A path that is not a regular file is a FileNotFound violation, reported without blocking: a
+# FIFO planted at a measured path used to hang the whole run before any later mismatch was
+# reported (3.14.1, POLSYS-4). Each file is hashed into stack buffers (3.14.1, POLSYS-13: every
+# run left a 65-byte digest per file on the never-freed bump heap); the report and its
+# violation copies are allocated per run, and a report the caller no longer holds is not freed.
+# Returns 0 (and the last report is 0) if memory for the report cannot be allocated; a
+# violation whose copy cannot be is still reported, through the policy's own measurement
+# (3.14.1, audit SWEEP-11) — never dropped, which would read as clean.
 fn iv_verify_all(v): i64 {
     var policy = load64(v);
     var measurements = load64(policy);
     var mlen = vec_len(measurements);
     var report = integrity_report_new();
+    if (report == 0) {
+        store64(v + 8, 0);
+        return 0;
+    }
     store64(report, mlen);
 
+    var hx[72];
+    var hctx[144];
     var verified = 0;
     var i = 0;
     while (i < mlen) {
         var m = vec_get(measurements, i);
         var path = load64(m);
-        var h = hash_file(path);
 
-        if (h == 0) {
+        if (hash_file_into(path, &hx, &hctx) == 0) {
             # File not found or error.
             store64(m + 16, MSTATUS_FILE_NOT_FOUND);
             var rm = measurement_new(path, load64(m + 8));
+            if (rm == 0) { rm = m; }          # no copy: report the policy's own entry
             store64(rm + 16, MSTATUS_FILE_NOT_FOUND);
             vec_push(load64(report + 24), rm);
             _iv_notify(v, rm);
         } else {
             var expected = load64(m + 8);
-            if (ct_eq_bytes_lens(h, strlen(h), expected, strlen(expected)) == 1) {
+            if (ct_eq_bytes_lens(&hx, 64, expected, strlen(expected)) == 1) {
                 verified = verified + 1;
                 store64(m + 16, MSTATUS_VERIFIED);
             } else {
                 store64(m + 16, MSTATUS_MISMATCH);
                 var rm = measurement_new(path, expected);
+                if (rm == 0) { rm = m; }      # no copy: report the policy's own entry
                 store64(rm + 16, MSTATUS_MISMATCH);
                 vec_push(load64(report + 16), rm);
                 _iv_notify(v, rm);
@@ -266,12 +300,15 @@ fn iv_verify_all(v): i64 {
     return report;
 }
 
-# Add baseline: hash file and add to policy
+# Hashes the file at `path` (hash_file: a regular file only, refused without blocking
+# otherwise) and appends it to the verifier's policy as a measurement expecting that digest;
+# clears the last report. Returns the digest (a freshly alloc'd hex C-string the policy keeps),
+# or 0 with nothing added if the file cannot be hashed.
 fn iv_add_baseline(v, path): i64 {
     var h = hash_file(path);
     if (h == 0) { return 0; }
     var policy = load64(v);
-    ipolicy_add(policy, path, h);
+    if (ipolicy_add(policy, path, h) == 0) { return 0; }
     store64(v + 8, 0);
     return h;
 }
@@ -284,11 +321,31 @@ fn iv_remove_baseline(v, path): i64 {
     return removed;
 }
 
-# Get tampered files from last report
+# Returns a fresh vec of every violation in the verifier's last report — each MSTATUS_MISMATCH
+# measurement (content changed), then each MSTATUS_FILE_NOT_FOUND one (deleted, unreadable, or
+# no longer a regular file) — or 0 when there is no last report: nothing verified yet, or a
+# baseline or policy change since (iv_add_baseline, iv_remove_baseline, iv_set_policy,
+# iv_import_baseline). Run iv_verify_all first. 3.14.1 (POLSYS-11): it listed mismatches only, so
+# a deleted monitored file raised no alert, it returned an empty vec — "nothing tampered" — when
+# nothing had been verified, and it handed out the report's own vec. The vec is a copy; the
+# measurements in it are the report's.
 fn iv_tampered_files(v): i64 {
     var report = load64(v + 8);
-    if (report == 0) { return vec_new(); }
-    return load64(report + 16);
+    if (report == 0) { return 0; }
+    var out = vec_new();
+    var mm = load64(report + 16);
+    var ee = load64(report + 24);
+    var i = 0;
+    while (i < vec_len(mm)) {
+        vec_push(out, vec_get(mm, i));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < vec_len(ee)) {
+        vec_push(out, vec_get(ee, i));
+        i = i + 1;
+    }
+    return out;
 }
 
 # ================================================================
@@ -301,9 +358,12 @@ fn iv_tampered_files(v): i64 {
 
 # Allocates an 8-byte IntegritySnapshot with an empty vec of BaselineEntry pointers. Returns
 # the pointer.
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn integrity_snapshot_new(): i64 {
     var s = fl_alloc(8);
+    if (s == 0) { return 0; }
     store64(s, vec_new());
+    if (load64(s) == 0) { return 0; }
     return s;
 }
 
@@ -311,8 +371,10 @@ fn integrity_snapshot_new(): i64 {
 fn isnap_entries(s): i64 { return load64(s); }
 
 # BaselineEntry (16 bytes): path + expected_hash
+# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
 fn baseline_entry_new(path, expected_hash): i64 {
     var e = fl_alloc(16);
+    if (e == 0) { return 0; }
     store64(e, path);
     store64(e + 8, expected_hash);
     return e;
@@ -323,30 +385,34 @@ fn bentry_path(e): i64 { return load64(e); }
 # Returns the expected-hash (hex digest) C-string of baseline entry `e`.
 fn bentry_hash(e): i64 { return load64(e + 8); }
 
-# Export current baseline as snapshot
+# Export current baseline as snapshot. Returns 0 if memory for it cannot be allocated.
 fn iv_export_baseline(v): i64 {
     var policy = load64(v);
     var measurements = load64(policy);
     var snap = integrity_snapshot_new();
+    if (snap == 0) { return 0; }
     var entries = load64(snap);
     var mlen = vec_len(measurements);
     var i = 0;
     while (i < mlen) {
         var m = vec_get(measurements, i);
         var be = baseline_entry_new(meas_path(m), meas_expected(m));
+        if (be == 0) { return 0; }            # never a partial baseline
         vec_push(entries, be);
         i = i + 1;
     }
     return snap;
 }
 
-# Import snapshot, replacing current policy measurements
+# Import snapshot, replacing current policy measurements. Returns the entry count, or -1 with
+# the current policy unchanged if memory for the new one cannot be allocated (3.14.1).
 fn iv_import_baseline(v, snap): i64 {
     var policy = load64(v);
     var interval = ipolicy_check_interval(policy);
     var enforce = ipolicy_enforce(policy);
 
     var new_policy = integrity_policy_new();
+    if (new_policy == 0) { return 0 - 1; }
     ipolicy_set_interval(new_policy, interval);
     ipolicy_set_enforce(new_policy, enforce);
 
@@ -355,7 +421,7 @@ fn iv_import_baseline(v, snap): i64 {
     var i = 0;
     while (i < elen) {
         var be = vec_get(entries, i);
-        ipolicy_add(new_policy, bentry_path(be), bentry_hash(be));
+        if (ipolicy_add(new_policy, bentry_path(be), bentry_hash(be)) == 0) { return 0 - 1; }
         i = i + 1;
     }
     store64(v, new_policy);

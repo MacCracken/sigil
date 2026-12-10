@@ -75,6 +75,8 @@ OID_MSGDIGEST     = '1.2.840.113549.1.9.4'
 pe = bytearray(bytes(range(256)))
 pe[0x3c:0x40] = struct.pack('<I', 0x40)
 pe[0x40:0x44] = b'PE\0\0'
+pe[0x46:0x48] = struct.pack('<H', 0)       # NumberOfSections = 0
+pe[0x54:0x56] = struct.pack('<H', 0x98)    # SizeOfOptionalHeader: up to the end of data dir 4
 pe[0x58:0x5a] = struct.pack('<H', 0x20b)
 pe[0xE8:0xF0] = b'\0'*8
 
@@ -100,7 +102,13 @@ spc = SEQ(data, msgdigest)
 
 # ---- signedAttrs: the third-party shape sigil's own signer never emits ----
 attr_ct = SEQ(OID(OID_CONTENTTYPE), SET(OID(OID_SPC_INDIRECT)))
-attr_md = SEQ(OID(OID_MSGDIGEST),   SET(OCT(hashlib.sha256(spc).digest())))
+# Authenticode digests the CONTENTS of SpcIndirectDataContent, without its
+# SEQUENCE tag and length (PKCS#7 v1.5 9.3; EDK2's AuthenticodeVerify strips
+# the header before Pkcs7Verify, osslsigncode hashes the same bytes). Through
+# sigil 3.14.0 this hashed the whole TLV, which is the mistake sigil itself
+# made (AUTH-1), so the fixture agreed with sigil and with nobody else.
+spc_content = spc[2 + (spc[1] & 0x7f if spc[1] & 0x80 else 0):]
+attr_md = SEQ(OID(OID_MSGDIGEST),   SET(OCT(hashlib.sha256(spc_content).digest())))
 # RFC 5652 5.4: signature is over DER(SET OF Attribute) -- explicit 0x31 tag.
 signed_attrs_set = SET(attr_ct, attr_md)
 # [0] IMPLICIT is the SAME length bytes + content with tag 0xA0 instead of

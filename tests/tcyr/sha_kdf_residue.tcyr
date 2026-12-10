@@ -1,0 +1,376 @@
+# sha_kdf_residue.tcyr — HKDF-Expand and the software SHA-256 schedule leave nothing behind (3.14.1).
+#
+# Two dead-stack residues the 3.14.1 audit found (HASHKDF-1, HASHKDF-6):
+#
+#   1. hkdf_expand / hkdf_expand_sha384 ran their own copy of HMAC (`_hkdf_hmac_seg3` /
+#      `_hkdf384_hmac_seg3`) that wiped K' / ipad / opad but not the SHA context nor the inner
+#      hash. The context's final state IS T(i), the output key: TLS 1.3 traffic keys, the SGX
+#      sealing key. hmac_sha256 / hmac_sha384 had wiped both since 3.13.8; the copies had not.
+#      Since 3.14.1 there is one HMAC body per hash (`_hmac_sha256_seg3` / `_hmac_sha384_seg3`),
+#      and HKDF calls it.
+#   2. The software SHA-256 compression never wiped its message schedule W (SHA-512 has since
+#      3.13.1). W[0..15] is the block itself — K^ipad, an inner hash, HMAC_DRBG material.
+#
+# How (the shape of sha_oneshot_wipe.tcyr): _rs_run fills 64 KB of stack below its frame with
+# 0x5a, makes one call one frame further down, and scans that region for the residue as
+# consecutive 8-aligned i64 slots — the OKM as SHA-256 state words (8 x 4 bytes) or SHA-384 state
+# words (6 x 8 bytes), or W[16..31] of the message's single block (16 slots).
+# Controls keep the scan honest: _rs_old_seg3 / _rs_old_seg3_384 are the 3.14.0 HKDF HMAC bodies
+# verbatim (no context wipe) and _rs_old_transform the 3.14.0 software round loop verbatim (no
+# schedule wipe); the scan MUST find their residue, or it is not looking where the frames were.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/hkdf.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/hkdf_sha384.cyr"
+
+var RS_SCAN = 65536;   # bytes of dead stack filled and scanned (four 16 KB frames)
+var RS_MLEN = 40;      # the message: one block, so its schedule is the last one computed
+var _rs_prk = 0;       # 48-byte PRK (heap — never a copy on the scanned stack)
+var _rs_info = 0;      # 13-byte info (heap)
+var _rs_out = 0;       # the OKM / digest the call wrote (heap)
+var _rs_msg = 0;       # the SHA-256 message (heap)
+var _rs_words = 0;     # the slots the scan looks for (heap)
+var _rs_sched = 0;     # padded block (64) + schedule W[0..31] (256): heap, never on the scanned stack
+var _rs_hits = 0;      # runs found by the last _rs_scan
+
+# Fills lv x 16 KB of stack below the caller with 0x5a (non-tail recursion). Returns 0.
+fn _rs_fill(lv): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    if (lv > 1) { _rs_fill(lv - 1); }
+    return 0;
+}
+
+# The 3.14.0 `_hkdf_hmac_seg3`, verbatim: wipes K' / ipad / opad but not hctx or inner_hash.
+fn _rs_old_seg3(key, key_len, s1, l1, s2, l2, s3, l3, out): i64 {
+    var kprime[64];     var kprimeb = &kprime;
+    var ipad[64];       var ipadb = &ipad;
+    var opad[64];       var opadb = &opad;
+    var inner_hash[32]; var inner_hashb = &inner_hash;
+    var hctx[144];       var hctxb = &hctx;
+
+    memset(kprimeb, 0, 64);
+    memcpy(kprimeb, key, key_len);
+    var i = 0;
+    while (i < 64) { store8(ipadb + i, (load8(kprimeb + i) & 0xFF) ^ 0x36); i = i + 1; }
+    sha256_init_into(hctxb);
+    sha256_update(hctxb, ipadb, 64);
+    if (l1 > 0) { sha256_update(hctxb, s1, l1); }
+    if (l2 > 0) { sha256_update(hctxb, s2, l2); }
+    if (l3 > 0) { sha256_update(hctxb, s3, l3); }
+    sha256_finalize(hctxb, inner_hashb);
+    i = 0;
+    while (i < 64) { store8(opadb + i, (load8(kprimeb + i) & 0xFF) ^ 0x5c); i = i + 1; }
+    sha256_init_into(hctxb);
+    sha256_update(hctxb, opadb, 64);
+    sha256_update(hctxb, inner_hashb, 32);
+    sha256_finalize(hctxb, out);
+    memset(kprimeb, 0, 64);
+    memset(ipadb, 0, 64);
+    memset(opadb, 0, 64);
+    return 0;
+}
+
+# The 3.14.0 `_hkdf384_hmac_seg3`, verbatim (the same gap at B = 128, L = 48).
+fn _rs_old_seg3_384(key, key_len, s1, l1, s2, l2, s3, l3, out): i64 {
+    var kprime384[128];     var kprime384b = &kprime384;
+    var ipad384[128];       var ipad384b = &ipad384;
+    var opad384[128];       var opad384b = &opad384;
+    var inner_hash384[48]; var inner_hash384b = &inner_hash384;
+    var hctx[208];         var hctxb = &hctx;
+
+    memset(kprime384b, 0, 128);
+    memcpy(kprime384b, key, key_len);
+    var i = 0;
+    while (i < 128) { store8(ipad384b + i, (load8(kprime384b + i) & 0xFF) ^ 0x36); i = i + 1; }
+    sha384_init_into(hctxb);
+    sha384_update(hctxb, ipad384b, 128);
+    if (l1 > 0) { sha384_update(hctxb, s1, l1); }
+    if (l2 > 0) { sha384_update(hctxb, s2, l2); }
+    if (l3 > 0) { sha384_update(hctxb, s3, l3); }
+    sha384_finalize(hctxb, inner_hash384b);
+    i = 0;
+    while (i < 128) { store8(opad384b + i, (load8(kprime384b + i) & 0xFF) ^ 0x5c); i = i + 1; }
+    sha384_init_into(hctxb);
+    sha384_update(hctxb, opad384b, 128);
+    sha384_update(hctxb, inner_hash384b, 48);
+    sha384_finalize(hctxb, out);
+    memset(kprime384b, 0, 128);
+    memset(ipad384b, 0, 128);
+    memset(opad384b, 0, 128);
+    return 0;
+}
+
+# The 3.14.0 software SHA-256 round loop, verbatim: compresses ctx's block buffer and returns
+# without wiping W.
+fn _rs_old_transform(ctx): i64 {
+    var W[512];
+    var Wb = &W;
+    var buf = ctx + 64;
+    var i = 0;
+    while (i < 16) {
+        var off = i * 4;
+        var w = ((load8(buf + off) & 0xFF) << 24)
+        | ((load8(buf + off + 1) & 0xFF) << 16)
+        | ((load8(buf + off + 2) & 0xFF) << 8)
+        | (load8(buf + off + 3) & 0xFF);
+        store64(Wb + i * 8, w & MASK32);
+        i = i + 1;
+    }
+    i = 16;
+    while (i < 64) {
+        var w16 = load64(Wb + (i - 16) * 8);
+        var w15 = load64(Wb + (i - 15) * 8);
+        var w7 = load64(Wb + (i - 7) * 8);
+        var w2 = load64(Wb + (i - 2) * 8);
+        var s0 = sha256_ssig0(w15);
+        var s1 = sha256_ssig1(w2);
+        store64(Wb + i * 8, (w16 + s0 + w7 + s1) & MASK32);
+        i = i + 1;
+    }
+    var a = load64(ctx);
+    var b = load64(ctx + 8);
+    var c = load64(ctx + 16);
+    var d = load64(ctx + 24);
+    var e = load64(ctx + 32);
+    var f = load64(ctx + 40);
+    var g = load64(ctx + 48);
+    var hv = load64(ctx + 56);
+    i = 0;
+    while (i < 64) {
+        var t1 = hv;
+        t1 = (t1 + sha256_bsig1(e)) & MASK32;
+        t1 = (t1 + sha256_ch(e, f, g)) & MASK32;
+        t1 = (t1 + load64(_sha256_K + i * 8)) & MASK32;
+        t1 = (t1 + load64(Wb + i * 8)) & MASK32;
+        var t2 = sha256_bsig0(a);
+        t2 = (t2 + sha256_maj(a, b, c)) & MASK32;
+        hv = g;
+        g = f;
+        f = e;
+        e = (d + t1) & MASK32;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & MASK32;
+        i = i + 1;
+    }
+    store64(ctx, (load64(ctx) + a) & MASK32);
+    store64(ctx + 8, (load64(ctx + 8) + b) & MASK32);
+    store64(ctx + 16, (load64(ctx + 16) + c) & MASK32);
+    store64(ctx + 24, (load64(ctx + 24) + d) & MASK32);
+    store64(ctx + 32, (load64(ctx + 32) + e) & MASK32);
+    store64(ctx + 40, (load64(ctx + 40) + f) & MASK32);
+    store64(ctx + 48, (load64(ctx + 48) + g) & MASK32);
+    store64(ctx + 56, (load64(ctx + 56) + hv) & MASK32);
+    return 0;
+}
+
+# T(1) of HKDF-Expand through the old body: the 3.14.0 hkdf_expand's first round. Returns 0.
+fn _rs_old_expand(out): i64 {
+    var cb[8];
+    store8(&cb, 1);
+    _rs_old_seg3(_rs_prk, 32, 0, 0, _rs_info, 13, &cb, 1, out);
+    return 0;
+}
+
+# T(1) of HKDF-Expand-SHA384 through the old body. Returns 0.
+fn _rs_old_expand384(out): i64 {
+    var cb[8];
+    store8(&cb, 1);
+    _rs_old_seg3_384(_rs_prk, 48, 0, 0, _rs_info, 13, &cb, 1, out);
+    return 0;
+}
+
+# SHA-256 of the message through the old round loop (padding laid out by hand: one block).
+fn _rs_old_sha256(): i64 {
+    var ctx[144];
+    sha256_init_into(&ctx);
+    memset(&ctx + 64, 0, 64);
+    memcpy(&ctx + 64, _rs_msg, RS_MLEN);
+    store8(&ctx + 64 + RS_MLEN, 0x80);
+    store8(&ctx + 64 + 62, ((RS_MLEN * 8) >> 8) & 0xFF);
+    store8(&ctx + 64 + 63, (RS_MLEN * 8) & 0xFF);
+    _rs_old_transform(&ctx);
+    return 0;
+}
+
+# Makes the call `which` names one frame further down, below 1 KB of padding, so the scan's own
+# frames (run next, from _rs_run) land in the padding. Returns 0.
+fn _rs_call(which): i64 {
+    var pad[1024];
+    if (which == 1) { hkdf_expand(_rs_prk, 32, _rs_info, 13, _rs_out, 32); }
+    if (which == 2) { hkdf_expand_sha384(_rs_prk, 48, _rs_info, 13, _rs_out, 48); }
+    if (which == 3) { _rs_old_expand(_rs_out); }
+    if (which == 4) { _rs_old_expand384(_rs_out); }
+    if (which == 5) { sha256(_rs_msg, RS_MLEN, _rs_out); }
+    if (which == 6) { _rs_old_sha256(); }
+    if (which == 7) { hmac_sha256(_rs_prk, 32, _rs_info, 13, _rs_out); }
+    if (which == 8) { hmac_sha384(_rs_prk, 48, _rs_info, 13, _rs_out); }
+    return load8(&pad) & 0;
+}
+
+# The digest at _rs_out as n big-endian words of wb bytes, one per i64 slot at _rs_words.
+fn _rs_load_words(n, wb): i64 {
+    var i = 0;
+    while (i < n) {
+        var v = 0;
+        var j = 0;
+        while (j < wb) {
+            v = (v << 8) | (load8(_rs_out + i * wb + j) & 0xFF);
+            j = j + 1;
+        }
+        store64(_rs_words + i * 8, v);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# W[16..31] of the message's single padded block (FIPS 180-4 §6.2.2 step 1), one per i64 slot at
+# _rs_words — computed here, independently of the library, in heap scratch (a stack copy would
+# sit in the region the scan reads and be counted as residue).
+fn _rs_load_schedule(): i64 {
+    var blk = _rs_sched;
+    var w = _rs_sched + 64;
+    memset(blk, 0, 64);
+    memcpy(blk, _rs_msg, RS_MLEN);
+    store8(blk + RS_MLEN, 0x80);
+    store8(blk + 62, ((RS_MLEN * 8) >> 8) & 0xFF);
+    store8(blk + 63, (RS_MLEN * 8) & 0xFF);
+    var i = 0;
+    while (i < 16) {
+        var v = 0;
+        var j = 0;
+        while (j < 4) {
+            v = (v << 8) | (load8(blk + i * 4 + j) & 0xFF);
+            j = j + 1;
+        }
+        store64(w + i * 8, v);
+        i = i + 1;
+    }
+    while (i < 32) {
+        var x15 = load64(w + (i - 15) * 8);
+        var x2 = load64(w + (i - 2) * 8);
+        var s0 = rotr32(x15, 7) ^ rotr32(x15, 18) ^ (x15 >> 3);
+        var s1 = rotr32(x2, 17) ^ rotr32(x2, 19) ^ (x2 >> 10);
+        store64(w + i * 8, (load64(w + (i - 16) * 8) + s0 + load64(w + (i - 7) * 8) + s1) & 0xFFFFFFFF);
+        i = i + 1;
+    }
+    memcpy(_rs_words, w + 128, 128);
+    return 0;
+}
+
+# Counts the 8-aligned runs of n consecutive i64 slots equal to _rs_words in the RS_SCAN bytes
+# below ref. Stores the count in _rs_hits. Returns 0.
+fn _rs_scan(ref, n): i64 {
+    var hits = 0;
+    var p = ref - RS_SCAN;
+    while (p + n * 8 <= ref) {
+        var ok = 1;
+        var j = 0;
+        while (j < n) {
+            if (load64(p + j * 8) != load64(_rs_words + j * 8)) {
+                ok = 0;
+                j = n;
+            }
+            j = j + 1;
+        }
+        hits = hits + ok;
+        p = p + 8;
+    }
+    _rs_hits = hits;
+    return 0;
+}
+
+# One call on a freshly filled region, then the scan for its residue. Returns 0.
+fn _rs_run(which): i64 {
+    var ref[8];
+    _rs_fill(4);
+    _rs_call(which);
+    var n = 8;
+    if ((which == 1) || (which == 3) || (which == 7)) { _rs_load_words(8, 4); }
+    if ((which == 2) || (which == 4) || (which == 8)) { n = 6; _rs_load_words(6, 8); }
+    if ((which == 5) || (which == 6)) { n = 16; _rs_load_schedule(); }
+    _rs_scan(&ref, n);
+    return 0;
+}
+
+# The HKDF rows on the current SHA-256 path. Returns 0.
+fn _rs_hkdf_rows(): i64 {
+    _rs_run(3);
+    assert_eq(_rs_hits >= 1, 1, "old HKDF-SHA256 HMAC body leaves T(1) as state (anti-vacuous)");
+    _rs_run(1);
+    assert_eq(_rs_hits, 0, "hkdf_expand leaves no T(1) state run");
+    _rs_run(4);
+    assert_eq(_rs_hits >= 1, 1, "old HKDF-SHA384 HMAC body leaves T(1) as state (anti-vacuous)");
+    _rs_run(2);
+    assert_eq(_rs_hits, 0, "hkdf_expand_sha384 leaves no T(1) state run");
+    _rs_run(7);
+    assert_eq(_rs_hits, 0, "hmac_sha256 leaves no MAC state run (control, wiped since 3.13.8)");
+    _rs_run(8);
+    assert_eq(_rs_hits, 0, "hmac_sha384 leaves no MAC state run (control, wiped since 3.13.8)");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _rs_prk = alloc(48);
+    _rs_info = alloc(16);
+    _rs_out = alloc(64);
+    _rs_msg = alloc(RS_MLEN);
+    _rs_words = alloc(128);
+    _rs_sched = alloc(320);
+    var i = 0;
+    while (i < 48) { store8(_rs_prk + i, (i * 29 + 0x11) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < 13) { store8(_rs_info + i, (i * 7 + 0x40) & 0xFF); i = i + 1; }
+    i = 0;
+    while (i < RS_MLEN) { store8(_rs_msg + i, (i * 37 + 0xC3) & 0xFF); i = i + 1; }
+    sha256_global_init();
+
+    if (sha_ni_available() == 1) {
+        test_group("HKDF-Expand leaves no output key behind — SHA-NI path");
+    } else {
+        test_group("HKDF-Expand leaves no output key behind — software path (no SHA-NI here)");
+    }
+    _rs_hkdf_rows();
+
+    test_group("HKDF-Expand leaves no output key behind — software path forced");
+    var natural = sha_ni_available();
+    _sha_ni_cache = 0;
+    _rs_hkdf_rows();
+
+    test_group("software SHA-256 wipes its message schedule");
+    _rs_run(6);
+    assert_eq(_rs_hits >= 1, 1, "old round loop leaves W[16..31] (anti-vacuous)");
+    _rs_run(5);
+    assert_eq(_rs_hits, 0, "sha256() leaves no W[16..31] run");
+    _sha_ni_cache = natural;
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

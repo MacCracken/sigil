@@ -41,50 +41,62 @@ fn _blake2b_ult(a, b): i64 {
 # 64-byte IV (RFC 7693 §2.6) and the 10 x 16-byte SIGMA permutations (§2.7).
 # Idempotent. Thread-safe (3.13.1): the first caller builds the tables under an atomic
 # 0 -> 1 CAS and publishes them (state 2); racing first callers wait for that. The flag used
-# to be a plain int, so a concurrent first call could read a half-filled table. Returns 0.
+# to be a plain int, so a concurrent first call could read a half-filled table. Returns 0,
+# or -1 when alloc() refused the tables.
+#
+# 3.14.1: one alloc() for both tables (IV at +0, SIGMA at +64), and its result is checked —
+# the two used to be stored through unchecked, a SIGSEGV at address 0 on refusal. A refused
+# build releases the claim (state 0) and returns -1, so blake2b_init_key_into returns 0 and
+# argon2_hash_into SIGIL_ERR_CRYPTO; the next caller — or a waiter that sees the release —
+# retries.
 fn blake2b_global_init(): i64 {
     if (atomic_load(&_blake2b_inited) == 2) {
         # Acquire: the table reads that follow must not pass this flag read. x86 (TSO) never
-        # reorders loads with loads, so the fence is needed on aarch64 only — this fast path
-        # runs on every field op (fp_add / fp_sub / fp_neg call _init_ed_p each time).
+        # reorders loads with loads, so the fence is needed on aarch64 only.
         #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();
         #endif
         return 0;
     }
-    if (atomic_cas(&_blake2b_inited, 0, 1) == 1) {
-
-        # IV — RFC 7693 §2.6 (identical to the SHA-512 IV, FIPS 180-4 §5.3.5).
-        _blake2b_IV = alloc(64);
-        store64(_blake2b_IV + 0,  0x6a09e667f3bcc908);
-        store64(_blake2b_IV + 8,  0xbb67ae8584caa73b);
-        store64(_blake2b_IV + 16, 0x3c6ef372fe94f82b);
-        store64(_blake2b_IV + 24, 0xa54ff53a5f1d36f1);
-        store64(_blake2b_IV + 32, 0x510e527fade682d1);
-        store64(_blake2b_IV + 40, 0x9b05688c2b3e6c1f);
-        store64(_blake2b_IV + 48, 0x1f83d9abfb41bd6b);
-        store64(_blake2b_IV + 56, 0x5be0cd19137e2179);
-
-        # SIGMA — RFC 7693 §2.7. Ten 16-entry permutations of 0..15; rounds 10 and
-        # 11 reuse rows 0 and 1 (see the `r % 10` in _blake2b_compress).
-        _blake2b_SIGMA = alloc(160);
-        _blake2b_sigma_row(0,   0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15);
-        _blake2b_sigma_row(1,  14, 10,  4,  8,  9, 15, 13,  6,  1, 12,  0,  2, 11,  7,  5,  3);
-        _blake2b_sigma_row(2,  11,  8, 12,  0,  5,  2, 15, 13, 10, 14,  3,  6,  7,  1,  9,  4);
-        _blake2b_sigma_row(3,   7,  9,  3,  1, 13, 12, 11, 14,  2,  6,  5, 10,  4,  0, 15,  8);
-        _blake2b_sigma_row(4,   9,  0,  5,  7,  2,  4, 10, 15, 14,  1, 11, 12,  6,  8,  3, 13);
-        _blake2b_sigma_row(5,   2, 12,  6, 10,  0, 11,  8,  3,  4, 13,  7,  5, 15, 14,  1,  9);
-        _blake2b_sigma_row(6,  12,  5,  1, 15, 14, 13,  4, 10,  0,  7,  6,  3,  9,  2,  8, 11);
-        _blake2b_sigma_row(7,  13, 11,  7, 14, 12,  1,  3,  9,  5,  0, 15,  4,  8,  6,  2, 10);
-        _blake2b_sigma_row(8,   6, 15, 14,  9, 11,  3,  0,  8, 12,  2, 13,  7,  1,  4, 10,  5);
-        _blake2b_sigma_row(9,  10,  2,  8,  4,  7,  6,  1,  5, 15, 11,  9, 14,  3, 12, 13,  0);
-        atomic_fence();
-        atomic_store(&_blake2b_inited, 2);
-        return 0;
+    while (atomic_cas(&_blake2b_inited, 0, 1) == 0) {
+        # Held (1) by a builder, or published (2). A builder whose alloc was refused drops it
+        # back to 0, and this loop's next CAS then claims the build here.
+        if (atomic_load(&_blake2b_inited) == 2) {
+            atomic_fence();
+            return 0;
+        }
     }
-    # Another thread is building the tables: wait for it to publish them.
-    while (atomic_load(&_blake2b_inited) != 2) { }
+    var tables = alloc(64 + 160);
+    if (tables == 0) {
+        atomic_store(&_blake2b_inited, 0);
+        return 0 - 1;
+    }
+    # IV — RFC 7693 §2.6 (identical to the SHA-512 IV, FIPS 180-4 §5.3.5).
+    _blake2b_IV = tables;
+    store64(_blake2b_IV + 0,  0x6a09e667f3bcc908);
+    store64(_blake2b_IV + 8,  0xbb67ae8584caa73b);
+    store64(_blake2b_IV + 16, 0x3c6ef372fe94f82b);
+    store64(_blake2b_IV + 24, 0xa54ff53a5f1d36f1);
+    store64(_blake2b_IV + 32, 0x510e527fade682d1);
+    store64(_blake2b_IV + 40, 0x9b05688c2b3e6c1f);
+    store64(_blake2b_IV + 48, 0x1f83d9abfb41bd6b);
+    store64(_blake2b_IV + 56, 0x5be0cd19137e2179);
+
+    # SIGMA — RFC 7693 §2.7. Ten 16-entry permutations of 0..15; rounds 10 and
+    # 11 reuse rows 0 and 1 (see the `r % 10` in _blake2b_compress).
+    _blake2b_SIGMA = tables + 64;
+    _blake2b_sigma_row(0,   0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15);
+    _blake2b_sigma_row(1,  14, 10,  4,  8,  9, 15, 13,  6,  1, 12,  0,  2, 11,  7,  5,  3);
+    _blake2b_sigma_row(2,  11,  8, 12,  0,  5,  2, 15, 13, 10, 14,  3,  6,  7,  1,  9,  4);
+    _blake2b_sigma_row(3,   7,  9,  3,  1, 13, 12, 11, 14,  2,  6,  5, 10,  4,  0, 15,  8);
+    _blake2b_sigma_row(4,   9,  0,  5,  7,  2,  4, 10, 15, 14,  1, 11, 12,  6,  8,  3, 13);
+    _blake2b_sigma_row(5,   2, 12,  6, 10,  0, 11,  8,  3,  4, 13,  7,  5, 15, 14,  1,  9);
+    _blake2b_sigma_row(6,  12,  5,  1, 15, 14, 13,  4, 10,  0,  7,  6,  3,  9,  2,  8, 11);
+    _blake2b_sigma_row(7,  13, 11,  7, 14, 12,  1,  3,  9,  5,  0, 15,  4,  8,  6,  2, 10);
+    _blake2b_sigma_row(8,   6, 15, 14,  9, 11,  3,  0,  8, 12,  2, 13,  7,  1,  4, 10,  5);
+    _blake2b_sigma_row(9,  10,  2,  8,  4,  7,  6,  1,  5, 15, 11,  9, 14,  3, 12, 13,  0);
     atomic_fence();
+    atomic_store(&_blake2b_inited, 2);
     return 0;
 }
 
@@ -207,8 +219,9 @@ fn _blake2b_compress(ctx, last): i64 {
         i = i + 1;
     }
 
-    # This frame held message + chaining material: wipe it.
-    memset(vb, 0, 256);
+    # This frame held message + chaining material: wipe it (word stores, 3.14.1 — the
+    # byte-wise memset ran once per block, Argon2's H' included).
+    _sigil_wipe64(vb, 256);
     return 0;
 }
 
@@ -218,12 +231,12 @@ fn _blake2b_compress(ctx, last): i64 {
 
 # Keyed init into an existing >= 224-byte context. `outlen` is 1..64 bytes;
 # `keylen` is 0..64 (0 = unkeyed, `key` ignored). Returns `ctx`, or 0 if the
-# parameters are out of range. Alloc-free (quirk #7: fl_alloc is not
-# thread-safe), so concurrent callers can hash without touching the allocator.
+# parameters are out of range or the IV / SIGMA tables could not be allocated
+# (3.14.1). Alloc-free on the caller's side: the context is the caller's buffer.
 fn blake2b_init_key_into(ctx, outlen, key, keylen): i64 {
-    blake2b_global_init();
     if ((outlen <= 0) || (outlen > 64)) { return 0; }
     if ((keylen < 0) || (keylen > 64)) { return 0; }
+    if (blake2b_global_init() != 0) { return 0; }
 
     var i = 0;
     while (i < 8) {
@@ -246,10 +259,10 @@ fn blake2b_init_key_into(ctx, outlen, key, keylen): i64 {
         # block. A per-call stack array (3.14.0), wiped — it is key material.
         var KB[128];
         var kb = &KB;
-        memset(kb, 0, 128);
+        _sigil_wipe64(kb, 128);
         memcpy(kb, key, keylen);
         blake2b_update(ctx, kb, 128);
-        memset(kb, 0, 128);
+        _sigil_wipe64(kb, 128);
     }
     return ctx;
 }
@@ -260,10 +273,18 @@ fn blake2b_init_into(ctx, outlen): i64 {
     return blake2b_init_key_into(ctx, outlen, 0, 0);
 }
 
-# Allocating init (unkeyed). Returns a 224-byte context, or 0 on bad `outlen`.
+# Allocating init (unkeyed). Returns a 224-byte context (free it with fl_free), or 0 on
+# a bad `outlen`, a refused fl_alloc or unavailable tables. 3.14.1: a bad `outlen` used to
+# keep the 224-byte block it had taken (a leak per call), and a refused fl_alloc was
+# initialised through address 0; the block is freed and 0 returned now.
 fn blake2b_init(outlen): i64 {
     var ctx = fl_alloc(224);
-    return blake2b_init_into(ctx, outlen);
+    if (ctx == 0) { return 0; }
+    if (blake2b_init_into(ctx, outlen) == 0) {
+        fl_free(ctx);
+        return 0;
+    }
+    return ctx;
 }
 
 # ================================================================
@@ -318,17 +339,22 @@ fn blake2b_finalize(ctx, out): i64 {
 # ================================================================
 
 # Keyed one-shot: `outlen` bytes into `out`. Returns SIGIL_ERR_NONE (0) on
-# success, SIGIL_ERR_INVALID_INPUT on an out-of-range outlen/keylen.
-# A per-call stack context (3.14.0; per crypto lane before): no allocator.
+# success, SIGIL_ERR_INVALID_INPUT on an out-of-range outlen/keylen, or
+# SIGIL_ERR_CRYPTO with `out` zeroed when the IV / SIGMA tables could not be
+# allocated (3.14.1). A per-call stack context (3.14.0; per crypto lane before):
+# no allocator.
 fn blake2b_key(data, len, key, keylen, out, outlen): i64 {
+    if ((outlen <= 0) || (outlen > 64)) { return SIGIL_ERR_INVALID_INPUT; }
+    if ((keylen < 0) || (keylen > 64)) { return SIGIL_ERR_INVALID_INPUT; }
     var C[224];
     var ctxb = &C;
     if (blake2b_init_key_into(ctxb, outlen, key, keylen) == 0) {
-        return SIGIL_ERR_INVALID_INPUT;
+        memset(out, 0, outlen);
+        return SIGIL_ERR_CRYPTO;
     }
     blake2b_update(ctxb, data, len);
     blake2b_finalize(ctxb, out);
-    memset(ctxb, 0, 224);
+    _sigil_wipe64(ctxb, 224);
     return SIGIL_ERR_NONE;
 }
 

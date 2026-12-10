@@ -92,66 +92,51 @@ fn efi_time(year, month, day, hour, minute, sec, out16): i64 {
     return 0;
 }
 
-# Detached PKCS#7 (pkcs7-data) over the message `msg`/`msglen`, signed with `key`.
-# `cert`/`clen` = signer X.509 DER (embedded). Writes DER into `out`, returns len / -1.
-fn _efi_pkcs7_detached(msg, msglen, key, cert, clen, out): i64 {
+# Detached PKCS#7 (pkcs7-data) over the message `msg`/`msglen`, signed with `key`
+# (an RSAK struct, up to RSA-4096). `cert`/`clen` = signer X.509 DER (embedded).
+# Returns the ContentInfo as a dv, or 0. Bounded like the Authenticode builders:
+# the cert is 1 .. AC_MAX_P7 bytes and the PKCS#7 never exceeds AC_MAX_P7.
+#
+# 3.14.1 (AUTH-2): the signature buffer holds the largest modulus the signer
+# takes (512 bytes) and its length is the signer's return value. Through 3.14.0
+# it was 256 bytes and an RSA-3072/4096 KEK or PK wrote up to 256 bytes past it.
+fn _efi_p7_detached(msg, msglen, key, cert, clen): i64 {
+    if (_ac_cert_len_ok(clen) != 1) { return 0; }
+    var nlen = load64(key + RSAK_NLEN);
+    if (nlen < 1) { return 0; }
+    if (nlen > 512) { return 0; }
     _ac_oids_init();
     _efi_auth_init();
-    var sig[256];
-    if (rsa_pkcs1v15_sign_sha256(key, msg, msglen, &sig) != 256) { return 0 - 1; }
-
-    var ias = _cert_issuer_and_serial(cert, clen);
-    if (ias == 0) { return 0 - 1; }
-    var si = vec_new();
-    vec_push(si, der_int_small(1));
-    vec_push(si, ias);
-    vec_push(si, der_algid_null(&_OID_SHA256, 9));
-    vec_push(si, der_algid_null(&_OID_RSA, 9));
-    vec_push(si, der_octet(&sig, 256));
-    var siset = vec_new(); vec_push(siset, der_seq(si));
-    var signerinfos = der_set(siset);
-
+    var sig[512];
+    var siglen = rsa_pkcs1v15_sign_sha256(key, msg, msglen, &sig);
+    if (siglen < 1) { return 0; }
+    var si = _ac_signer_info(cert, clen, der_algid_null(&_OID_RSA, 9), &sig, siglen);
     # encapContentInfo = SEQUENCE { OID pkcs7-data }   (detached: no [0] content)
-    var eciv = vec_new();
-    vec_push(eciv, der_oid_raw(&_EFI_OID_PKCS7DATA, 9));
-    var eci = der_seq(eciv);
-
-    var cvv = vec_new(); vec_push(cvv, der_raw(cert, clen));
-    var certs = der_tlv(0xa0, dv_ptr(_dv_concat(cvv)), dv_len(_dv_concat(cvv)));
-
-    var dav = vec_new(); vec_push(dav, der_algid_null(&_OID_SHA256, 9));
-    var digalgs = der_set(dav);
-
-    var sd = vec_new();
-    vec_push(sd, der_int_small(1));
-    vec_push(sd, digalgs);
-    vec_push(sd, eci);
-    vec_push(sd, certs);
-    vec_push(sd, signerinfos);
-    var signeddata = der_seq(sd);
-
-    var civ = vec_new();
-    vec_push(civ, der_oid_raw(&_OID_SIGNED_DATA, 9));
-    var c0 = vec_new(); vec_push(c0, signeddata);
-    vec_push(civ, der_tlv(0xa0, dv_ptr(_dv_concat(c0)), dv_len(_dv_concat(c0))));
-    var ci = der_seq(civ);
-    memcpy(out, dv_ptr(ci), dv_len(ci));
-    return dv_len(ci);
+    var eci = _der_wrap(0x30, 1, der_oid_raw(&_EFI_OID_PKCS7DATA, 9), 0, 0, 0, 0);
+    return _ac_content_info(eci, cert, clen, si);
 }
 
 # EFI_AUTH_CTX (caller-allocated, 56 bytes): the enrollment parameters.
-var EFI_AUTH_CTX_SIZE = 56;
-var EFI_AC_VARNAME  = 0;    # ptr to the UCS-2 (LE, no null) variable name
-var EFI_AC_VNLEN    = 8;    # its byte length
-var EFI_AC_GUID     = 16;   # ptr to the 16-byte VendorGuid
-var EFI_AC_ATTRS    = 24;   # UEFI variable attributes (u32)
-var EFI_AC_TIME     = 32;   # ptr to the 16-byte EFI_TIME
-var EFI_AC_ESL      = 40;   # ptr to the ESL payload
-var EFI_AC_ESLLEN   = 48;   # its byte length
+const EFI_AUTH_CTX_SIZE = 56;
+const EFI_AC_VARNAME = 0;    # ptr to the UCS-2 (LE, no null) variable name
+const EFI_AC_VNLEN = 8;    # its byte length
+const EFI_AC_GUID = 16;   # ptr to the 16-byte VendorGuid
+const EFI_AC_ATTRS = 24;   # UEFI variable attributes (u32)
+const EFI_AC_TIME = 32;   # ptr to the 16-byte EFI_TIME
+const EFI_AC_ESL = 40;   # ptr to the ESL payload
+const EFI_AC_ESLLEN = 48;   # its byte length
 
-# Sign an enrollment variable → a `.auth` blob. Reads params from `ctx`; signs with
-# the PARENT key/cert. Writes to `out`, stores length via `out_len`. Returns 0 / -1.
-fn efi_auth_from_esl(ctx, key, cert, clen, out, out_len): i64 {
+# Largest VariableName / ESL byte length an enrollment takes (2^31 - 1): keeps
+# the signed-message size from wrapping and every length a u32 could hold.
+const EFI_AUTH_MAX_PART = 2147483647;
+
+# Shared enrollment core. `out_cap` < 0: the caller sized `out` by the
+# documented bound; otherwise nothing is written at or past out + out_cap.
+# The signed message is assembled in an fl_alloc block (public bytes: name,
+# GUID, attributes, time, ESL) that is released on every path. Writes 0 to
+# `out_len` on failure.
+fn _efi_auth_core(ctx, key, cert, clen, out, out_cap, out_len): i64 {
+    store64(out_len, 0);
     _efi_auth_init();
     var vn    = load64(ctx + EFI_AC_VARNAME);
     var vnl   = load64(ctx + EFI_AC_VNLEN);
@@ -160,9 +145,15 @@ fn efi_auth_from_esl(ctx, key, cert, clen, out, out_len): i64 {
     var tm    = load64(ctx + EFI_AC_TIME);
     var esl   = load64(ctx + EFI_AC_ESL);
     var esll  = load64(ctx + EFI_AC_ESLLEN);
+    if (vnl < 0) { return 0 - 1; }
+    if (vnl > EFI_AUTH_MAX_PART) { return 0 - 1; }
+    if (esll < 0) { return 0 - 1; }
+    if (esll > EFI_AUTH_MAX_PART) { return 0 - 1; }
 
     # message = VariableName || VendorGuid(16) || Attributes(u32 LE) || TimeStamp(16) || ESL
-    var msg = alloc(vnl + 16 + 4 + 16 + esll);
+    var mlen = vnl + 16 + 4 + 16 + esll;
+    var msg = fl_alloc(mlen);
+    if (msg == 0) { return 0 - 1; }
     var mp = 0;
     memcpy(msg + mp, vn, vnl);   mp = mp + vnl;
     memcpy(msg + mp, guid, 16);  mp = mp + 16;
@@ -170,21 +161,39 @@ fn efi_auth_from_esl(ctx, key, cert, clen, out, out_len): i64 {
     memcpy(msg + mp, tm, 16);    mp = mp + 16;
     memcpy(msg + mp, esl, esll); mp = mp + esll;
 
-    var p7 = alloc(32768);
-    var p7len = _efi_pkcs7_detached(msg, mp, key, cert, clen, p7);
-    if (p7len < 0) { return 0 - 1; }
+    var ci = _efi_p7_detached(msg, mp, key, cert, clen);
+    fl_free(msg);
+    if (ci == 0) { return 0 - 1; }
+    var p7len = dv_len(ci);
 
     # WIN_CERTIFICATE_UEFI_GUID: dwLength(4) = 8 + 16 + p7len; wRevision=0x0200;
     # wCertificateType=0x0EF1; CertType=EFI_CERT_TYPE_PKCS7_GUID; then the PKCS7.
     var dwlen = 8 + 16 + p7len;
+    var total = 16 + dwlen + esll;
+    if (out_cap >= 0) { if (total > out_cap) { return 0 - 1; } }
     var op = 0;
     memcpy(out + op, tm, 16); op = op + 16;                 # EFI_TIME
     _wr32(out, op, dwlen); op = op + 4;                     # WIN_CERTIFICATE.dwLength
     _wr16(out, op, 0x0200); op = op + 2;                    # wRevision (REV2_0)
     _wr16(out, op, 0x0EF1); op = op + 2;                    # wCertificateType (WIN_CERT_TYPE_EFI_GUID)
     memcpy(out + op, &_EFI_CERT_PKCS7, 16); op = op + 16;   # CertType GUID
-    memcpy(out + op, p7, p7len); op = op + p7len;           # PKCS7
+    memcpy(out + op, dv_ptr(ci), p7len); op = op + p7len;   # PKCS7
     memcpy(out + op, esl, esll); op = op + esll;            # ESL payload
     store64(out_len, op);
     return 0;
+}
+
+# Sign an enrollment variable → a `.auth` blob. Reads params from `ctx`; signs with
+# the PARENT key/cert (RSA up to 4096 bits). Writes to `out`, stores length via
+# `out_len`. Returns 0 / -1. `out` must hold 16 + 24 + AC_MAX_P7 + ESL length
+# bytes, which always suffices; `efi_auth_from_esl_ex` takes a capacity instead.
+fn efi_auth_from_esl(ctx, key, cert, clen, out, out_len): i64 {
+    return _efi_auth_core(ctx, key, cert, clen, out, 0 - 1, out_len);
+}
+
+# As `efi_auth_from_esl`, writing nothing at or past out + out_cap: returns -1
+# (and 0 in `out_len`) when the `.auth` blob would not fit. 3.14.1.
+fn efi_auth_from_esl_ex(ctx, key, cert, clen, out, out_cap, out_len): i64 {
+    if (out_cap < 0) { store64(out_len, 0); return 0 - 1; }
+    return _efi_auth_core(ctx, key, cert, clen, out, out_cap, out_len);
 }

@@ -21,6 +21,12 @@
 # hints, c, the seed buffer and the SHAKE state — with `_mldsa_wipe`
 # before handing it back; only the public matrix Â is left unwiped.
 # Verify touches public data only and hands back without a wipe.
+# The scalars the callees spill to the stack (a mask coefficient in
+# `_mldsa_polyz_unpack`, Keccak lanes in `_keccak_f1600`, …) are not in
+# the workspace: keygen and sign are therefore plain wrappers that run
+# the work in a callee and then burn the dead stack it used
+# (`_mldsa_burn_stack`, the `_ect_burn_stack` structure of ecdsa_sign /
+# ecdh), so nothing secret is left below the caller's frame.
 #
 # Workspaces are recycled through a small lock-free pool
 # (`_mldsa_ws_acquire` / `_mldsa_ws_release`, below) rather than
@@ -149,6 +155,38 @@ fn _mldsa_ws_release_secret(ws, nbytes): i64 {
 }
 
 # ================================================================
+# Dead-stack burn after keygen / sign
+# ================================================================
+# Bytes of stack below their own frame that mldsa65_keypair_from_seed and
+# mldsa65_sign zero once the work has returned. Their call trees reach
+# ~2.4 KB under cyrius 6.7.18 (stack painting, keygen / sign / verify:
+# x86_64 2328 / 2416 / 2464 B, aarch64 2128 / 2216 / 2216 B); 16 KB is ~6x
+# that, and the 2048 eight-byte stores cost ~8–13 µs on a loaded host,
+# under 0.5% of a keygen or sign. tests/tcyr/mldsa_kat.tcyr checks that
+# nothing either call writes survives past it.
+enum MldsaBurn {
+    _MLDSA_BURN = 16384;
+}
+
+# Zero the n bytes of stack directly below the caller's frame: the dead frames of
+# the callee that just returned (n > 16 KB recurses, non-tail, one 16 KB pad per
+# level). The `_ect_burn_stack` body, local because src/ec_ct.cyr is not in the
+# [lib.mldsa] profile. Branches only on the public n. Returns 0.
+fn _mldsa_burn_stack(n): i64 {
+    var pad[16384];
+    var m = n;
+    if (m > 16384) { m = 16384; }
+    var p = &pad + 16384 - m;
+    var i = 0;
+    while (i < m) {
+        store64(p + i, 0);
+        i = i + 8;
+    }
+    if (n > 16384) { _mldsa_burn_stack(n - 16384); }
+    return 0;
+}
+
+# ================================================================
 # Incremental SHAKE-256 (used for mu, rhoprime, and challenge seed)
 # ================================================================
 # The Cyrius stdlib `shake256` is a one-shot hash-then-squeeze. The
@@ -234,12 +272,14 @@ fn _mldsa_sv_squeeze(sv, out, outlen): i64 {
 #   6. tr = SHAKE-256(pk, 64 bytes).
 #   7. Pack pk = rho ‖ t1, sk = rho ‖ key ‖ tr ‖ s1 ‖ s2 ‖ t0.
 
-# ML-DSA-65 KeyGen_internal: derive a keypair deterministically from the 32-byte seed ξ into
-# caller-allocated pk (1952 B) and sk (4032 B). Returns 0, or 1 (pk/sk untouched) if the
-# workspace cannot be allocated. Own pooled workspace, secrets wiped: thread-safe.
-fn mldsa65_keypair_from_seed(seed, pk, sk): i64 {
-    var ws = _mldsa_ws_acquire();
-    if (ws == 0) { return 1; }
+# KeyGen_internal body on workspace `ws` (0 = the acquire failed: pk and sk are
+# zeroed and 1 is returned). Wipes and releases the workspace; returns 0.
+fn _mldsa_keygen_ws(ws, seed, pk, sk): i64 {
+    if (ws == 0) {
+        memset(pk, 0, MLDSA65_PK_BYTES);
+        _mldsa_wipe(sk, MLDSA65_SK_BYTES);
+        return 1;
+    }
     var sv = ws + _MLDSA_WS_SV;
     var seedbuf = ws + _MLDSA_WS_SEED;
     var rho = ws + _MLDSA_WS_RHO;
@@ -300,21 +340,45 @@ fn mldsa65_keypair_from_seed(seed, pk, sk): i64 {
     return 0;
 }
 
+# ML-DSA-65 KeyGen_internal: derive a keypair deterministically from the 32-byte seed ξ into
+# caller-allocated pk (1952 B) and sk (4032 B). Returns 0, or 1 with pk and sk zeroed if the
+# workspace cannot be allocated. Own pooled workspace, secrets wiped, the dead stack of the
+# work burned (_MLDSA_BURN bytes): thread-safe.
+fn mldsa65_keypair_from_seed(seed, pk, sk): i64 {
+    var rc = _mldsa_keygen_ws(_mldsa_ws_acquire(), seed, pk, sk);
+    _mldsa_burn_stack(_MLDSA_BURN);
+    return rc;
+}
+
+# mldsa65_keypair after the entropy draw: `entropy_rc` is _sigil_random_fill's status for
+# `seed`. Keygen from the seed if the draw succeeded; on any failure zero pk and sk, so a
+# caller that reuses its key buffers never keeps an earlier key. Returns 1 = ok, 0 = failed.
+fn _mldsa_keypair_seeded(pk, sk, seed, entropy_rc): i64 {
+    var ok = 0;
+    if (entropy_rc == 0) {
+        if (mldsa65_keypair_from_seed(seed, pk, sk) == 0) { ok = 1; }
+    }
+    if (ok == 0) {
+        memset(pk, 0, MLDSA65_PK_BYTES);
+        _mldsa_wipe(sk, MLDSA65_SK_BYTES);
+    }
+    return ok;
+}
+
 # Convenience: generate a keypair from the kernel CSPRNG via sigil's
 # single fail-closed entropy boundary (src/random.cyr → stdlib
 # random_bytes; per-target getrandom/getentropy/ProcessPrng). Returns 1
-# on success, 0 if entropy gather (or the keygen workspace) fails —
-# `_sigil_random_fill` fills all MLDSA_SEEDBYTES or returns non-zero (no
-# partial seed). `seed` is a plain per-call stack array wiped on every
-# path (never a `secret var` array: CLAUDE.md quirk #9). Matches
-# ed25519's keygen ABI.
+# on success, 0 if entropy gather (or the keygen workspace) fails, with
+# pk and sk zeroed — `_sigil_random_fill` fills all MLDSA_SEEDBYTES or
+# returns non-zero (no partial seed). `seed` is a per-call stack array
+# wiped on every path. Its return convention is ed25519_generate_keypair's
+# (1 = ok, and both outputs zeroed on failure) — the REVERSE of
+# mldsa65_keypair_from_seed and mldsa65_sign, which return 0 = ok.
 fn mldsa65_keypair(pk, sk): i64 {
     var seed[32];
     memset(&seed, 0, MLDSA_SEEDBYTES);
-    var ok = 0;
-    if (_sigil_random_fill(&seed, MLDSA_SEEDBYTES) == 0) {
-        if (mldsa65_keypair_from_seed(&seed, pk, sk) == 0) { ok = 1; }
-    }
+    var rc = _sigil_random_fill(&seed, MLDSA_SEEDBYTES);
+    var ok = _mldsa_keypair_seeded(pk, sk, &seed, rc);
     _mldsa_wipe(&seed, MLDSA_SEEDBYTES);
     return ok;
 }
@@ -344,11 +408,9 @@ fn mldsa65_keypair(pk, sk): i64 {
 # than one attempt differed from FIPS 204 (and from every other
 # implementation), and the rejected attempt's mask was reused.
 
-# Deterministic ML-DSA-65 sign (rnd = 0^32, empty context): write the 3309-byte signature of
-# msg[msglen] under the 4032-byte `sk` into caller-allocated `sig`. Returns 0, or 1 (sig zeroed)
-# if the workspace cannot be allocated. Own pooled workspace, secrets wiped: thread-safe.
-fn mldsa65_sign(sig, msg, msglen, sk): i64 {
-    var ws = _mldsa_ws_acquire();
+# Sign_internal body on workspace `ws` (0 = the acquire failed: sig is zeroed and 1
+# is returned). Wipes and releases the workspace; returns 0.
+fn _mldsa_sign_ws(ws, sig, msg, msglen, sk): i64 {
     if (ws == 0) {
         memset(sig, 0, MLDSA65_SIG_BYTES);
         return 1;
@@ -480,6 +542,16 @@ fn mldsa65_sign(sig, msg, msglen, sk): i64 {
     return 0;
 }
 
+# Deterministic ML-DSA-65 sign (rnd = 0^32, empty context): write the 3309-byte signature of
+# msg[msglen] under the 4032-byte `sk` into caller-allocated `sig`. Returns 0, or 1 (sig zeroed)
+# if the workspace cannot be allocated. Own pooled workspace, secrets wiped, the dead stack of
+# the work burned (_MLDSA_BURN bytes): thread-safe.
+fn mldsa65_sign(sig, msg, msglen, sk): i64 {
+    var rc = _mldsa_sign_ws(_mldsa_ws_acquire(), sig, msg, msglen, sk);
+    _mldsa_burn_stack(_MLDSA_BURN);
+    return rc;
+}
+
 # ================================================================
 # Verify — returns 0 on valid signature, 1 otherwise
 # ================================================================
@@ -591,11 +663,10 @@ fn mldsa65_verify(sig, msg, msglen, pk): i64 {
 # MLDSA65_PK_BYTES.
 #
 # Returns 1 if the requirement is satisfied (all required
-# algorithms verify), 0 otherwise. This is the raw crypto gate —
-# higher-level verifier logic (trust store, revocation, key pins)
-# lives in src/verify.cyr and calls this entry point once it has
-# established that the artifact is present and the signer keys
-# are known.
+# algorithms verify), 0 otherwise. This is the raw crypto gate. No
+# caller in sigil: artifact signatures are Ed25519 over SHA-256 only,
+# and a TrustPolicy requiring SIG_ALG_HYBRID or SIG_ALG_ML_DSA_65
+# fails every artifact (3.14.1).
 fn sigil_verify_hybrid(msg, msg_len, ed_sig, ed_pk, mldsa_sig, mldsa_pk, required_alg): i64 {
     if (required_alg == SIG_ALG_ED25519) {
         return ed25519_verify(ed_pk, msg, msg_len, ed_sig);

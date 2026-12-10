@@ -1,0 +1,382 @@
+# verify_fail_closed.tcyr — 3.14.1 regression tests for src/verify.cyr / src/types.cyr
+#
+# One assertion group per audit finding, each red on the 3.14.0 code:
+#   EDX-4 / VT-10  an unknown or Revoked min_trust, or an unknown enforcement mode, let a
+#                  revoked artifact pass; an unknown minimum ranked like Revoked
+#   VT-1           a key-pin or allowed-type violation passed under min_trust = Unverified
+#   VT-7 / MLDSA-1 a policy requiring ML-DSA-65 / Hybrid (or SHA-512) accepted Ed25519-only
+#                  artifacts
+#   VT-8           revoking an intermediate or root did not touch the keys it issued
+#   VT-9           a signature from an expired signer kept the stored level (allow_unsigned = 1)
+#   SWEEP-5        a key pin was escaped by another spelling of the path ('//', '/./', '/../')
+#   VT-14          audit events and signed trust-store entries kept the caller's path buffer
+#   VT-11          sv_load_trust_store followed a symlink and blocked on a FIFO
+#
+# Only API that 3.14.0 already had is used, so the file builds and runs on both trees.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "src/integrity.cyr"
+include "src/policy.cyr"
+include "src/audit.cyr"
+include "src/verify.cyr"
+include "tests/scratch.cyr"
+
+fn write_str_file(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    if (fd < 0) { return 0; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return path;
+}
+
+# Passed flag of the check named `name` in `vr`, or -1 if `vr` has no such check.
+fn check_named(vr, name): i64 {
+    var checks = vresult_checks(vr);
+    var n = vec_len(checks);
+    var i = 0;
+    while (i < n) {
+        var tc = vec_get(checks, i);
+        if (streq(check_name(tc), name) == 1) { return check_passed(tc); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# A fresh keypair: secret key (64 B) into `sk`, public key (32 B) into `pk`; returns the key id.
+fn new_key(sk, pk): i64 { return generate_keypair(sk, pk); }
+
+# A KeyVersion for `kid` with role `role`, issued by `issuer` (0 = none), valid from 100 s ago.
+fn mkkv(kid, pk, role, issuer): i64 {
+    var kv = key_version_new(kid, hex_encode(pk, 32));
+    kv_set_role(kv, role);
+    kv_set_issued_by(kv, issuer);
+    kv_set_valid_from(kv, clock_epoch_secs() - 100);
+    return kv;
+}
+
+# Verifies `path` signed by the key (`sk`, `kid`) under `policy`, after revoking its content
+# hash. Returns vresult_passed.
+fn revoked_passes(kr, policy, path, sk, kid): i64 {
+    var sv = sigil_verifier_new(kr, policy);
+    sv_sign_artifact(sv, path, sk, kid, ARTIFACT_CONFIG);
+    sv_add_revocation(sv, revocation_entry_new(0, hash_file(path), "bad", "admin"));
+    return vresult_passed(sv_verify_artifact(sv, path, ARTIFACT_CONFIG));
+}
+
+# Verifies `path` signed by (`sk`, `kid`) under `policy`, no revocation. Returns vresult_passed.
+fn signed_passes(kr, policy, path, sk, kid): i64 {
+    var sv = sigil_verifier_new(kr, policy);
+    sv_sign_artifact(sv, path, sk, kid, ARTIFACT_CONFIG);
+    return vresult_passed(sv_verify_artifact(sv, path, ARTIFACT_CONFIG));
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("verify_fail_closed") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    ed25519_init();
+
+    var ska = alloc(64); var pka = alloc(32); var kida = new_key(ska, pka);
+    var skb = alloc(64); var pkb = alloc(32); var kidb = new_key(skb, pkb);
+    var skc = alloc(64); var pkc = alloc(32); var kidc = new_key(skc, pkc);
+    var kr = keyring_new(0);
+    keyring_add_key(kr, key_version_new(kida, hex_encode(pka, 32)));
+    keyring_add_key(kr, key_version_new(kidb, hex_encode(pkb, 32)));
+    var kvc = key_version_new(kidc, hex_encode(pkc, 32));
+    kv_add_allowed_type(kvc, ARTIFACT_CONFIG);
+    keyring_add_key(kr, kvc);
+
+    var f_rev = write_str_file(scratch_path("rev.bin"), "an artifact that gets revoked");
+    var f_ok = write_str_file(scratch_path("ok.bin"), "a good artifact");
+
+    # ============================================================
+    # EDX-4 / VT-10 — unknown policy values fail closed
+    # ============================================================
+    test_group("EDX-4 trust_level_ge on an unknown level");
+    assert_eq(trust_level_ge(TRUST_REVOKED, 2), 0, "Revoked does not meet the legacy level 2");
+    assert_eq(trust_level_ge(TRUST_REVOKED, 99), 0, "Revoked does not meet an unknown level");
+    assert_eq(trust_level_ge(TRUST_SYSTEM_CORE, 99), 0, "nothing meets an unknown minimum");
+    assert_eq(trust_level_ge(2, TRUST_REVOKED), 0, "an unknown level does not meet Revoked");
+    assert_eq(trust_level_ge(TRUST_VERIFIED, TRUST_UNVERIFIED), 1, "control: Verified >= Unverified");
+
+    test_group("EDX-4 revoked artifact under strict, any min_trust");
+    var p2 = trust_policy_new();
+    policy_set_min_trust(p2, 2);
+    assert_eq(revoked_passes(kr, p2, f_rev, ska, kida), 0, "min_trust 2 (legacy Community): fails");
+    var pr = trust_policy_new();
+    policy_set_min_trust(pr, TRUST_REVOKED);
+    assert_eq(revoked_passes(kr, pr, f_rev, ska, kida), 0, "min_trust Revoked: fails under strict");
+    var p99 = trust_policy_new();
+    policy_set_min_trust(p99, 99);
+    assert_eq(revoked_passes(kr, p99, f_rev, ska, kida), 0, "min_trust 99: fails");
+    var pv = trust_policy_new();
+    assert_eq(revoked_passes(kr, pv, f_rev, ska, kida), 0, "control: min_trust Verified fails");
+
+    test_group("EDX-4 unknown min_trust fails every artifact, every mode");
+    var p99g = trust_policy_new();
+    policy_set_min_trust(p99g, 99);
+    assert_eq(signed_passes(kr, p99g, f_ok, ska, kida), 0, "min_trust 99, good artifact, strict: fails");
+    var p99p = trust_policy_new();
+    policy_set_min_trust(p99p, 99);
+    policy_set_enforcement(p99p, ENFORCE_PERMISSIVE);
+    assert_eq(signed_passes(kr, p99p, f_ok, ska, kida), 0, "min_trust 99, permissive: fails");
+    var p2a = trust_policy_new();
+    policy_set_min_trust(p2a, 2);
+    policy_set_enforcement(p2a, ENFORCE_AUDIT_ONLY);
+    assert_eq(signed_passes(kr, p2a, f_ok, ska, kida), 0, "min_trust 2, audit only: fails");
+
+    test_group("VT-10 unknown enforcement acts as strict");
+    var pe3 = trust_policy_new();
+    policy_set_enforcement(pe3, 3);
+    assert_eq(revoked_passes(kr, pe3, f_rev, ska, kida), 0, "enforcement 3, revoked artifact: fails");
+    var pe3g = trust_policy_new();
+    policy_set_enforcement(pe3g, 3);
+    assert_eq(signed_passes(kr, pe3g, f_ok, ska, kida), 1, "enforcement 3, good artifact: passes");
+    var pem = trust_policy_new();
+    policy_set_enforcement(pem, 0 - 1);
+    assert_eq(revoked_passes(kr, pem, f_rev, ska, kida), 0, "enforcement -1, revoked artifact: fails");
+    var pperm = trust_policy_new();
+    policy_set_enforcement(pperm, ENFORCE_PERMISSIVE);
+    assert_eq(revoked_passes(kr, pperm, f_rev, ska, kida), 1, "control: permissive still only warns");
+
+    # ============================================================
+    # VT-1 — key-pin / allowed-type violations fail under strict whatever min_trust is
+    # ============================================================
+    test_group("VT-1 pin and type violations under min_trust Unverified");
+    xmkdir(scratch_path("pinned"), 448);
+    var f_pb = write_str_file(scratch_path("pinned/b.bin"), "pinned dir, signed by B");
+    var f_pa = write_str_file(scratch_path("pinned/a.bin"), "pinned dir, signed by A");
+    var f_ty = write_str_file(scratch_path("typed.bin"), "system binary signed by C");
+    var pu = trust_policy_new();
+    policy_set_min_trust(pu, TRUST_UNVERIFIED);
+    var sv1 = sigil_verifier_new(kr, pu);
+    sv_add_key_pin(sv1, key_pin_new(kida, scratch_path("pinned/")));
+    sv_sign_artifact(sv1, f_pb, skb, kidb, ARTIFACT_CONFIG);
+    sv_sign_artifact(sv1, f_pa, ska, kida, ARTIFACT_CONFIG);
+    sv_sign_artifact(sv1, f_ty, skc, kidc, ARTIFACT_SYSTEM_BINARY);
+    var r1 = sv_verify_artifact(sv1, f_pb, ARTIFACT_CONFIG);
+    assert_eq(check_named(r1, "key_pin"), 0, "B on A's pinned path: key_pin fails");
+    assert_eq(vresult_passed(r1), 0, "B on A's pinned path: verification fails");
+    var r1a = sv_verify_artifact(sv1, f_pa, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(r1a), 1, "control: A on its own pinned path passes");
+    var r1t = sv_verify_artifact(sv1, f_ty, ARTIFACT_SYSTEM_BINARY);
+    assert_eq(check_named(r1t, "allowed_type"), 0, "C restricted to Config: allowed_type fails");
+    assert_eq(vresult_passed(r1t), 0, "C signing a SystemBinary: verification fails");
+    var r1c = sv_verify_artifact(sv1, f_ty, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(r1c), 1, "control: C as Config passes");
+
+    # ============================================================
+    # VT-7 / MLDSA-1 — unsupported algorithms fail under every mode
+    # ============================================================
+    test_group("VT-7 required_sig_alg / hash_alg not Ed25519 / SHA-256");
+    var ph = trust_policy_new();
+    policy_set_required_sig_alg(ph, SIG_ALG_HYBRID);
+    var sv7 = sigil_verifier_new(kr, ph);
+    sv_sign_artifact(sv7, f_ok, ska, kida, ARTIFACT_CONFIG);
+    var r7 = sv_verify_artifact(sv7, f_ok, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(r7), 0, "Hybrid policy, Ed25519-only artifact: fails");
+    assert_eq(check_named(r7, "sig_alg"), 0, "Hybrid policy: a failed sig_alg check is recorded");
+    var pm = trust_policy_new();
+    policy_set_required_sig_alg(pm, SIG_ALG_ML_DSA_65);
+    assert_eq(signed_passes(kr, pm, f_ok, ska, kida), 0, "ML-DSA-65 policy: fails");
+    var phx = trust_policy_new();
+    policy_set_hash_alg(phx, HASH_ALG_SHA512);
+    assert_eq(signed_passes(kr, phx, f_ok, ska, kida), 0, "SHA-512 policy: fails");
+    var php = trust_policy_new();
+    policy_set_required_sig_alg(php, SIG_ALG_HYBRID);
+    policy_set_enforcement(php, ENFORCE_PERMISSIVE);
+    assert_eq(signed_passes(kr, php, f_ok, ska, kida), 0, "Hybrid policy, permissive: fails");
+    var pha = trust_policy_new();
+    policy_set_required_sig_alg(pha, SIG_ALG_ML_DSA_65);
+    policy_set_enforcement(pha, ENFORCE_AUDIT_ONLY);
+    assert_eq(signed_passes(kr, pha, f_ok, ska, kida), 0, "ML-DSA-65 policy, audit only: fails");
+    var ped = trust_policy_new();
+    policy_set_required_sig_alg(ped, SIG_ALG_ED25519);
+    assert_eq(signed_passes(kr, ped, f_ok, ska, kida), 1, "control: Ed25519 policy passes");
+
+    # ============================================================
+    # VT-8 — revoking an issuer reaches the keys it issued
+    # ============================================================
+    test_group("VT-8 revoked intermediate / root");
+    var skr = alloc(64); var pkr = alloc(32); var kidr = new_key(skr, pkr);
+    var ski = alloc(64); var pki = alloc(32); var kidi = new_key(ski, pki);
+    var skp = alloc(64); var pkp = alloc(32); var kidp = new_key(skp, pkp);
+    var kr8 = keyring_new(0);
+    var v_r = mkkv(kidr, pkr, KEY_ROLE_ROOT, 0);
+    var v_i = mkkv(kidi, pki, KEY_ROLE_INTERMEDIATE, kidr);
+    var v_p = mkkv(kidp, pkp, KEY_ROLE_PUBLISHER, kidi);
+    keyring_sign_issuance(skr, v_i);
+    keyring_sign_issuance(ski, v_p);
+    keyring_add_key(kr8, v_r);
+    keyring_add_key(kr8, v_i);
+    keyring_add_key(kr8, v_p);
+    assert_eq(keyring_validate_chain(kr8, kidp), 1, "setup: P <- I <- R validates");
+    var f_ch = write_str_file(scratch_path("chain.bin"), "signed by publisher P");
+    var sv8 = sigil_verifier_new(kr8, trust_policy_new());
+    var a8 = sv_sign_artifact(sv8, f_ch, skp, kidp, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(sv_verify_artifact(sv8, f_ch, ARTIFACT_CONFIG)), 1,
+      "control: passes before any revocation");
+    sv_add_revocation(sv8, revocation_entry_new(kidi, 0, "intermediate compromised", "admin"));
+    var r8 = sv_verify_artifact(sv8, f_ch, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(r8), 0, "intermediate revoked: P's artifact fails");
+    assert_eq(artifact_trust_level(vresult_artifact(r8)), TRUST_REVOKED, "reported Revoked");
+    assert_eq(check_named(r8, "revocation"), 0, "revocation check failed");
+    assert_eq(sv_trust_level_for(sv8, artifact_content_hash(a8)), TRUST_REVOKED,
+      "sv_trust_level_for sees the issuer revocation");
+    assert_eq(stats_revoked(sv_stats(sv8)), 1, "sv_stats counts it revoked");
+    var sv8r = sigil_verifier_new(kr8, trust_policy_new());
+    sv_sign_artifact(sv8r, f_ch, skp, kidp, ARTIFACT_CONFIG);
+    sv_add_revocation(sv8r, revocation_entry_new(kidr, 0, "root compromised", "admin"));
+    assert_eq(vresult_passed(sv_verify_artifact(sv8r, f_ch, ARTIFACT_CONFIG)), 0,
+      "root revoked: P's artifact fails");
+
+    # ============================================================
+    # VT-9 — a present but unverifiable signature demotes to Unverified
+    # ============================================================
+    test_group("VT-9 expired signer with allow_unsigned = 1");
+    var ske = alloc(64); var pke = alloc(32); var kide = new_key(ske, pke);
+    var kr9 = keyring_new(0);
+    var v_e = mkkv(kide, pke, KEY_ROLE_PUBLISHER, 0);
+    kv_set_valid_until(v_e, clock_epoch_secs() - 50);
+    keyring_add_key(kr9, v_e);
+    var pa9 = trust_policy_new();
+    policy_set_allow_unsigned(pa9, 1);
+    var sv9 = sigil_verifier_new(kr9, pa9);
+    var f_ex = write_str_file(scratch_path("expired.bin"), "signed by an expired key");
+    sv_sign_artifact(sv9, f_ex, ske, kide, ARTIFACT_CONFIG);
+    var r9 = sv_verify_artifact(sv9, f_ex, ARTIFACT_CONFIG);
+    assert_eq(check_named(r9, "signature"), 0, "signature check fails (signer expired)");
+    assert_eq(artifact_trust_level(vresult_artifact(r9)), TRUST_UNVERIFIED, "demoted to Unverified");
+    assert_eq(vresult_passed(r9), 0, "fails a min_trust Verified policy");
+
+    # ============================================================
+    # SWEEP-5 — another spelling of a pinned path is still pinned
+    # ============================================================
+    test_group("SWEEP-5 path aliases of a pinned prefix");
+    xmkdir(scratch_path("sp"), 448);
+    xmkdir(scratch_path("other"), 448);
+    var f_sb = write_str_file(scratch_path("sp/x.bin"), "signed by B under A's pin");
+    var f_sa = write_str_file(scratch_path("sp/y.bin"), "signed by A under A's pin");
+    var sv5 = sigil_verifier_new(kr, trust_policy_new());
+    sv_add_key_pin(sv5, key_pin_new(kida, scratch_path("sp/")));
+    sv_sign_artifact(sv5, f_sb, skb, kidb, ARTIFACT_CONFIG);
+    sv_sign_artifact(sv5, f_sa, ska, kida, ARTIFACT_CONFIG);
+    var r5 = sv_verify_artifact(sv5, f_sb, ARTIFACT_CONFIG);
+    assert_eq(check_named(r5, "key_pin"), 0, "canonical spelling: key_pin fails");
+    var r5a = sv_verify_artifact(sv5, scratch_path("/sp/x.bin"), ARTIFACT_CONFIG);
+    assert_eq(check_named(r5a, "key_pin"), 0, "'//' spelling: key_pin fails");
+    assert_eq(vresult_passed(r5a), 0, "'//' spelling: verification fails");
+    var r5b = sv_verify_artifact(sv5, scratch_path("./sp/x.bin"), ARTIFACT_CONFIG);
+    assert_eq(check_named(r5b, "key_pin"), 0, "'/./' spelling: key_pin fails");
+    assert_eq(vresult_passed(r5b), 0, "'/./' spelling: verification fails");
+    var r5c = sv_verify_artifact(sv5, scratch_path("other/../sp/x.bin"), ARTIFACT_CONFIG);
+    assert_eq(check_named(r5c, "key_pin"), 0, "'/../' spelling: key_pin fails");
+    assert_eq(vresult_passed(r5c), 0, "'/../' spelling: verification fails");
+    var r5d = sv_verify_artifact(sv5, scratch_path("/sp/y.bin"), ARTIFACT_CONFIG);
+    assert_eq(check_named(r5d, "key_pin"), 1, "control: A under its own pin, '//' spelling");
+    assert_eq(vresult_passed(r5d), 1, "control: A under its own pin passes");
+
+    # ============================================================
+    # VT-14 — events and signed entries own their strings
+    # ============================================================
+    test_group("VT-14 a reused path buffer does not rewrite history");
+    var sv14 = sigil_verifier_new(kr, trust_policy_new());
+    var pbuf = alloc(1024);
+    memset(pbuf, 0, 1024);
+    var p_ok = f_ok;
+    var p_rev = f_rev;
+    memcpy(pbuf, p_ok, strlen(p_ok) + 1);
+    var a14 = sv_sign_artifact(sv14, pbuf, ska, kida, ARTIFACT_CONFIG);
+    sv_verify_artifact(sv14, pbuf, ARTIFACT_CONFIG);
+    memset(pbuf, 0, 1024);
+    memcpy(pbuf, p_rev, strlen(p_rev) + 1);
+    sv_verify_artifact(sv14, pbuf, ARTIFACT_CONFIG);
+    memset(pbuf, 0, 1024);
+    var log14 = sv_audit_log(sv14);
+    assert_eq(alog_len(log14), 3, "three events");
+    var ev = alog_events(log14);
+    var e0 = vec_get(ev, 0);
+    var e1 = vec_get(ev, 1);
+    var e2 = vec_get(ev, 2);
+    assert(ae_path(e0) != 0, "signed event has a path");
+    if (ae_path(e0) != 0) { assert_eq(streq(ae_path(e0), p_ok), 1, "signed event keeps its path"); }
+    if (ae_path(e1) != 0) { assert_eq(streq(ae_path(e1), p_ok), 1, "first verify event keeps its path"); }
+    if (ae_path(e2) != 0) { assert_eq(streq(ae_path(e2), p_rev), 1, "second verify event keeps its path"); }
+    assert_eq(streq(artifact_path(a14), p_ok), 1, "signed trust-store entry keeps its path");
+
+    # ============================================================
+    # VT-11 — the trust store is read through one checked descriptor
+    # ============================================================
+    test_group("a record with a malformed string member is not loaded");
+    var f_bs = scratch_path("badsig.json");
+    var h_bs = hash_file(f_ok);
+    var bsfd = file_open(f_bs, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    var bs1 = "[{\"hash\":\"";
+    var bs2 = "\",\"path\":\"/x\",\"type\":1,\"trust\":4,\"sig\":\"\\uZZZZ\",\"signer\":\"k\"}]";
+    file_write(bsfd, bs1, strlen(bs1));
+    file_write(bsfd, h_bs, strlen(h_bs));
+    file_write(bsfd, bs2, strlen(bs2));
+    file_close(bsfd);
+    var svb = sigil_verifier_new(kr, trust_policy_new());
+    assert_eq(sv_load_trust_store(svb, f_bs), 0, "a malformed sig does not load as an unsigned record");
+
+    test_group("VT-11 store file must be a regular file, not a link");
+    var st_json = "[{\"hash\":\"aaaa\",\"path\":\"/x\",\"type\":1,\"trust\":1}]";
+    var st_real = write_str_file(scratch_path("store.json"), st_json);
+    var sv11 = sigil_verifier_new(kr, trust_policy_new());
+    assert_eq(sv_load_trust_store(sv11, st_real), 1, "control: the regular file loads");
+    assert_eq(sv_load_trust_store(sigil_verifier_new(kr, trust_policy_new()), scratch_dir()), 0,
+      "a directory loads nothing");
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st_link = scratch_path("store_link.json");
+    if (xsymlink(st_real, st_link) == 0) {
+        assert_eq(sv_load_trust_store(sigil_verifier_new(kr, trust_policy_new()), st_link), 0,
+          "a symlink to the store is refused");
+    }
+    #endif
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    var st_fifo = scratch_path("store.fifo");
+    if (sys_mknodat(AT_FDCWD, st_fifo, 4480, 0) == 0) {           # S_IFIFO | 0600
+        assert_eq(sv_load_trust_store(sigil_verifier_new(kr, trust_policy_new()), st_fifo), 0,
+          "a FIFO is refused without blocking");
+    }
+    #endif
+
+    scratch_cleanup();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

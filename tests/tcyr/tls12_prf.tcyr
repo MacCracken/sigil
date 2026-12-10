@@ -107,6 +107,46 @@ fn main() {
     tls12_prf_sha256(s256, 16, "test label", 10, seed256, 16, &out12b, 12);
     assert_eq(ct_eq_bytes(&out12, &out12b, 12), 1, "deterministic");
 
+    # ============================================================
+    # Negative lengths (3.14.1, HASHKDF-2). The cap was checked only on
+    # label_len + seed_len, so a negative seed_len let label_len run past the
+    # 256-byte `label || seed` stack buffer (a stack smash with caller bytes),
+    # a negative sum reached HMAC as a negative message length, and a negative
+    # secret_len derived keys from the empty secret. Each must return 0 and
+    # leave `out` untouched. The smash row runs last: on 3.14.0 it is SIGSEGV.
+    # ============================================================
+    test_group("TLS 1.2 PRF negative lengths");
+    var big = alloc(512);
+    memset(big, 0x41, 512);
+    var outn[32];
+    memset(&outn, 0xAB, 32);
+    assert_eq(tls12_prf_sha256(s256, 16, big, 13, seed256, 0 - 20, &outn, 32), 0,
+      "seed_len -20 (sum negative) returns 0");
+    assert_eq(tls12_prf_sha256(s256, 0 - 1, "test label", 10, seed256, 16, &outn, 32), 0,
+      "secret_len -1 returns 0");
+    assert_eq(tls12_prf_sha256(s256, 16, "test label", 10, seed256, 16, &outn, 0 - 1), 0,
+      "out_len -1 returns 0");
+    assert_eq(tls12_prf_sha384(s384, 16, big, 13, seed384, 0 - 20, &outn, 32), 0,
+      "P_SHA384 seed_len -20 returns 0");
+    assert_eq(tls12_prf_sha384(s384, 0 - 1, "test label", 10, seed384, 16, &outn, 32), 0,
+      "P_SHA384 secret_len -1 returns 0");
+    assert_eq(tls12_prf_sha256(s256, 16, big, 0 - 1, seed256, 16, &outn, 32), 0,
+      "label_len -1 returns 0");
+    assert_eq(tls12_prf_sha256(s256, 16, big, 400, seed256, 0 - 200, &outn, 32), 0,
+      "label 400 + seed -200 (label past the buffer) returns 0");
+    assert_eq(tls12_prf_sha384(s384, 16, big, 400, seed384, 0 - 200, &outn, 32), 0,
+      "P_SHA384 label 400 + seed -200 returns 0");
+    var untouched = 1;
+    var oi = 0;
+    while (oi < 32) {
+        if ((load8(&outn + oi) & 0xFF) != 0xAB) { untouched = 0; }
+        oi = oi + 1;
+    }
+    assert_eq(untouched, 1, "no negative-length call wrote to out");
+    # The cap is on each length, not only on the sum.
+    assert_eq(tls12_prf_sha256(s256, 16, big, 257, seed256, 0, &outn, 32), 0, "label_len 257 returns 0");
+    assert_eq(tls12_prf_sha256(s256, 16, big, 200, big, 56, &outn, 32), 32, "label 200 + seed 56 = 256 accepted");
+
     return assert_summary();
 }
 

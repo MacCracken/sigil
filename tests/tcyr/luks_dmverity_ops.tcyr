@@ -1,0 +1,319 @@
+# luks_dmverity_ops.tcyr — what sigil hands cryptsetup and veritysetup, and how long it waits.
+#
+# 3.14.1. Findings of the 3.14.1 deep audit in src/luks.cyr and src/dmverity.cyr:
+#
+#   OSI-2   dmverity_open pushed data, HASH, NAME, root; veritysetup's order is
+#           `open <data> <name> <hash> <root>`, so every absolute hash device was taken as the
+#           mapping name and refused ("Name must not contain '/'"): no mapping could be made.
+#   OSI-11  a LUKS or verity name could start with '-' ("--test-passphrase", "--help") and was
+#           passed positionally with no `--`, so cryptsetup / veritysetup read it as an option;
+#           luks_close / dmverity_close / dmverity_status did not validate the name at all, and
+#           backing / device / mount-point paths could be relative.
+#   OSI-6   whole-device work (veritysetup verify / format, cryptsetup luksFormat / open, mkfs)
+#           ran under the 10 s probe bound: a valid image whose verify took 12.9 s was "not
+#           verified". It now runs under AGNOSYS_LONG_OP_TIMEOUT_MS, with *_timeout variants.
+#   OSI-1   the LUKS key reaches cryptsetup on stdin (`--key-file -`), never through a file.
+#   OSI-12  luks_open attached a loop device that nothing detached, and luks_format returned
+#           its own still attached; cryptsetup now gets the backing FILE and makes an autoclear
+#           loop itself, released by `cryptsetup close`.
+#
+# The argv rows run anywhere. The end-to-end rows need /usr/sbin/veritysetup and
+# /usr/sbin/cryptsetup, and no root: veritysetup format / verify and cryptsetup luksFormat /
+# `open --test-passphrase` all work on a regular file as an ordinary user. They SKIP where the
+# tool is absent. POSIX only (the subprocess verbs are refused on agnos and Windows).
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/dmverity.cyr"
+include "src/luks.cyr"
+include "tests/scratch.cyr"
+
+var ROOT64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn argv3(a0, a1, a2): i64 {
+    var v = vec_new();
+    vec_push(v, a0);
+    if (a1 != 0) { vec_push(v, a1); }
+    if (a2 != 0) { vec_push(v, a2); }
+    return v;
+}
+
+# Element `i` from the END of vec `v` (1 = last) equals C string `s`.
+fn tail_is(v, i, s): i64 {
+    var n = vec_len(v);
+    if (i > n) { return 0; }
+    return streq(vec_get(v, n - i), s);
+}
+
+# Index of the first element equal to `s`, or -1.
+fn index_of(v, s): i64 {
+    var i = 0;
+    while (i < vec_len(v)) {
+        if (streq(vec_get(v, i), s) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn kind_of(tag, v): i64 {
+    if (is_err_result(tag) == 0) { return 0; }
+    return syserr_kind(v);
+}
+
+fn verity_cfg(name): i64 {
+    var c = dmverity_config_alloc();
+    dmverity_config_set_devices(c, name, "/dev/sda2", "/dev/sda3");
+    dmverity_config_set_params(c, 4096, 4096, VERITY_SHA256, ROOT64, 0);
+    return c;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("luks_dmverity_ops") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+
+    # ============================================================
+    # OSI-11 — names and paths that a tool would read as options.
+    # ============================================================
+    test_group("a name that starts with '-' is refused (OSI-11)");
+    var l1 = luks_config_default("--test-passphrase", "/srv/vol.img", "/srv/mnt");
+    var l1_t, l1_v = luks_config_validate(l1);
+    assert_eq(kind_of(l1_t, l1_v), SIGIL_ERR_INVALID_ARGUMENT, "LUKS name \"--test-passphrase\"");
+    var l2_t, l2_v = luks_config_validate(luks_config_default("-x", "/srv/vol.img", "/srv/mnt"));
+    assert_eq(kind_of(l2_t, l2_v), SIGIL_ERR_INVALID_ARGUMENT, "LUKS name \"-x\"");
+    var l3_t, l3_v = luks_config_validate(luks_config_default("vol-a_1", "/srv/vol.img", "/srv/mnt"));
+    assert_eq(is_err_result(l3_t), 0, "control: \"vol-a_1\" (a '-' inside) is Ok");
+    var v1_t, v1_v = dmverity_config_validate(verity_cfg("--help"));
+    assert_eq(kind_of(v1_t, v1_v), SIGIL_ERR_INVALID_ARGUMENT, "verity name \"--help\"");
+    var v2_t, v2_v = dmverity_config_validate(verity_cfg("vroot-a"));
+    assert_eq(is_err_result(v2_t), 0, "control: verity name \"vroot-a\" is Ok");
+
+    test_group("close / status validate the name too (OSI-11)");
+    #ifndef CYRIUS_TARGET_WIN
+    var c1_t, c1_v = luks_close("../x");
+    assert_eq(kind_of(c1_t, c1_v), SIGIL_ERR_INVALID_ARGUMENT, "luks_close(\"../x\")");
+    var c2_t, c2_v = luks_close("--help");
+    assert_eq(kind_of(c2_t, c2_v), SIGIL_ERR_INVALID_ARGUMENT, "luks_close(\"--help\")");
+    #endif
+    var c3_t, c3_v = dmverity_close("--help");
+    assert_eq(kind_of(c3_t, c3_v), SIGIL_ERR_INVALID_ARGUMENT, "dmverity_close(\"--help\")");
+    var c4_t, c4_v = dmverity_status("--help");
+    assert_eq(kind_of(c4_t, c4_v), SIGIL_ERR_INVALID_ARGUMENT, "dmverity_status(\"--help\")");
+    var c5_t, c5_v = dmverity_close("a/b");
+    assert_eq(kind_of(c5_t, c5_v), SIGIL_ERR_INVALID_ARGUMENT, "dmverity_close(\"a/b\")");
+
+    test_group("backing, device and mount-point paths must be absolute (OSI-11)");
+    var b1_t, b1_v = luks_config_validate(luks_config_default("vol", "vol.img", "/srv/mnt"));
+    assert_eq(kind_of(b1_t, b1_v), SIGIL_ERR_INVALID_ARGUMENT, "a relative backing path");
+    var b2_t, b2_v = luks_config_validate(luks_config_default("vol", "/srv/vol.img", "mnt"));
+    assert_eq(kind_of(b2_t, b2_v), SIGIL_ERR_INVALID_ARGUMENT, "a relative mount point");
+    var b3_t, b3_v = luks_mkfs("-dev", LUKS_FS_EXT4);
+    assert_eq(kind_of(b3_t, b3_v), SIGIL_ERR_INVALID_ARGUMENT, "luks_mkfs on a relative device");
+    var b4_t, b4_v = luks_mount("dev-rel", "/nonexistent-sigil/mp", LUKS_FS_EXT4);
+    assert_eq(kind_of(b4_t, b4_v), SIGIL_ERR_INVALID_ARGUMENT, "luks_mount of a relative device");
+    var b5_t, b5_v = luks_unmount("mp-rel");
+    assert_eq(kind_of(b5_t, b5_v), SIGIL_ERR_INVALID_ARGUMENT, "luks_unmount of a relative path");
+
+    # ============================================================
+    # OSI-2 / OSI-11 / OSI-1 / OSI-12 — the argv each tool is handed.
+    # ============================================================
+    test_group("veritysetup open: data, NAME, hash, root after `--` (OSI-2)");
+    var oc = verity_cfg("vroot");
+    dmverity_config_set_salt(oc, "abcd");
+    var oa = _dmverity_open_argv(oc);
+    assert_eq(tail_is(oa, 1, ROOT64), 1, "the root hash is last");
+    assert_eq(tail_is(oa, 2, "/dev/sda3"), 1, "the hash device is third operand");
+    assert_eq(tail_is(oa, 3, "vroot"), 1, "the mapping NAME is second operand");
+    assert_eq(tail_is(oa, 4, "/dev/sda2"), 1, "the data device is first operand");
+    assert_eq(tail_is(oa, 5, "--"), 1, "and `--` ends the options");
+    assert(index_of(oa, "--salt") >= 0, "the salt is passed");
+    assert(index_of(oa, "--salt") < vec_len(oa) - 5, "as an option, before `--`");
+
+    test_group("veritysetup verify / format: operands after `--` (OSI-11)");
+    var va = _dmverity_verify_argv("/srv/d.img", "/srv/h.img", ROOT64);
+    assert_eq(tail_is(va, 4, "--"), 1, "verify: `--` then data, hash, root");
+    assert_eq(tail_is(va, 3, "/srv/d.img"), 1, "verify: data");
+    assert_eq(tail_is(va, 2, "/srv/h.img"), 1, "verify: hash");
+    assert_eq(tail_is(va, 1, ROOT64), 1, "verify: root");
+    var fa = _dmverity_format_argv("/srv/d.img", "/srv/h.img", VERITY_SHA512, "abcd");
+    assert_eq(tail_is(fa, 3, "--"), 1, "format: `--` then data, hash");
+    assert_eq(tail_is(fa, 2, "/srv/d.img"), 1, "format: data");
+    assert_eq(tail_is(fa, 1, "/srv/h.img"), 1, "format: hash");
+    assert(index_of(fa, "sha512") >= 0, "format: the algorithm is passed");
+    assert(index_of(fa, "--salt") >= 0, "format: the salt is passed");
+
+    test_group("cryptsetup: the key on stdin, the backing FILE after `--` (OSI-1, OSI-12)");
+    var lc = luks_config_default("vol", "/srv/vol.img", "/srv/mnt");
+    var lfa = _luks_format_argv(lc);
+    var kf = index_of(lfa, "--key-file");
+    assert(kf >= 0, "luksFormat: --key-file is passed");
+    if (kf >= 0) { assert_eq(streq(vec_get(lfa, kf + 1), "-"), 1, "luksFormat: its file is \"-\" (stdin)"); }
+    assert_eq(tail_is(lfa, 2, "--"), 1, "luksFormat: `--` ends the options");
+    assert_eq(tail_is(lfa, 1, "/srv/vol.img"), 1, "luksFormat: on the backing FILE, no loop device");
+    var loa = _luks_open_argv(lc);
+    var kf2 = index_of(loa, "--key-file");
+    assert(kf2 >= 0, "open: --key-file is passed");
+    if (kf2 >= 0) { assert_eq(streq(vec_get(loa, kf2 + 1), "-"), 1, "open: its file is \"-\" (stdin)"); }
+    assert_eq(tail_is(loa, 3, "--"), 1, "open: `--` ends the options");
+    assert_eq(tail_is(loa, 2, "/srv/vol.img"), 1, "open: the backing FILE (cryptsetup's autoclear loop)");
+    assert_eq(tail_is(loa, 1, "vol"), 1, "open: then the name");
+
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    # ============================================================
+    # OSI-6 — whole-device work is not cut off at the 10 s probe bound. The two 10.5 s rows
+    # run side by side: the verity one in a forked copy, the LUKS one here.
+    # ============================================================
+    test_group("whole-device work outlives the 10 s probe bound (OSI-6)");
+    var key = alloc(64);
+    var ki = 0;
+    while (ki < 64) { store8(key + ki, (ki * 29 + 11) & 0xFF); ki = ki + 1; }
+    store8(key + 5, 10);
+    store8(key + 6, 0);
+    var t0 = clock_now_ms();
+    var pid = sys_fork();
+    if (pid == 0) {
+        var sv_t, sv_v = _dmverity_run_verify(argv3("/bin/sh", "-c", "sleep 10.5"), 0);
+        if (is_err_result(sv_t) == 0 && sv_v == 1) { sys_exit(0); }
+        sys_exit(1);
+    }
+    var sl_t, sl_v = _luks_run_keyed(argv3("/bin/sh", "-c", "/bin/cat > /dev/null; sleep 10.5"),
+      key, 64);
+    assert_eq(is_err_result(sl_t), 0, "a keyed cryptsetup step that takes 10.5 s is Ok");
+    var wst[8];
+    store64(&wst, 0);
+    var wr = sys_waitpid(pid, &wst, 0);
+    assert_eq(wr, pid, "the verity copy was reaped");
+    if (wr == pid) {
+        assert_eq(WEXITSTATUS(load32(&wst)), 0, "a veritysetup verify that takes 10.5 s is Ok(1)");
+    }
+    assert(clock_now_ms() - t0 >= 10000, "anti-vacuous: the children did run past 10 s");
+    var sb_t, sb_v = _dmverity_run_verify(argv3("/bin/sh", "-c", "sleep 3"), 300);
+    assert_eq(is_err_result(sb_t), 0, "an explicit bound still applies: Ok ...");
+    assert_eq(sb_v, 0, "... and the answer is not verified");
+    var sf_t, sf_v = _dmverity_run_verify(argv3("/bin/sh", "-c", "exit 1"), 0);
+    assert_eq(sf_v, 0, "a failing verify is Ok(0)");
+
+    # ============================================================
+    # End to end with the real tools, as an ordinary user.
+    # ============================================================
+    test_group("dm-verity format + verify, end to end");
+    if (file_exists("/usr/sbin/veritysetup") == 0) {
+        println("  SKIP: no /usr/sbin/veritysetup");
+    } else {
+        var data = scratch_path("data.img");
+        var hash = scratch_path("hash.img");
+        var dbuf = alloc(1048576);
+        var di = 0;
+        while (di < 1048576) { store8(dbuf + di, (di * 131 + di / 4096) & 0xFF); di = di + 1; }
+        file_write_all(data, dbuf, 1048576);
+        var f_t, f_root = dmverity_format(data, hash, VERITY_SHA256, 0);
+        assert_eq(is_err_result(f_t), 0, "dmverity_format is Ok");
+        if (is_err_result(f_t) == 0) {
+            assert_eq(strlen(f_root), 64, "with a 64-hex root hash");
+            var g1_t, g1_v = dmverity_verify(data, hash, f_root);
+            assert_eq(g1_v, 1, "dmverity_verify of the untouched image: verified");
+            var g2_t, g2_v = dmverity_verify_timeout(data, hash, f_root, 60000);
+            assert_eq(g2_v, 1, "dmverity_verify_timeout (60 s): verified");
+            var bad = alloc(65);
+            memcpy(bad, f_root, 65);
+            if (load8(bad) == 48) { store8(bad, 49); } else { store8(bad, 48); }
+            var g3_t, g3_v = dmverity_verify(data, hash, bad);
+            assert_eq(g3_v, 0, "a wrong root hash: not verified");
+            var f2_t, f2_root = dmverity_format_timeout(data, hash, VERITY_SHA256, "00ff", 60000);
+            assert_eq(is_err_result(f2_t), 0, "dmverity_format_timeout with a salt is Ok");
+            if (is_err_result(f2_t) == 0) {
+                var g4_t, g4_v = dmverity_verify(data, hash, f2_root);
+                assert_eq(g4_v, 1, "and its root hash verifies");
+                store8(dbuf + 70000, load8(dbuf + 70000) ^ 1);
+                file_write_all(data, dbuf, 1048576);
+                var g5_t, g5_v = dmverity_verify(data, hash, f2_root);
+                assert_eq(g5_v, 0, "one flipped data bit: not verified");
+            }
+        }
+        xunlink(data);
+        xunlink(hash);
+    }
+
+    test_group("LUKS format on the backing file, key on stdin, end to end (OSI-1, OSI-12)");
+    if (file_exists("/usr/sbin/cryptsetup") == 0) {
+        println("  SKIP: no /usr/sbin/cryptsetup");
+    } else {
+        var vol = scratch_path("vol.img");
+        var cfg = luks_config_default("sigilops", vol, "/nonexistent-sigil/mp");
+        luks_config_set_size_mb(cfg, 32);
+        luks_config_set_pbkdf(cfg, LUKS_PBKDF_PBKDF2);
+        var lf_t, lf_v = luks_format(cfg, key, 64);
+        assert_eq(is_err_result(lf_t), 0, "luks_format of a 32 MiB file is Ok, unprivileged");
+        if (is_err_result(lf_t) == 0) {
+            assert_eq(streq(lf_v, vol), 1, "and it answers the backing file (no loop device left)");
+            var tp = vec_new();
+            vec_push(tp, "/usr/sbin/cryptsetup");
+            vec_push(tp, "open");
+            vec_push(tp, "--test-passphrase");
+            vec_push(tp, "--type");
+            vec_push(tp, "luks2");
+            vec_push(tp, "--key-file");
+            vec_push(tp, "-");
+            vec_push(tp, "--");
+            vec_push(tp, vol);
+            var tk_t, tk_v = agnosys_run_checked_stdin(tp, key, 64, 120000, "test-passphrase");
+            assert_eq(is_err_result(tk_t), 0, "the same 64 binary bytes on stdin unlock the volume");
+            var wrong = alloc(64);
+            memcpy(wrong, key, 64);
+            store8(wrong + 63, load8(wrong + 63) ^ 1);
+            var tw_t, tw_v = agnosys_run_checked_stdin(tp, wrong, 64, 120000, "test-passphrase");
+            assert_eq(is_err_result(tw_t), 1, "anti-vacuous: one flipped key bit does not");
+        }
+        var big_t, big_v = luks_format(cfg, key, 4097);
+        assert_eq(kind_of(big_t, big_v), SIGIL_ERR_INVALID_ARGUMENT,
+          "a key past the 4096-byte stdin bound is refused before any tool runs");
+        var nil_t, nil_v = luks_format(cfg, key, 0);
+        assert_eq(kind_of(nil_t, nil_v), SIGIL_ERR_INVALID_ARGUMENT, "an empty key is refused");
+        xunlink(vol);
+    }
+    #endif
+    #endif
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

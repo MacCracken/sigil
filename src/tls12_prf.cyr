@@ -19,27 +19,40 @@
 # `var X[N]` arrays: per call and per thread since cyrius 6.3.15 (CLAUDE.md
 # quirk #1). 3.9.7 carved them per crypto lane, when they were believed to
 # be static; 3.14.0 retired the lanes. Output (master secret / key block)
-# is key material, so each fn `memset`s its buffers before return. The
+# is key material, so each fn wipes its buffers before return. The
 # caller owns zeroization of `out`.
 #
-# Combined `label || seed` is capped at TLS12_PRF_SEED_MAX bytes
-# (generous: real TLS seeds are label<=~15 + two 32-byte randoms ~ 80).
-# Over-cap inputs return 0 (no output written) rather than truncating.
+# Combined `label || seed` is capped at 256 bytes (generous: real TLS seeds
+# are label<=~15 + two 32-byte randoms ~ 80), and so is each part. Over-cap and
+# negative lengths return 0 (no output written) rather than truncating.
+#
+# 3.14.1: every length is checked on its own. Through 3.14.0 only the sum
+# label_len + seed_len was compared with the cap, so a negative seed_len let
+# label_len run past the 256-byte `label || seed` stack buffer (a stack smash
+# with caller bytes), a negative sum reached HMAC as a negative message length,
+# and a negative secret_len derived the keys from the empty secret. The cap is
+# the literal 256 the buffers are declared with; TLS12_PRF_SEED_MAX (a mutable
+# global, which a consumer could raise past the buffer) no longer sizes anything.
 
-var TLS12_PRF_SEED_MAX = 256;   # max length of (label || seed)
+# The `label || seed` cap, in bytes. Informational since 3.14.1: the bound the
+# code enforces is the literal 256 that sizes `seedp` below (and `hin`, 48 + 256),
+# so changing this variable cannot reopen the overflow.
+const TLS12_PRF_SEED_MAX = 256;   # max length of (label || seed)
 
 # Internal P_hash core. `is384` selects HMAC-SHA384 (hlen 48) vs
 # HMAC-SHA256 (hlen 32). `seedp`/`seedp_len` is the already-built
 # `label || seed`. Writes exactly `out_len` bytes to `out`; returns
-# `out_len`, or 0 if `seedp_len` exceeds the cap.
+# `out_len`, or 0 — with nothing written — if a length is negative or
+# `seedp_len` exceeds 256.
 fn _tls12_p_hash(is384, sec, secret_len, seedp, seedp_len, out, out_len): i64 {
-    if (seedp_len > TLS12_PRF_SEED_MAX) { return 0; }
+    if ((secret_len < 0) || (seedp_len < 0) || (out_len < 0)) { return 0; }
+    if (seedp_len > 256) { return 0; }
     var hlen = 32;
     if (is384 == 1) { hlen = 48; }
 
     # A(i), one HMAC output block, and the HMAC input `A(i) || seedp`, on
     # this call's stack. All hold derived key material, so they are
-    # `memset` to 0 before every return.
+    # wiped before every return.
     var A[48];     var Ab = &A;
     var block[48]; var blockb = &block;
     var hin[304];  var hinb = &hin;
@@ -69,38 +82,39 @@ fn _tls12_p_hash(is384, sec, secret_len, seedp, seedp_len, out, out_len): i64 {
         memcpy(Ab, blockb, hlen);
     }
     # Wipe the secret PRF state.
-    memset(Ab, 0, 48);
-    memset(blockb, 0, 48);
-    memset(hinb, 0, 304);
+    _sigil_wipe64(Ab, 48);
+    _sigil_wipe64(blockb, 48);
+    _sigil_wipe64(hinb, 304);
     return out_len;
 }
 
 # TLS 1.2 PRF over SHA-256 (RFC 5246 sec 5). Derives `out_len` bytes into
 # `out` from `secret`, the ASCII `label`, and `seed`. Returns `out_len`
-# on success, or 0 if `label_len + seed_len > TLS12_PRF_SEED_MAX`.
+# on success, or 0 — nothing written — if any length is negative or
+# `label_len + seed_len` exceeds 256.
 fn tls12_prf_sha256(sec, secret_len, label, label_len, seed, seed_len, out, out_len): i64 {
-    var slen = label_len + seed_len;
-    if (slen > TLS12_PRF_SEED_MAX) { return 0; }
+    if ((secret_len < 0) || (label_len < 0) || (seed_len < 0) || (out_len < 0)) { return 0; }
+    if ((label_len > 256) || (seed_len > 256 - label_len)) { return 0; }
     # `label || seed`, on this call's stack. Holds key-schedule input, so
     # it is wiped before return.
     var seedp[256];           var seedpb = &seedp;
     memcpy(seedpb, label, label_len);
     memcpy(seedpb + label_len, seed, seed_len);
-    var rc = _tls12_p_hash(0, sec, secret_len, seedpb, slen, out, out_len);
-    memset(seedpb, 0, 256);
+    var rc = _tls12_p_hash(0, sec, secret_len, seedpb, label_len + seed_len, out, out_len);
+    _sigil_wipe64(seedpb, 256);
     return rc;
 }
 
 # TLS 1.2 PRF over SHA-384 (RFC 5246 sec 5 with the SHA-384 suites'
 # negotiated hash). Same contract as `tls12_prf_sha256`.
 fn tls12_prf_sha384(sec, secret_len, label, label_len, seed, seed_len, out, out_len): i64 {
-    var slen = label_len + seed_len;
-    if (slen > TLS12_PRF_SEED_MAX) { return 0; }
+    if ((secret_len < 0) || (label_len < 0) || (seed_len < 0) || (out_len < 0)) { return 0; }
+    if ((label_len > 256) || (seed_len > 256 - label_len)) { return 0; }
     # `label || seed`, on this call's stack (see tls12_prf_sha256).
     var seedp[256];           var seedpb = &seedp;
     memcpy(seedpb, label, label_len);
     memcpy(seedpb + label_len, seed, seed_len);
-    var rc = _tls12_p_hash(1, sec, secret_len, seedpb, slen, out, out_len);
-    memset(seedpb, 0, 256);
+    var rc = _tls12_p_hash(1, sec, secret_len, seedpb, label_len + seed_len, out, out_len);
+    _sigil_wipe64(seedpb, 256);
     return rc;
 }

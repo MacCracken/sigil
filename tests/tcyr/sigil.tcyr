@@ -248,10 +248,14 @@ fn main() {
     assert_eq(rl_is_key_revoked(rl, "good_key"), 0, "good key not revoked");
 
     test_group("hash revocation");
-    var re2 = revocation_entry_new(0, "deadbeef1234", "malware", "admin");
-    rl_add(rl, re2);
-    assert_eq(rl_is_artifact_revoked(rl, "deadbeef1234"), 1, "hash revoked");
-    assert_eq(rl_is_artifact_revoked(rl, "cafebabe"), 0, "other hash not revoked");
+    # 3.14.1 (VT-2): a content hash must be 64 / 96 / 128 hex digits; these were placeholder
+    # strings ("deadbeef1234"), which rl_add now refuses.
+    var re2 = revocation_entry_new(0, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "malware", "admin");
+    assert_eq(rl_add(rl, re2), SIGIL_ERR_NONE, "hash entry added");
+    assert_eq(rl_is_artifact_revoked(rl, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), 1, "hash revoked");
+    assert_eq(rl_is_artifact_revoked(rl, "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe"), 0, "other hash not revoked");
+    assert_eq(rl_add(rl, revocation_entry_new(0, "deadbeef1234", "short", "admin")), SIGIL_ERR_INVALID_INPUT,
+      "a hash that is not 64 / 96 / 128 hex digits is refused");
 
     test_group("revoked_after semantics");
     var re3 = revocation_entry_new("temporal_key", 0, "key compromise at T=1000", "admin");
@@ -288,7 +292,7 @@ fn main() {
     test_group("RL jsonl roundtrip");
     var rl_src = revocation_list_new();
     rl_add(rl_src, revocation_entry_new("rot_key", 0, "rotated", "admin"));
-    rl_add(rl_src, revocation_entry_new(0, "bad_hash_abc", "tampered", "oncall"));
+    rl_add(rl_src, revocation_entry_new(0, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "tampered", "oncall"));
     var rl_with_after = revocation_entry_new("temp_key", 0, "short-lived", "admin");
     rev_set_after(rl_with_after, 100000);
     rl_add(rl_src, rl_with_after);
@@ -299,7 +303,7 @@ fn main() {
     assert_eq(rl_load_bad_count(), 0, "no malformed lines");
     assert_eq(rl_len(rl_loaded), 3, "loaded 3 entries");
     assert_eq(rl_is_key_revoked(rl_loaded, "rot_key"), 1, "rot_key revoked post-load");
-    assert_eq(rl_is_artifact_revoked(rl_loaded, "bad_hash_abc"), 1, "hash revoked post-load");
+    assert_eq(rl_is_artifact_revoked(rl_loaded, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), 1, "hash revoked post-load");
     assert_eq(rl_is_key_revoked(rl_loaded, "unknown_key"), 0, "unknown key not revoked");
 
     # File round-trip
@@ -316,9 +320,9 @@ fn main() {
     var rl_esc = revocation_list_new();
     var re_esc = revocation_entry_new(
       "key_with_\"quote\"",
-      "hash_with_\\backslash",
+      "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
       "reason with \"quotes\" and \\ and \n newline",
-      "admin_name"
+      "admin_\\name"
       );
     rl_add(rl_esc, re_esc);
     var esc_jsonl = rl_to_jsonl(rl_esc);
@@ -326,7 +330,12 @@ fn main() {
     assert_eq(rl_load_bad_count(), 0, "escape roundtrip: no malformed lines");
     assert_eq(rl_len(rl_esc_loaded), 1, "1 entry after escape roundtrip");
     assert_eq(rl_is_key_revoked(rl_esc_loaded, "key_with_\"quote\""), 1, "key with quote recovered");
-    assert_eq(rl_is_artifact_revoked(rl_esc_loaded, "hash_with_\\backslash"), 1, "hash with backslash recovered");
+    assert_eq(rl_is_artifact_revoked(rl_esc_loaded, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"), 1, "hash recovered");
+    if (rl_len(rl_esc_loaded) == 1) {
+        var le = vec_get(load64(rl_esc_loaded), 0);
+        assert_streq(rev_reason(le), "reason with \"quotes\" and \\ and \n newline", "reason with quotes, backslash, newline recovered");
+        assert_streq(rev_by(le), "admin_\\name", "revoked_by with backslash recovered");
+    }
 
     # ============================================================
     # Policy: CRL JSON round-trip
@@ -335,7 +344,7 @@ fn main() {
     var crl_src = crl_new(7, "root_of_trust");
     crl_set_next_update(crl_src, 9999999999);
     crl_add_entry(crl_src, revocation_entry_new("kid_1", 0, "r1", "root"));
-    crl_add_entry(crl_src, revocation_entry_new(0, "hash_xy", "r2", "root"));
+    crl_add_entry(crl_src, revocation_entry_new(0, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "r2", "root"));
 
     var crl_jsonl = crl_to_jsonl(crl_src);
     var crl_loaded = crl_from_jsonl(crl_jsonl, strlen(crl_jsonl));

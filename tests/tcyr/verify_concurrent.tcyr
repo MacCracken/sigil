@@ -1,0 +1,196 @@
+# verify_concurrent.tcyr — 3.14.1 regression test for VT-5: one SigilVerifier shared by
+# several threads.
+#
+# Through 3.14.0 every sv_verify_* appended its audit event with an unlocked vec_push, so
+# threads verifying through one verifier lost events (about one in nine with four threads) and
+# could leave a NULL event slot; and sv_add_revocation's map_set raced the workers' map_get.
+# On the 3.14.0 tree the event counts come up short (7,004 / 7,659 / 6,946 of 8,000 in the
+# fast group over three runs). Only API that 3.14.0 already had is used.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "src/integrity.cyr"
+include "src/policy.cyr"
+include "src/audit.cyr"
+include "src/verify.cyr"
+include "tests/scratch.cyr"
+
+var VC_ITERS = 600;
+
+fn write_str_file(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    if (fd < 0) { return 0; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return path;
+}
+
+# Worker record (40 bytes): +0 sv, +8 path a, +16 path b, +24 iterations, +32 passes out.
+fn vc_verifier(arg): i64 {
+    var sv = load64(arg);
+    var n = load64(arg + 24);
+    var passes = 0;
+    var i = 0;
+    while (i < n) {
+        var p = load64(arg + 8);
+        if ((i & 1) == 1) { p = load64(arg + 16); }
+        var vr = sv_verify_artifact(sv, p, ARTIFACT_CONFIG);
+        if (vresult_passed(vr) == 1) { passes = passes + 1; }
+        i = i + 1;
+    }
+    store64(arg + 32, passes);
+    return 0;
+}
+
+# Runs `workers` vc_verifier threads over (`pa`, `pb`), `iters` verifies each, through `sv`
+# (a share whose thread cannot be started runs inline). Returns the total number of passes.
+fn run_verifiers(sv, pa, pb, workers, iters): i64 {
+    var recs = alloc(workers * 40);
+    var ths = alloc(workers * 8);
+    var w = 0;
+    while (w < workers) {
+        var r = recs + w * 40;
+        store64(r, sv);
+        store64(r + 8, pa);
+        store64(r + 16, pb);
+        store64(r + 24, iters);
+        store64(r + 32, 0);
+        store64(ths + w * 8, thread_create(&vc_verifier, r));
+        w = w + 1;
+    }
+    var passes = 0;
+    w = 0;
+    while (w < workers) {
+        var th = load64(ths + w * 8);
+        if (th != 0) { thread_join(th); }
+        else { vc_verifier(recs + w * 40); }
+        passes = passes + load64(recs + w * 40 + 32);
+        w = w + 1;
+    }
+    return passes;
+}
+
+# Revoker record (24 bytes): +0 sv, +8 count, +16 base index. Revokes `count` distinct key ids
+# no artifact is signed with.
+fn vc_revoker(arg): i64 {
+    var sv = load64(arg);
+    var n = load64(arg + 8);
+    var base = load64(arg + 16);
+    var i = 0;
+    while (i < n) {
+        var id = alloc(32);
+        memset(id, 0, 32);
+        memcpy(id, "unused-key-", 11);
+        fmt_int_buf(base + i, id + 11);
+        sv_add_revocation(sv, revocation_entry_new(id, 0, "test", "admin"));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Number of NULL event slots in `sv`'s audit log.
+fn null_slots(sv): i64 {
+    var ev = alog_events(sv_audit_log(sv));
+    var n = vec_len(ev);
+    var nulls = 0;
+    var i = 0;
+    while (i < n) {
+        if (vec_get(ev, i) == 0) { nulls = nulls + 1; }
+        i = i + 1;
+    }
+    return nulls;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("verify_concurrent") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    ed25519_init();
+    sha256_global_init();
+    sha512_global_init();
+    crypto_tls_main_init();
+
+    var sk = alloc(64);
+    var pk = alloc(32);
+    var kid = generate_keypair(sk, pk);
+    var kr = keyring_new(0);
+    keyring_add_key(kr, key_version_new(kid, hex_encode(pk, 32)));
+    var fa = write_str_file(scratch_path("a.bin"), "concurrent artifact a");
+    var fb = write_str_file(scratch_path("b.bin"), "concurrent artifact b");
+
+    test_group("VT-5 four threads, fast failing verifies, one verifier");
+    # An artifact the store does not hold fails after the hash, so the four threads spend most
+    # of their time appending audit events: the shape that lost about one event in nine.
+    var fu = write_str_file(scratch_path("u.bin"), "x");
+    var sv0 = sigil_verifier_new(kr, trust_policy_new());
+    var p0 = run_verifiers(sv0, fu, fu, 4, 2000);
+    assert_eq(p0, 0, "every unknown-artifact verify failed, as it must");
+    assert_eq(alog_len(sv_audit_log(sv0)), 4 * 2000, "no audit event lost");
+    assert_eq(null_slots(sv0), 0, "no NULL audit event slot");
+
+    test_group("VT-5 four threads verify signed artifacts through one verifier");
+    var sv = sigil_verifier_new(kr, trust_policy_new());
+    sv_sign_artifact(sv, fa, sk, kid, ARTIFACT_CONFIG);
+    sv_sign_artifact(sv, fb, sk, kid, ARTIFACT_CONFIG);
+    var base_events = alog_len(sv_audit_log(sv));
+    var p1 = run_verifiers(sv, fa, fb, 4, VC_ITERS);
+    assert_eq(p1, 4 * VC_ITERS, "every concurrent verify passed");
+    assert_eq(alog_len(sv_audit_log(sv)) - base_events, 4 * VC_ITERS, "no audit event lost");
+    assert_eq(null_slots(sv), 0, "no NULL audit event slot");
+
+    test_group("VT-5 revocations added while three threads verify");
+    var sv2 = sigil_verifier_new(kr, trust_policy_new());
+    sv_sign_artifact(sv2, fa, sk, kid, ARTIFACT_CONFIG);
+    sv_sign_artifact(sv2, fb, sk, kid, ARTIFACT_CONFIG);
+    var base2 = alog_len(sv_audit_log(sv2));
+    var nver = 3;
+    var nrev = 400;
+    var rrec = alloc(24);
+    store64(rrec, sv2);
+    store64(rrec + 8, nrev);
+    store64(rrec + 16, 1000);
+    var thr = thread_create(&vc_revoker, rrec);
+    var p2 = run_verifiers(sv2, fa, fb, nver, VC_ITERS);
+    if (thr != 0) { thread_join(thr); }
+    else { vc_revoker(rrec); }
+    assert_eq(p2, nver * VC_ITERS, "every verify passed while unrelated keys were revoked");
+    assert_eq(sv_revocation_count(sv2), nrev, "every revocation landed");
+    assert_eq(alog_len(sv_audit_log(sv2)) - base2, nver * VC_ITERS + nrev,
+      "no audit event lost (verifies + revocations)");
+    assert_eq(null_slots(sv2), 0, "no NULL audit event slot");
+
+    scratch_cleanup();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

@@ -17,6 +17,11 @@
 # answers its result as its exit code (100 = Err), so the test's own stdout stays open.
 # POSIX only (Linux, macOS): agnos and Windows refuse both verbs, and the file reports that.
 # MUTATION (run): src/sys_util.cyr at 3.13.12 (the unguarded closes) -> 18 of 50 rows RED.
+#
+# 3.14.1 (OSI-7): every child also starts with stdin open on /dev/null (it inherited the
+# caller's stdin, or ran with fd 0 closed when the caller's was), and the new stdin verb,
+# agnosys_run_checked_stdin, hands its data on fd 0 under every mask too. Against 3.14.0 the
+# capture and checked stdin rows are RED for every mask with fd 0 closed.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -95,6 +100,28 @@ fn check_fd12(): i64 {
     return "[ -e /proc/self/fd/1 ] && [ -e /proc/self/fd/2 ]";
 }
 
+fn probe_fd0(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "if [ -e /dev/fd/0 ]; then echo open; else echo closed; fi";
+    #endif
+    return "if [ -e /proc/self/fd/0 ]; then echo open; else echo closed; fi";
+}
+
+fn check_fd0(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "[ -e /dev/fd/0 ]";
+    #endif
+    return "[ -e /proc/self/fd/0 ]";
+}
+
+# The stdin verb's probe: the whole of stdin is "hello", and fds 1 and 2 are open.
+fn check_stdin_hello(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return "[ \"$(/bin/cat)\" = hello ] && [ -e /dev/fd/1 ] && [ -e /dev/fd/2 ]";
+    #endif
+    return "[ \"$(/bin/cat)\" = hello ] && [ -e /proc/self/fd/1 ] && [ -e /proc/self/fd/2 ]";
+}
+
 fn check_fd9(): i64 {
     #ifdef CYRIUS_TARGET_MACOS
     return "[ -e /dev/fd/9 ]";
@@ -150,6 +177,20 @@ fn run_row(row): i64 {
     if (row == 8) {   # anti-vacuous: the checked run does answer Err when the probe fails
         var t8, v8 = agnosys_run_checked_timeout(argv_n("/bin/sh", "-c", check_fd9()), 5000, "e");
         return chk_code(t8);
+    }
+    if (row == 9) {   # capture: the child's stdin is open (/dev/null)
+        var t9, n9 = agnosys_run_capture_timeout(argv_n("/bin/sh", "-c", probe_fd0()), buf, 64, 5000,
+          "e");
+        return cap_code(t9, n9);
+    }
+    if (row == 10) {  # checked: the child's stdin is open (/dev/null)
+        var t10, v10 = agnosys_run_checked_timeout(argv_n("/bin/sh", "-c", check_fd0()), 5000, "e");
+        return chk_code(t10);
+    }
+    if (row == 11) {  # the stdin verb: the data on fd 0, fds 1 and 2 open
+        var t11, v11 = agnosys_run_checked_stdin(argv_n("/bin/sh", "-c", check_stdin_hello()), "hello",
+          5, 5000, "e");
+        return chk_code(t11);
     }
     return 97;
 }
@@ -234,6 +275,13 @@ fn main() {
     test_group("checked: the child starts with stdout and stderr open (Ok)");
     every_mask(5, 0, "agnosys_run_checked_timeout fds-1-and-2 probe");
     every_mask(6, 0, "agnosys_run_checked fds-1-and-2 probe");
+
+    test_group("every child starts with stdin open on /dev/null (OSI-7)");
+    every_mask(9, 5, "agnosys_run_capture_timeout fd-0 probe");
+    every_mask(10, 0, "agnosys_run_checked_timeout fd-0 probe");
+
+    test_group("the stdin verb hands its data on fd 0, fds 1 and 2 open (OSI-1)");
+    every_mask(11, 0, "agnosys_run_checked_stdin \"hello\"");
     #endif
     #endif
 

@@ -62,6 +62,10 @@ deep-dives on individual invariants.
   `tests/tcyr/secret_epilogue.tcyr`. The plain-wrapper burns and the vector
   register clears stay; the zeroisation tests now spill registers explicitly
   (`tests/regdump.cyr`).
+- [`006-curve25519-and-rsa-secrets-are-branch-free.md`](006-curve25519-and-rsa-secrets-are-branch-free.md) —
+  **written (3.14.1).** Which Curve25519, RSA and PEM functions may see a secret, which are
+  variable-time and public-only, and how constant time is checked (the compiled-code census, not
+  the test suite).
 
 *The remaining cross-cutting constraints from CLAUDE.md "Known Cyrius Compiler
 Quirks" become numbered notes the first time a reader hits one from grep

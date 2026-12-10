@@ -19,12 +19,22 @@
 # own the destination buffer and SHOULD declare it `secret var` so
 # the parsed scalar/seed is zeroized on scope exit (cyrius 5.3.5+);
 # the parser keeps no key material in locals beyond the direct copy
-# into the caller's buffer.
+# into the caller's buffer. Each parser validates the whole input
+# BEFORE that copy (3.14.1), so a refused key writes nothing to the
+# caller's buffer — through 3.14.0 the SEC1 parse copied d and then
+# checked the curve, leaving the scalar behind on a -1.
 #
 # Security floor (CLAUDE.md § Security Hardening):
 #   - Every der_walk return is bounds-checked (-1 → reject) before
 #     the content offset is used; no raw offset arithmetic on
 #     untrusted length fields.
+#   - Every element is walked inside its PARENT, the outer SEQUENCE
+#     ends exactly at der_len, and elements fill their parent exactly
+#     (3.14.1, as rsa_pubkey_from_der since 3.13.14). The version is a
+#     one-byte INTEGER of a value the container allows. Through 3.14.0
+#     each walk was bounded by der_len alone, so trailing bytes, an
+#     element running past its parent and a version 0x0100 (read as
+#     its first byte, 1) were all accepted.
 #   - Algorithm / curve OIDs are full-byte matched (no prefix-only
 #     acceptance) so a P-384 key cannot be misparsed as P-256.
 #   - Fixed-length scalar copy left-pads short values and rejects
@@ -33,30 +43,32 @@
 # Private-key algorithm tags (returned by pem_decode_privkey, shipped
 # 3.6.6; defined here so the DER layer and the PEM layer share one
 # vocabulary).
-var SIG_PRIVKEY_UNKNOWN    = 0;
-var SIG_PRIVKEY_ED25519    = 1;
-var SIG_PRIVKEY_ECDSA_P256 = 2;
-var SIG_PRIVKEY_ECDSA_P384 = 3;
-var SIG_PRIVKEY_RSA        = 4;   # DER parser: rsa_privkey_from_der (3.6.3)
+const SIG_PRIVKEY_UNKNOWN = 0;
+const SIG_PRIVKEY_ED25519 = 1;
+const SIG_PRIVKEY_ECDSA_P256 = 2;
+const SIG_PRIVKEY_ECDSA_P384 = 3;
+const SIG_PRIVKEY_RSA = 4;   # DER parser: rsa_privkey_from_der (3.6.3)
 
 # DER [1] EXPLICIT context tag (SEC1 publicKey field). [0] (params)
 # is DER_TAG_CONTEXT_0_EXP, already defined in src/x509.cyr.
 var DER_TAG_CONTEXT_1_EXP = 0xA1;
+# DER [1] IMPLICIT primitive tag: OneAsymmetricKey's publicKey (RFC 5958).
+var DER_TAG_CONTEXT_1_IMP = 0x81;
 
 # Compare the OID content at buf[off .. off+len) against a reference
 # byte buffer. Returns 1 on full match, 0 otherwise.
-fn _privkey_oid_eq(buf, off, len, ref, ref_len): i64 {
-    if (len != ref_len) { return 0; }
+fn _privkey_oid_eq(buf, off, len, ref, ref_len): bool {
+    if (len != ref_len) { return false; }
     var i = 0;
     while (i < len) {
-        if ((load8(buf + off + i) & 0xFF) != (load8(ref + i) & 0xFF)) { return 0; }
+        if ((load8(buf + off + i) & 0xFF) != (load8(ref + i) & 0xFF)) { return false; }
         i = i + 1;
     }
-    return 1;
+    return true;
 }
 
 # Ed25519 OID 1.3.101.112 → content 2B 65 70.
-fn _privkey_oid_is_ed25519(buf, off, len): i64 {
+fn _privkey_oid_is_ed25519(buf, off, len): bool {
     var ref[3];
     store8(&ref + 0, 0x2B);
     store8(&ref + 1, 0x65);
@@ -65,7 +77,7 @@ fn _privkey_oid_is_ed25519(buf, off, len): i64 {
 }
 
 # id-ecPublicKey OID 1.2.840.10045.2.1 → content 2A 86 48 CE 3D 02 01.
-fn _privkey_oid_is_ecpublickey(buf, off, len): i64 {
+fn _privkey_oid_is_ecpublickey(buf, off, len): bool {
     var ref[7];
     store8(&ref + 0, 0x2A);
     store8(&ref + 1, 0x86);
@@ -116,136 +128,206 @@ fn _privkey_copy_be_fixed(dst, dst_len, src, src_off, src_len): i64 {
     return 0;
 }
 
+# Reads the version INTEGER at pos, inside der[.. end): returns its value,
+# or -1 unless it is an INTEGER of exactly one content byte holding 0..127
+# (every version a key container defines). Writes the position after it
+# through out_next.
+fn _privkey_version(der, end, pos, out_next): i64 {
+    var vc = 0;
+    var vn = 0;
+    if (der_walk(der, end, pos, DER_TAG_INTEGER, &vc, &vn) != 1) { return 0 - 1; }
+    var v = load8(der + vc) & 0xFF;
+    if (v > 127) { return 0 - 1; }
+    store64(out_next, vn);
+    return v;
+}
+
+# Walks the optional tail of a PKCS#8 / OneAsymmetricKey (RFC 5208,
+# RFC 5958) from pos, after its privateKey: attributes [0], then publicKey
+# [1], which only a version-1 (v2) key may carry. Returns 0 when the tail
+# ends exactly at end, -1 otherwise.
+fn _privkey_p8_tail(der, end, pos, version): i64 {
+    var c = 0;
+    var n = 0;
+    if (pos < end) {
+        if ((load8(der + pos) & 0xFF) == DER_TAG_CONTEXT_0_EXP) {
+            if (der_walk(der, end, pos, DER_TAG_CONTEXT_0_EXP, &c, &n) < 0) { return 0 - 1; }
+            pos = n;
+        }
+    }
+    if (pos < end) {
+        if (version != 1) { return 0 - 1; }
+        if (der_walk(der, end, pos, DER_TAG_CONTEXT_1_IMP, &c, &n) < 1) { return 0 - 1; }
+        pos = n;
+    }
+    if (pos != end) { return 0 - 1; }
+    return 0;
+}
+
 # ed25519_privkey_from_der — parse a PKCS#8 / RFC 8410 Ed25519
 # private key into its 32-byte seed.
 #
 # Structure (RFC 8410 §7):
 #   SEQUENCE {
-#     INTEGER 0,                          -- version
+#     INTEGER 0,                          -- version (1 = RFC 5958 v2)
 #     SEQUENCE { OID 1.3.101.112 },       -- Ed25519 AlgorithmIdentifier
 #     OCTET STRING {                      -- privateKey
 #       OCTET STRING (32-byte seed)       -- CurvePrivateKey (inner)
-#     }
+#     },
+#     [0] attributes OPTIONAL,
+#     [1] publicKey OPTIONAL              -- version 1 only
 #   }
 #
-# `seed_out` receives 32 bytes. Returns 0 on success, -1 on any
-# tag / length / OID mismatch.
+# The outer SEQUENCE must end at der_len, every element lie inside its
+# parent and fill it exactly, and the AlgorithmIdentifier carry no
+# parameters (RFC 8410 §3). `seed_out` receives 32 bytes, written only
+# on success. Returns 0 on success, -1 on any tag / length / OID /
+# version mismatch.
 fn ed25519_privkey_from_der(der, der_len, seed_out): i64 {
     var seq_c = 0;
     var seq_n = 0;
     if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &seq_c, &seq_n) < 0) { return 0 - 1; }
+    if (seq_n != der_len) { return 0 - 1; }
 
-    var pos = seq_c;
-    var vc = 0;
-    var vn = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_INTEGER, &vc, &vn) < 0) { return 0 - 1; }
-    pos = vn;
+    var pos = 0;
+    var version = _privkey_version(der, seq_n, seq_c, &pos);
+    if (version < 0) { return 0 - 1; }
+    if (version > 1) { return 0 - 1; }
 
-    # AlgorithmIdentifier SEQUENCE { OID }
+    # AlgorithmIdentifier SEQUENCE { OID }, the OID filling it.
     var ac = 0;
     var an = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
+    if (der_walk(der, seq_n, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
     var oc = 0;
     var on = 0;
-    var oidlen = der_walk(der, der_len, ac, DER_TAG_OBJECT_ID, &oc, &on);
+    var oidlen = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &oc, &on);
     if (oidlen < 0) { return 0 - 1; }
+    if (on != an) { return 0 - 1; }
     if (_privkey_oid_is_ed25519(der, oc, oidlen) != 1) { return 0 - 1; }
-    pos = an;
 
-    # privateKey OCTET STRING, content = inner OCTET STRING (seed).
+    # privateKey OCTET STRING, filled by the inner OCTET STRING (the seed).
     var pc = 0;
     var pn = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_OCTET_STRING, &pc, &pn) < 0) { return 0 - 1; }
+    if (der_walk(der, seq_n, an, DER_TAG_OCTET_STRING, &pc, &pn) < 0) { return 0 - 1; }
     var ic = 0;
     var inx = 0;
-    var ilen = der_walk(der, der_len, pc, DER_TAG_OCTET_STRING, &ic, &inx);
-    if (ilen != 32) { return 0 - 1; }
+    if (der_walk(der, pn, pc, DER_TAG_OCTET_STRING, &ic, &inx) != 32) { return 0 - 1; }
+    if (inx != pn) { return 0 - 1; }
+    if (_privkey_p8_tail(der, seq_n, pn, version) != 0) { return 0 - 1; }
     memcpy(seed_out, der + ic, 32);
     return 0;
+}
+
+# Validates the SEC1 ECPrivateKey (RFC 5915) whose SEQUENCE contents are
+# der[start .. end):
+#   SEQUENCE { INTEGER 1, OCTET STRING d, [0] { namedCurve OID } OPTIONAL,
+#              [1] { BIT STRING publicKey } OPTIONAL }
+# every element inside the SEQUENCE and the elements filling it exactly. A
+# [0] must name `want_curve` (256 / 384), and d must fit `d_len` bytes.
+# Returns the offset of d's octets and writes their count through out_len,
+# or -1. Writes nothing else.
+fn _ec_sec1_body(der, start, end, d_len, want_curve, out_len): i64 {
+    var pos = 0;
+    if (_privkey_version(der, end, start, &pos) != 1) { return 0 - 1; }
+    var oc = 0;
+    var onx = 0;
+    var olen = der_walk(der, end, pos, DER_TAG_OCTET_STRING, &oc, &onx);
+    if (olen < 0) { return 0 - 1; }
+    if (olen > d_len) { return 0 - 1; }
+    pos = onx;
+
+    # Optional [0] EXPLICIT parameters { namedCurve OID }: the curve asked for.
+    if (pos < end) {
+        if ((load8(der + pos) & 0xFF) == DER_TAG_CONTEXT_0_EXP) {
+            var cc = 0;
+            var cn = 0;
+            if (der_walk(der, end, pos, DER_TAG_CONTEXT_0_EXP, &cc, &cn) < 0) { return 0 - 1; }
+            var oidc = 0;
+            var oidn = 0;
+            var oidl = der_walk(der, cn, cc, DER_TAG_OBJECT_ID, &oidc, &oidn);
+            if (oidl < 0) { return 0 - 1; }
+            if (oidn != cn) { return 0 - 1; }
+            if (_privkey_oid_curve(der, oidc, oidl) != want_curve) { return 0 - 1; }
+            pos = cn;
+        }
+    }
+    # Optional [1] EXPLICIT { BIT STRING publicKey }.
+    if (pos < end) {
+        var kc = 0;
+        var kn = 0;
+        if (der_walk(der, end, pos, DER_TAG_CONTEXT_1_EXP, &kc, &kn) < 0) { return 0 - 1; }
+        var bc = 0;
+        var bn = 0;
+        if (der_walk(der, kn, kc, DER_TAG_BIT_STRING, &bc, &bn) < 1) { return 0 - 1; }
+        if (bn != kn) { return 0 - 1; }
+        pos = kn;
+    }
+    if (pos != end) { return 0 - 1; }
+    store64(out_len, olen);
+    return oc;
 }
 
 # _ec_privkey_parse — parse a SEC1 (RFC 5915) or PKCS#8 (RFC 5208)
 # EC private key into the fixed-length big-endian scalar `d_out`.
 # `d_len` is 32 (P-256) or 48 (P-384); `want_curve` is 256 / 384.
 # The version INTEGER discriminates the two containers (SEC1 = 1,
-# PKCS#8 = 0). Any embedded curve OID must match `want_curve`.
-# Returns 0 on success, -1 on any mismatch.
+# PKCS#8 = 0; any other value, or a version of more than one byte, is
+# refused). Every curve OID present must match `want_curve`, the
+# outer SEQUENCE must end at der_len, and every element lie inside its
+# parent; in PKCS#8 the inner ECPrivateKey fills its OCTET STRING
+# exactly and is version 1. d_out is written only on success. Returns 0
+# on success, -1 on any mismatch.
 fn _ec_privkey_parse(der, der_len, d_out, d_len, want_curve): i64 {
     var seq_c = 0;
     var seq_n = 0;
     if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &seq_c, &seq_n) < 0) { return 0 - 1; }
+    if (seq_n != der_len) { return 0 - 1; }
 
-    var pos = seq_c;
-    var vc = 0;
-    var vn = 0;
-    var vlen = der_walk(der, der_len, pos, DER_TAG_INTEGER, &vc, &vn);
-    if (vlen < 1) { return 0 - 1; }
-    var version = load8(der + vc) & 0xFF;
-    pos = vn;
+    var pos = 0;
+    var version = _privkey_version(der, seq_n, seq_c, &pos);
+    var dl = 0;
+    var doff = 0 - 1;
 
     if (version == 1) {
-        # ---- SEC1 ECPrivateKey ----
-        # OCTET STRING privateKey (d, big-endian fixed length)
-        var oc = 0;
-        var onx = 0;
-        var olen = der_walk(der, der_len, pos, DER_TAG_OCTET_STRING, &oc, &onx);
-        if (olen < 0) { return 0 - 1; }
-        if (_privkey_copy_be_fixed(d_out, d_len, der, oc, olen) != 0) { return 0 - 1; }
-        pos = onx;
-
-        # Optional [0] EXPLICIT parameters { namedCurve OID }. If
-        # present, it must match the requested curve.
-        if (pos < seq_n) {
-            var tag = load8(der + pos) & 0xFF;
-            if (tag == DER_TAG_CONTEXT_0_EXP) {
-                var cc = 0;
-                var cn = 0;
-                if (der_walk(der, der_len, pos, DER_TAG_CONTEXT_0_EXP, &cc, &cn) < 0) { return 0 - 1; }
-                var oidc = 0;
-                var oidn = 0;
-                var oidl = der_walk(der, der_len, cc, DER_TAG_OBJECT_ID, &oidc, &oidn);
-                if (oidl < 0) { return 0 - 1; }
-                if (_privkey_oid_curve(der, oidc, oidl) != want_curve) { return 0 - 1; }
-            }
-        }
-        return 0;
+        # ---- SEC1 ECPrivateKey: the outer SEQUENCE itself ----
+        doff = _ec_sec1_body(der, seq_c, seq_n, d_len, want_curve, &dl);
     }
 
-    # ---- PKCS#8 PrivateKeyInfo (version 0) ----
-    # privateKeyAlgorithm SEQUENCE { OID id-ecPublicKey, OID curve }
-    var ac = 0;
-    var an = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
-    var o1c = 0;
-    var o1n = 0;
-    var o1l = der_walk(der, der_len, ac, DER_TAG_OBJECT_ID, &o1c, &o1n);
-    if (o1l < 0) { return 0 - 1; }
-    if (_privkey_oid_is_ecpublickey(der, o1c, o1l) != 1) { return 0 - 1; }
-    var o2c = 0;
-    var o2n = 0;
-    var o2l = der_walk(der, der_len, o1n, DER_TAG_OBJECT_ID, &o2c, &o2n);
-    if (o2l < 0) { return 0 - 1; }
-    if (_privkey_oid_curve(der, o2c, o2l) != want_curve) { return 0 - 1; }
-    pos = an;
+    if (version == 0) {
+        # ---- PKCS#8 PrivateKeyInfo ----
+        # privateKeyAlgorithm SEQUENCE { OID id-ecPublicKey, OID curve },
+        # the two OIDs filling it.
+        var ac = 0;
+        var an = 0;
+        if (der_walk(der, seq_n, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
+        var o1c = 0;
+        var o1n = 0;
+        var o1l = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &o1c, &o1n);
+        if (o1l < 0) { return 0 - 1; }
+        if (_privkey_oid_is_ecpublickey(der, o1c, o1l) != 1) { return 0 - 1; }
+        var o2c = 0;
+        var o2n = 0;
+        var o2l = der_walk(der, an, o1n, DER_TAG_OBJECT_ID, &o2c, &o2n);
+        if (o2l < 0) { return 0 - 1; }
+        if (o2n != an) { return 0 - 1; }
+        if (_privkey_oid_curve(der, o2c, o2l) != want_curve) { return 0 - 1; }
 
-    # privateKey OCTET STRING wraps an inner SEC1 ECPrivateKey.
-    var pc = 0;
-    var pn = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_OCTET_STRING, &pc, &pn) < 0) { return 0 - 1; }
-    var isc = 0;
-    var isn = 0;
-    if (der_walk(der, der_len, pc, DER_TAG_SEQUENCE, &isc, &isn) < 0) { return 0 - 1; }
-    var ip = isc;
-    var ivc = 0;
-    var ivn = 0;
-    if (der_walk(der, der_len, ip, DER_TAG_INTEGER, &ivc, &ivn) < 0) { return 0 - 1; }
-    ip = ivn;
-    var idc = 0;
-    var idn = 0;
-    var idl = der_walk(der, der_len, ip, DER_TAG_OCTET_STRING, &idc, &idn);
-    if (idl < 0) { return 0 - 1; }
-    if (_privkey_copy_be_fixed(d_out, d_len, der, idc, idl) != 0) { return 0 - 1; }
-    return 0;
+        # privateKey OCTET STRING, filled exactly by the inner ECPrivateKey.
+        var pc = 0;
+        var pn = 0;
+        if (der_walk(der, seq_n, an, DER_TAG_OCTET_STRING, &pc, &pn) < 0) { return 0 - 1; }
+        var isc = 0;
+        var isn = 0;
+        if (der_walk(der, pn, pc, DER_TAG_SEQUENCE, &isc, &isn) < 0) { return 0 - 1; }
+        if (isn != pn) { return 0 - 1; }
+        doff = _ec_sec1_body(der, isc, isn, d_len, want_curve, &dl);
+        if (doff >= 0) {
+            if (_privkey_p8_tail(der, seq_n, pn, 0) != 0) { return 0 - 1; }
+        }
+    }
+
+    if (doff < 0) { return 0 - 1; }
+    return _privkey_copy_be_fixed(d_out, d_len, der, doff, dl);
 }
 
 # ecdsa_p256_privkey_from_der — parse a SEC1 or PKCS#8 P-256 private
@@ -265,9 +347,11 @@ fn ecdsa_p384_privkey_from_der(der, der_len, d_out): i64 {
 # ================================================================
 # PEM layer — pem_decode_privkey
 # ================================================================
-# Reuses the base64 table + decoder + marker search from src/pem.cyr
-# (`_pem_init`, `_pem_find`, `_pem_b64_decode`), which are generic
-# over the marker bytes. Recognizes the three private-key PEM labels:
+# Reuses the marker search from src/pem.cyr (`_pem_find`, generic over
+# the marker bytes) and its constant-time base64 decoder
+# (`_pem_b64_decode_ct`, 3.14.1): the key body never goes through the
+# certificate decoder's lookup table, which it used to index with each
+# secret character. Recognizes the three private-key PEM labels:
 #   -----BEGIN EC PRIVATE KEY-----    SEC1 (RFC 5915)
 #   -----BEGIN PRIVATE KEY-----       PKCS#8 (RFC 5208) — any algo
 #   -----BEGIN RSA PRIVATE KEY-----   PKCS#1 RSA
@@ -280,7 +364,7 @@ fn ecdsa_p384_privkey_from_der(der, der_len, d_out): i64 {
 # the buffer-too-small signal. EC/Ed25519 still decode into a scalar.)
 
 # rsaEncryption OID 1.2.840.113549.1.1.1 → content 2A 86 48 86 F7 0D 01 01 01.
-fn _privkey_oid_is_rsa(buf, off, len): i64 {
+fn _privkey_oid_is_rsa(buf, off, len): bool {
     var ref[9];
     store8(&ref + 0, 0x2A);
     store8(&ref + 1, 0x86);
@@ -306,6 +390,8 @@ fn _privkey_load_marker(dst, s, len): i64 {
 
 # Detect the named curve of a SEC1 ECPrivateKey from its [0]
 # parameters field. Returns 256 / 384, or -1 if absent / unknown.
+# Each element is walked inside its parent (3.14.1); the typed parser it
+# dispatches to validates the whole key.
 fn _ec_privkey_detect_curve(der, der_len): i64 {
     var seq_c = 0;
     var seq_n = 0;
@@ -313,26 +399,28 @@ fn _ec_privkey_detect_curve(der, der_len): i64 {
     var pos = seq_c;
     var vc = 0;
     var vn = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_INTEGER, &vc, &vn) < 0) { return 0 - 1; }
+    if (der_walk(der, seq_n, pos, DER_TAG_INTEGER, &vc, &vn) < 0) { return 0 - 1; }
     pos = vn;
     var oc = 0;
     var onx = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_OCTET_STRING, &oc, &onx) < 0) { return 0 - 1; }
+    if (der_walk(der, seq_n, pos, DER_TAG_OCTET_STRING, &oc, &onx) < 0) { return 0 - 1; }
     pos = onx;
     if (pos >= seq_n) { return 0 - 1; }
     if ((load8(der + pos) & 0xFF) != DER_TAG_CONTEXT_0_EXP) { return 0 - 1; }
     var cc = 0;
     var cn = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_CONTEXT_0_EXP, &cc, &cn) < 0) { return 0 - 1; }
+    if (der_walk(der, seq_n, pos, DER_TAG_CONTEXT_0_EXP, &cc, &cn) < 0) { return 0 - 1; }
     var oidc = 0;
     var oidn = 0;
-    var oidl = der_walk(der, der_len, cc, DER_TAG_OBJECT_ID, &oidc, &oidn);
+    var oidl = der_walk(der, cn, cc, DER_TAG_OBJECT_ID, &oidc, &oidn);
     if (oidl < 0) { return 0 - 1; }
     return _privkey_oid_curve(der, oidc, oidl);
 }
 
 # Detect the algorithm of a PKCS#8 PrivateKeyInfo from its
-# privateKeyAlgorithm OID(s). Returns a SIG_PRIVKEY_* tag.
+# privateKeyAlgorithm OID(s). Returns a SIG_PRIVKEY_* tag. Each element is
+# walked inside its parent (3.14.1); the typed parser it dispatches to
+# validates the whole key.
 fn _privkey_pkcs8_algo(der, der_len): i64 {
     var seq_c = 0;
     var seq_n = 0;
@@ -340,21 +428,21 @@ fn _privkey_pkcs8_algo(der, der_len): i64 {
     var pos = seq_c;
     var vc = 0;
     var vn = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_INTEGER, &vc, &vn) < 0) { return SIG_PRIVKEY_UNKNOWN; }
+    if (der_walk(der, seq_n, pos, DER_TAG_INTEGER, &vc, &vn) < 0) { return SIG_PRIVKEY_UNKNOWN; }
     pos = vn;
     var ac = 0;
     var an = 0;
-    if (der_walk(der, der_len, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return SIG_PRIVKEY_UNKNOWN; }
+    if (der_walk(der, seq_n, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return SIG_PRIVKEY_UNKNOWN; }
     var o1c = 0;
     var o1n = 0;
-    var o1l = der_walk(der, der_len, ac, DER_TAG_OBJECT_ID, &o1c, &o1n);
+    var o1l = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &o1c, &o1n);
     if (o1l < 0) { return SIG_PRIVKEY_UNKNOWN; }
     if (_privkey_oid_is_ed25519(der, o1c, o1l) == 1) { return SIG_PRIVKEY_ED25519; }
     if (_privkey_oid_is_rsa(der, o1c, o1l) == 1) { return SIG_PRIVKEY_RSA; }
     if (_privkey_oid_is_ecpublickey(der, o1c, o1l) == 1) {
         var o2c = 0;
         var o2n = 0;
-        var o2l = der_walk(der, der_len, o1n, DER_TAG_OBJECT_ID, &o2c, &o2n);
+        var o2l = der_walk(der, an, o1n, DER_TAG_OBJECT_ID, &o2c, &o2n);
         if (o2l < 0) { return SIG_PRIVKEY_UNKNOWN; }
         var curve = _privkey_oid_curve(der, o2c, o2l);
         if (curve == 256) { return SIG_PRIVKEY_ECDSA_P256; }
@@ -443,7 +531,15 @@ fn _privkey_from_der_kind(der, der_len, kind, key_out, key_max, out_algo): i64 {
 #                    A PKCS#1 key is recognized by its label, so its body
 #                    is not decoded (nor checked) for this answer (3.13.11).
 #   -1             — malformed / unknown / unsupported curve, or the DER
-#                    scratch could not be allocated.
+#                    scratch could not be allocated. A -1 from the base64
+#                    decode or the DER parse also zeroes the first
+#                    min(key_max, RSAK_SIZE) bytes of `key_out` (3.14.1),
+#                    so a key refused part-way through its parse (an RSA
+#                    key whose qInv is bad, after n / e / d / p / q / dP /
+#                    dQ were stored) leaves no component behind.
+#
+# The body is decoded in constant time (`_pem_b64_decode_ct`): no table
+# indexed by a key character, no branch on one (3.14.1).
 #
 # The DER scratch IS the private key in DER form (the EC scalar / Ed25519
 # seed, or every RSA component). It is bump-allocated (sized to pem_len, a
@@ -454,7 +550,6 @@ fn _privkey_from_der_kind(der, der_len, kind, key_out, key_max, out_algo): i64 {
 # block; a long-running consumer that wants the space back decodes the DER
 # itself and calls the *_from_der parsers directly.
 fn pem_decode_privkey(pem, pem_len, key_out, key_max, out_algo): i64 {
-    _pem_init();
     store64(out_algo, SIG_PRIVKEY_UNKNOWN);
     if (pem_len <= 0) { return 0 - 1; }
     if (key_max < 48) { return 0 - 1; }
@@ -511,14 +606,19 @@ fn pem_decode_privkey(pem, pem_len, key_out, key_max, out_algo): i64 {
 
     # Base64-decode the body into a bump-allocated DER buffer, parse it,
     # and zero the buffer on every path out (a failed or partial decode
-    # included).
+    # included). A -1 also zeroes what the parse may have put in key_out.
     var pool = alloc(pem_len);
     if (pool == 0) { return 0 - 1; }
     var rc = 0 - 1;
-    var der_len = _pem_b64_decode(pem, body_start, end_off, pool, pem_len);
+    var der_len = _pem_b64_decode_ct(pem, body_start, end_off, pool, pem_len);
     if (der_len > 0) {
         rc = _privkey_from_der_kind(pool, der_len, kind, key_out, key_max, out_algo);
     }
     memset(pool, 0, pem_len);
+    if (rc == 0 - 1) {
+        var wipe = key_max;
+        if (wipe > RSAK_SIZE) { wipe = RSAK_SIZE; }
+        memset(key_out, 0, wipe);
+    }
     return rc;
 }

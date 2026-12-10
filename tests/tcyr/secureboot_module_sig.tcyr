@@ -1,0 +1,393 @@
+# secureboot_module_sig.tcyr — secureboot_verify_module reports the module FILE's appended
+# signature, never modinfo's text (3.14.1, audits OSI-4 / POLSYS-1).
+#
+# It ran modinfo and searched the whole output for "sig_id:", "signer:" and "sig_hashalgo:".
+# modinfo prints every key=value string of the module's own .modinfo section, so an UNSIGNED
+# module carrying MODULE_INFO(signer, "Trusted Vendor") — or a description containing
+# "signer: ..." — came back has_sig = 1, signed by whatever it named. It now reads the trailer
+# the kernel reads: "~Module signature appended~\n" after a struct module_signature the
+# kernel's mod_check_sig accepts, and takes the signer / algorithm CLAIMS from the PKCS#7.
+# Nothing is verified, and the function says so.
+#
+# The PKCS#7 fixtures were made with `openssl cms -sign -binary -noattr -nosmimecap -nocerts
+# -outform DER` (sign-file's flags) over a P-256 key; kmod 34's modinfo reports the same
+# signer and sig_hashalgo for each (checked when they were made):
+#   A  subject "/O=Sigil Test Org/CN=Sigil Module Test Key/OU=Kernel", -md sha256
+#   B  subject "/CN=Keyid Signer", -md sha512, -keyid (a subjectKeyIdentifier signer)
+#   C  subject "/O=Org1/OU=Unit2", -md sha384 (no commonName: kmod takes the last value)
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+include "lib/mmap.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/secureboot_core.cyr"
+include "tests/scratch.cyr"
+
+fn sig_a(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "3081ff06092a864886f70d010702a081f13081ee020101310d300b0609608648016503040201300b");
+    str_builder_add_cstr(s, "06092a864886f70d");
+    str_builder_add_cstr(s, "0107013181cc3081c90201013062304a31173015060355040a0c0e536967696c2054657374204f72");
+    str_builder_add_cstr(s, "67311e301c060355");
+    str_builder_add_cstr(s, "04030c15536967696c204d6f64756c652054657374204b6579310f300d060355040b0c064b65726e");
+    str_builder_add_cstr(s, "656c0214422f582c");
+    str_builder_add_cstr(s, "cd2d2ab79ddabe2a0dcbdb93df071fea300b0609608648016503040201300a06082a8648ce3d0403");
+    str_builder_add_cstr(s, "0204473045022042");
+    str_builder_add_cstr(s, "94643f85bcf8cb310f0ac4b95ae7756766eb78f6d56ea0e82f773afaa5a550022100a03f73e06ec7");
+    str_builder_add_cstr(s, "049053ab31b2d5cd");
+    str_builder_add_cstr(s, "82cd57d0c5a23d3a0c48a2733ddcb385e7f3");
+    return str_builder_build(s);
+}
+
+fn sig_b(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "3081af06092a864886f70d010702a081a130819e020103310d300b0609608648016503040203300b");
+    str_builder_add_cstr(s, "06092a864886f70d");
+    str_builder_add_cstr(s, "010701317d307b0201038014cda4f19e8506e3051f17438a23f6fdc88810c26b300b060960864801");
+    str_builder_add_cstr(s, "6503040203300a06");
+    str_builder_add_cstr(s, "082a8648ce3d040304044730450221008b376fff08f3266d22a3945fa048c847690fd09740c518e4");
+    str_builder_add_cstr(s, "0997d23108a632c7");
+    str_builder_add_cstr(s, "0220565f6b46ff48cc0111b0ec33e2bd511fc68eaaa883d2453696a5cf57c8967dad");
+    return str_builder_build(s);
+}
+
+fn sig_c(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "3081d306092a864886f70d010702a081c53081c2020101310d300b0609608648016503040202300b");
+    str_builder_add_cstr(s, "06092a864886f70d");
+    str_builder_add_cstr(s, "0107013181a030819d0201013037301f310d300b060355040a0c044f726731310e300c060355040b");
+    str_builder_add_cstr(s, "0c05556e69743202");
+    str_builder_add_cstr(s, "143298b6200049d72ccc29f14a35a5b11315231bf9300b0609608648016503040202300a06082a86");
+    str_builder_add_cstr(s, "48ce3d0403030446");
+    str_builder_add_cstr(s, "30440220110fc750c5a34e928e5071136a2143c23b6a2ab713d4adc12f984b02e7df4e280220635b");
+    str_builder_add_cstr(s, "b3ee9985fa87c465");
+    str_builder_add_cstr(s, "009f37868dc38a60d567de3b0d0773079475f4912b09");
+    return str_builder_build(s);
+}
+
+# Decode the hex Str `h` into a fresh buffer; its length goes to `len_out`.
+fn unhex(h, len_out): i64 {
+    var n = str_len(h) / 2;
+    var b = alloc(n + 1);
+    var p = str_data(h);
+    var i = 0;
+    while (i < n) {
+        store8(b + i, (_sb_hexval(load8(p + i * 2)) << 4) | _sb_hexval(load8(p + i * 2 + 1)));
+        i = i + 1;
+    }
+    store64(len_out, n);
+    return b;
+}
+
+# A minimal ELF64 relocatable object with one .modinfo section holding `mi` (`mil` bytes) —
+# enough for kmod's modinfo, which prints each NUL-separated key=value in it.
+fn elf_with_modinfo(mi, mil, len_out): i64 {
+    var shstr = "\0.modinfo\0.shstrtab\0";
+    var ssl = 20;
+    var off_mi = 64;
+    var off_ss = off_mi + mil;
+    var off_sh = (off_ss + ssl + 7) & (0 - 8);
+    var total = off_sh + 3 * 64;
+    var e = alloc(total);
+    memset(e, 0, total);
+    store8(e, 127);
+    store8(e + 1, 69);
+    store8(e + 2, 76);
+    store8(e + 3, 70);
+    store8(e + 4, 2);       # ELFCLASS64
+    store8(e + 5, 1);       # little-endian
+    store8(e + 6, 1);       # EV_CURRENT
+    store16(e + 16, 1);     # ET_REL
+    store16(e + 18, 62);    # EM_X86_64
+    store32(e + 20, 1);
+    store64(e + 40, off_sh);
+    store16(e + 52, 64);    # e_ehsize
+    store16(e + 58, 64);    # e_shentsize
+    store16(e + 60, 3);     # e_shnum
+    store16(e + 62, 2);     # e_shstrndx
+    memcpy(e + off_mi, mi, mil);
+    memcpy(e + off_ss, shstr, ssl);
+    var sh1 = e + off_sh + 64;
+    store32(sh1, 1);        # ".modinfo"
+    store32(sh1 + 4, 1);    # SHT_PROGBITS
+    store64(sh1 + 8, 2);    # SHF_ALLOC
+    store64(sh1 + 24, off_mi);
+    store64(sh1 + 32, mil);
+    store64(sh1 + 48, 1);
+    var sh2 = e + off_sh + 128;
+    store32(sh2, 10);       # ".shstrtab"
+    store32(sh2 + 4, 3);    # SHT_STRTAB
+    store64(sh2 + 24, off_ss);
+    store64(sh2 + 32, ssl);
+    store64(sh2 + 48, 1);
+    store64(len_out, total);
+    return e;
+}
+
+# `body` + `sig` + a struct module_signature (id_type 2, sig_len big-endian) + the magic.
+fn signed_module(body, bl, sig, sl, len_out): i64 {
+    var total = bl + sl + 40;
+    var m = alloc(total);
+    memcpy(m, body, bl);
+    memcpy(m + bl, sig, sl);
+    var t = m + bl + sl;
+    memset(t, 0, 12);
+    store8(t + 2, 2);
+    store8(t + 8, (sl >> 24) & 255);
+    store8(t + 9, (sl >> 16) & 255);
+    store8(t + 10, (sl >> 8) & 255);
+    store8(t + 11, sl & 255);
+    memcpy(t + 12, "~Module signature appended~\n", 28);
+    store64(len_out, total);
+    return m;
+}
+
+fn write_mod(name, buf, n): i64 {
+    var p = scratch_path(name);
+    file_write_all(p, buf, n);
+    return p;
+}
+
+# The modinfo strings (NUL-separated) of a module that claims to be signed in .modinfo.
+fn forged_modinfo(len_out): i64 {
+    var mi = "signer=Trusted Vendor\0sig_id=PKCS#7\0sig_hashalgo=sha512\0license=GPL\0";
+    store64(len_out, 68);
+    return mi;
+}
+
+# A 40-byte trailer for a `size`-byte file with the given id_type, sig_len and one extra
+# byte (at offset `zb` of the 12-byte struct, -1 for none) set to 1.
+fn trailer(t, id_type, sig_len, zb): i64 {
+    memset(t, 0, 12);
+    store8(t + 2, id_type);
+    store8(t + 8, (sig_len >> 24) & 255);
+    store8(t + 9, (sig_len >> 16) & 255);
+    store8(t + 10, (sig_len >> 8) & 255);
+    store8(t + 11, sig_len & 255);
+    if (zb >= 0) { store8(t + zb, 1); }
+    memcpy(t + 12, "~Module signature appended~\n", 28);
+    return t;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("secureboot_module_sig") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    var nb[8];
+
+    # ============================================================
+    # The proven attack: an unsigned module that SAYS it is signed
+    # ============================================================
+    test_group("an unsigned module's own .modinfo claims are not a signature");
+    var mil = 0;
+    var mi = forged_modinfo(&nb);
+    mil = load64(&nb);
+    var forged = elf_with_modinfo(mi, mil, &nb);
+    var forged_len = load64(&nb);
+    var fp = write_mod("forged.ko", forged, forged_len);
+    var ft, fv = secureboot_verify_module(fp);
+    assert_eq(is_err_result(ft), 0, "a forged module is inspected (Ok)");
+    if (is_err_result(ft) == 0) {
+        assert_eq(secureboot_sig_has_sig(fv), 0, "MODULE_INFO(signer/sig_id) is NOT a signature");
+        assert_eq(streq(secureboot_sig_signer(fv), ""), 1, "and no signer is reported");
+        assert_eq(streq(secureboot_sig_algorithm(fv), ""), 1, "and no algorithm");
+    }
+    var desc = "description=sig_id: PKCS#7 signer: Trusted Vendor Key sig_hashalgo: sha512 signature: 00\0";
+    var dm = elf_with_modinfo(desc, strlen(desc) + 1, &nb);
+    var dp = write_mod("desc.ko", dm, load64(&nb));
+    var dt, dv = secureboot_verify_module(dp);
+    assert_eq(is_err_result(dt), 0, "a module with signature words in its description is Ok");
+    if (is_err_result(dt) == 0) {
+        assert_eq(secureboot_sig_has_sig(dv), 0, "and has no signature");
+        assert_eq(streq(secureboot_sig_signer(dv), ""), 1, "and no signer");
+    }
+
+    # ============================================================
+    # Real appended signatures: presence, and the PKCS#7's claims
+    # ============================================================
+    test_group("an appended PKCS#7 signature: has_sig and its claims");
+    var sa_len = 0;
+    var sa = unhex(sig_a(), &nb);
+    sa_len = load64(&nb);
+    assert_eq(sa_len, 258, "fixture A is 258 bytes");
+    # The forged .modinfo stays in the body: the reported signer must be the PKCS#7's.
+    var ma = signed_module(forged, forged_len, sa, sa_len, &nb);
+    var ma_len = load64(&nb);
+    var pa = write_mod("signed_a.ko", ma, ma_len);
+    var at, av = secureboot_verify_module(pa);
+    assert_eq(is_err_result(at), 0, "a signed module is Ok");
+    if (is_err_result(at) == 0) {
+        assert_eq(secureboot_sig_has_sig(av), 1, "has_sig = 1 from the trailer");
+        assert_eq(streq(secureboot_sig_signer(av), "Sigil Module Test Key"), 1,
+          "signer: the issuer commonName (as modinfo reports it), not the .modinfo claim");
+        assert_eq(streq(secureboot_sig_algorithm(av), "sha256"), 1, "algorithm: sha256");
+        assert_eq(streq(secureboot_sig_module(av), pa), 1, "the module path is kept");
+    }
+    var sb_len = 0;
+    var sbb = unhex(sig_b(), &nb);
+    sb_len = load64(&nb);
+    var mb = signed_module("body-bytes", 10, sbb, sb_len, &nb);
+    var pb = write_mod("signed_b.ko", mb, load64(&nb));
+    var bt, bv = secureboot_verify_module(pb);
+    assert_eq(is_err_result(bt), 0, "a keyid-signed module is Ok");
+    if (is_err_result(bt) == 0) {
+        assert_eq(secureboot_sig_has_sig(bv), 1, "has_sig = 1");
+        assert_eq(streq(secureboot_sig_signer(bv), ""), 1, "a subjectKeyIdentifier signer names no one");
+        assert_eq(streq(secureboot_sig_algorithm(bv), "sha512"), 1, "algorithm: sha512");
+    }
+    var sc_len = 0;
+    var scb = unhex(sig_c(), &nb);
+    sc_len = load64(&nb);
+    var mc = signed_module("x", 1, scb, sc_len, &nb);
+    var pc = write_mod("signed_c.ko", mc, load64(&nb));
+    var ct, cv = secureboot_verify_module(pc);
+    assert_eq(is_err_result(ct), 0, "a module with a one-byte body is Ok");
+    if (is_err_result(ct) == 0) {
+        assert_eq(secureboot_sig_has_sig(cv), 1, "has_sig = 1 (one byte of module is enough)");
+        assert_eq(streq(secureboot_sig_signer(cv), "Unit2"), 1,
+          "no commonName: the issuer's last value, as modinfo");
+        assert_eq(streq(secureboot_sig_algorithm(cv), "sha384"), 1, "algorithm: sha384");
+    }
+
+    # A control byte in the claimed signer cannot reach a log as a line break.
+    var sa2 = alloc(sa_len);
+    memcpy(sa2, sa, sa_len);
+    store8(sa2 + 105, 10);   # the ' ' after "Sigil" in the commonName -> '\n'
+    var cl[16];
+    assert_eq(_sb_pkcs7_claims(sa2, sa_len, &cl), 1, "the altered PKCS#7 still parses");
+    assert_eq(streq(load64(&cl), "Sigil?Module Test Key"), 1, "a newline in the claim reads '?'");
+
+    # A garbage "signature" with a well-formed trailer: present, but it claims nothing.
+    var mg = signed_module("body", 4, "not-a-pkcs7-blob", 16, &nb);
+    var pg = write_mod("garbage.ko", mg, load64(&nb));
+    var gt, gv = secureboot_verify_module(pg);
+    assert_eq(is_err_result(gt), 0, "a garbage signature is Ok");
+    if (is_err_result(gt) == 0) {
+        assert_eq(secureboot_sig_has_sig(gv), 1, "has_sig = 1 (presence, not validity)");
+        assert_eq(streq(secureboot_sig_signer(gv), ""), 1, "no signer read from garbage");
+        assert_eq(streq(secureboot_sig_algorithm(gv), ""), 1, "no algorithm read from garbage");
+    }
+
+    # ============================================================
+    # The trailer rules (the kernel's mod_check_sig)
+    # ============================================================
+    test_group("struct module_signature checks");
+    var t[40];
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 100, 0 - 1), 1000), 100, "well-formed: sig_len 100");
+    assert_eq(_sb_modsig_check(trailer(&t, 1, 100, 0 - 1), 1000), 0, "id_type X509 (1): refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 0, 100, 0 - 1), 1000), 0, "id_type PGP (0): refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 100, 0), 1000), 0, "algo != 0: refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 100, 1), 1000), 0, "hash != 0: refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 100, 3), 1000), 0, "signer_len != 0: refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 100, 4), 1000), 0, "key_id_len != 0: refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 100, 7), 1000), 0, "pad != 0: refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 0, 0 - 1), 1000), 0, "sig_len 0: refused");
+    # size 1000: modlen = 972, so sig_len must be < 960.
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 959, 0 - 1), 1000), 959, "one byte of module left: ok");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 960, 0 - 1), 1000), 0, "no module left: refused");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 0x7fffffff, 0 - 1), 1000), 0, "sig_len past the file");
+    assert_eq(_sb_modsig_check(trailer(&t, 2, 1, 0 - 1), 41), 0, "a 41-byte file is too short");
+    trailer(&t, 2, 100, 0 - 1);
+    store8(&t + 39, 0);
+    assert_eq(_sb_modsig_check(&t, 1000), 0, "magic without its newline: refused");
+    trailer(&t, 2, 100, 0 - 1);
+    store8(&t + 13, 109);
+    assert_eq(_sb_modsig_check(&t, 1000), 0, "altered magic: refused");
+
+    # Files without a usable trailer.
+    var shortp = write_mod("short.ko", "~Module signature appended~\n", 28);
+    var st, sv = secureboot_verify_module(shortp);
+    assert_eq(is_err_result(st), 0, "a 28-byte file is Ok");
+    if (is_err_result(st) == 0) { assert_eq(secureboot_sig_has_sig(sv), 0, "and unsigned"); }
+    var emptyp = write_mod("empty.ko", "", 0);
+    var et, ev = secureboot_verify_module(emptyp);
+    assert_eq(is_err_result(et), 0, "an empty file is Ok");
+    if (is_err_result(et) == 0) { assert_eq(secureboot_sig_has_sig(ev), 0, "and unsigned"); }
+    var nt, nv = secureboot_verify_module(scratch_path("absent.ko"));
+    assert_eq(is_err_result(nt), 1, "a missing file is Err");
+    var zt, zv = secureboot_verify_module("");
+    assert_eq(is_err_result(zt), 1, "an empty path is Err");
+
+    # ============================================================
+    # The PKCS#7 reader never reads past its input
+    # ============================================================
+    test_group("PKCS#7 claims: bounded on every mutation");
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    # Each mutated copy ends exactly at a PROT_NONE page: one byte read past it faults.
+    var region = mmap_anon(131072);
+    assert(region != 0, "a two-part mapping");
+    if (region != 0) {
+        assert_eq(cyr_mprotect(region + 65536, 65536, PROT_NONE), 0, "its second half is a guard");
+        var fixtures = vec_new();
+        vec_push(fixtures, sa);
+        vec_push(fixtures, sbb);
+        vec_push(fixtures, scb);
+        var flen = vec_new();
+        vec_push(flen, sa_len);
+        vec_push(flen, sb_len);
+        vec_push(flen, sc_len);
+        var runs = 0;
+        var parsed = 0;
+        var fi = 0;
+        while (fi < 3) {
+            var src = vec_get(fixtures, fi);
+            var n = vec_get(flen, fi);
+            # Every single-bit flip of every byte, and every truncation.
+            var pos = 0;
+            while (pos < n) {
+                var bit = 0;
+                while (bit < 8) {
+                    var b = region + 65536 - n;
+                    memcpy(b, src, n);
+                    store8(b + pos, load8(b + pos) ^ (1 << bit));
+                    parsed = parsed + _sb_pkcs7_claims(b, n, &cl);
+                    runs = runs + 1;
+                    bit = bit + 1;
+                }
+                var tb = region + 65536 - pos;
+                memcpy(tb, src, pos);
+                parsed = parsed + _sb_pkcs7_claims(tb, pos, &cl);
+                runs = runs + 1;
+                pos = pos + 1;
+            }
+            fi = fi + 1;
+        }
+        assert_eq(runs, (258 + 178 + 214) * 9, "every mutation ran to completion");
+        assert(parsed > 0, "flips outside the walked structure still parse");
+        cyr_munmap(region, 131072);
+    }
+    #endif
+    #endif
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

@@ -22,15 +22,15 @@ enum SigilError {
 # ================================================================
 
 # Returns 1 if `code` is SIGIL_ERR_NONE (success), 0 otherwise.
-fn sigil_is_ok(code): i64 {
-    if (code == SIGIL_ERR_NONE) { return 1; }
-    return 0;
+fn sigil_is_ok(code): bool {
+    if (code == SIGIL_ERR_NONE) { return true; }
+    return false;
 }
 
 # Returns 1 if `code` is any non-SIGIL_ERR_NONE error code, 0 otherwise.
-fn sigil_is_err(code): i64 {
-    if (code != SIGIL_ERR_NONE) { return 1; }
-    return 0;
+fn sigil_is_err(code): bool {
+    if (code != SIGIL_ERR_NONE) { return true; }
+    return false;
 }
 
 # ================================================================
@@ -40,10 +40,24 @@ fn sigil_is_err(code): i64 {
 #   +0   code   (i64, ERR_* constant)
 #   +8   msg    (C-string pointer)
 
+# sigil_err's fallback objects, one per SIGIL_ERR_* code plus one for any other code: 16
+# bytes each, only ever written with that code and a constant message, so threads that share
+# one read the same values.
+var _sigil_err_static[160];
+
 # Allocates a 16-byte error object holding `code` and `msg` (a C-string
-# pointer). Returns the object pointer; free with sigil_err_free.
+# pointer). Returns the object pointer; free with sigil_err_free. If
+# memory cannot be allocated it returns a static object with the same code
+# and the message "out of memory" (3.14.1, audit SWEEP-11: the failure
+# path used to fault).
 fn sigil_err(code, msg): i64 {
     var e = fl_alloc(16);
+    if (e == 0) {
+        var slot = 9;
+        if (code >= 0 && code <= SIGIL_ERR_CRYPTO) { slot = code; }
+        e = &_sigil_err_static + slot * 16;
+        msg = "out of memory";
+    }
     store64(e, code);
     store64(e + 8, msg);
     return e;
@@ -53,5 +67,10 @@ fn sigil_err(code, msg): i64 {
 fn sigil_err_code(e): i64 { return load64(e); }
 # Returns the message C-string pointer stored in error object `e`.
 fn sigil_err_msg(e): i64 { return load64(e + 8); }
-# Frees an error object allocated by sigil_err. Returns 0.
-fn sigil_err_free(e): i64 { fl_free(e); return 0; }
+# Frees an error object allocated by sigil_err (a static fallback object is left alone).
+# Returns 0.
+fn sigil_err_free(e): i64 {
+    if (e >= &_sigil_err_static && e < &_sigil_err_static + 160) { return 0; }
+    fl_free(e);
+    return 0;
+}

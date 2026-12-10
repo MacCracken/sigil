@@ -50,7 +50,10 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 - **ChaCha20-Poly1305** (RFC 8439) — AEAD (ChaCha20 cipher + Poly1305
   one-time MAC; Poly1305 also exposes a streaming `init`/`update`/`finalize` API)
 - **ML-DSA-65** (FIPS 204) — post-quantum signing, **default-on since
-  3.7.6** (`-D SIGIL_PQC` is now a back-compat no-op; needs `lib/keccak.cyr`)
+  3.7.6** (`-D SIGIL_PQC` is now a back-compat no-op; needs `lib/keccak.cyr`).
+  Return conventions: `mldsa65_keypair` returns 1 = ok / 0 = failed;
+  `mldsa65_keypair_from_seed` and `mldsa65_sign` return 0 = ok / 1 = failed;
+  `mldsa65_verify` returns 0 = VALID. Every failure path zeroes its outputs
 - **Private-key parsers** — PEM + DER for ECDSA P-256/P-384 (SEC1 /
   PKCS#8) and Ed25519 (PKCS#8); X.509 + PEM cert parsing, plus a
   definite-length DER **encoder** (3.10.0)
@@ -78,6 +81,12 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 > `ecdsa_p256_warm()` / `ecdsa_p384_warm()`) once on the main thread before
 > spawning workers is optional: it moves the one-time table builds off the
 > first request.
+>
+> **A `SigilVerifier` can be shared between threads (since 3.14.1).** The state
+> it owns (trust store, revocation list, key pins, audit log) is locked; the
+> caller's keyring and policy must not change while a verify runs. Read the
+> audit log through `sv_audit_count` / `sv_audit_save` / `sv_audit_clear`
+> while verifies run, not through `sv_audit_log(sv)`.
 
 ## Modules
 
@@ -137,11 +146,17 @@ All cryptography implemented in Cyrius — no external crypto libraries:
   `pem_decode_certs_lenient_into` for trust bundles (a malformed block is skipped and counted,
   every other block decodes; size `out_chain` with `pem_count_cert_blocks`)
 - **`sgx.cyr`** — Intel SGX DCAP v3 quote parser +
-  `sgx_quote_verify_with_pck` + `sgx_quote_verify_full`
-- **`tdx.cyr`** — Intel TDX v4 TD-quote parser + verify
-  orchestrators; dispatches on `att_key_type` (P-256 or P-384)
-- **`sev_snp.cyr`** — AMD SEV-SNP attestation report parser +
-  `snp_report_verify` + `snp_report_verify_full`
+  `sgx_quote_verify_with_pck` + `sgx_quote_verify_full`: the PCK chain to the
+  caller's Intel root **and** Intel's QE3 identity (3.14.1). TCB Info, the PCK
+  CRLs and the enclave policy stay the caller's
+- **`tdx.cyr`** — Intel TDX v4 TD-quote parser (Intel's type-6 certification
+  data since 3.14.1) + verify orchestrators; dispatches on `att_key_type`
+  (P-256 or P-384); `tdx_quote_verify_full` requires Intel's TD-QE identity.
+  A quote must be trimmed to `636 + signature_data_len` (configfs-tsm pads it)
+- **`sev_snp.cyr`** — AMD SEV-SNP attestation report parser (version 2) +
+  `snp_report_verify` + `snp_report_verify_full`, which takes a real AMD KDS
+  chain (RSASSA-PSS) since 3.14.1 and binds the VCEK to the report's TCB and
+  chip id (`snp_report_matches_vcek`)
 - **`seal.cyr`** — SGX sealing-key derivation (HKDF-bound)
 
 ### UEFI Secure Boot (3.10 + 3.11 cycles)
@@ -354,7 +369,9 @@ release (CI's `state-sync.sh --check` fails while they name an older
 version). This README carried a 3.12.2 count for a whole minor, so it no
 longer repeats one. Crypto suites use published
 known-answer vectors (RFC / FIPS / NIST); the TEE attestation arc ships
-synthesised end-to-end fixtures. `tests/tcyr/batch_parallel.tcyr` doubles
+synthesised end-to-end fixtures plus production vectors (a real TDX quote
+against Intel's root, a real AMD Milan report with its KDS chain).
+`tests/tcyr/batch_parallel.tcyr` doubles
 as the parallel-verify race detector — run mutex-off since 3.6. Tests and
 fuzz harnesses write only inside a private per-run directory under
 `$TMPDIR` (`tests/scratch.cyr`). Releases since 3.13.3 also run on aarch64
@@ -449,6 +466,13 @@ ECDH and ECDSA signing on `src/ec_ct.cyr`).** **v3.14.0 — no crypto lanes.**
 0010), sigil owns its u256 helpers and no bundle requires bayan (ADR 0011),
 RSA verify takes 8,192-bit keys, SHA-512 is about 4× faster, and the pin is
 cyrius 6.7.18. See [CHANGELOG `[3.14.0]`](CHANGELOG.md).
+**v3.14.1 — a whole-tree audit and its repairs** (157 findings, 7 HIGH):
+X25519, Ed25519 and RSA signing made constant-time, TEE quote verification
+checks the quoting enclave's identity, fail-closed policy handling, and large
+speedups (AES-GCM 9×, SHA-256 4×, Ed25519 verify 4.7×, P-256 verify 3.3×).
+**Several fixes change behaviour** — read
+[CHANGELOG `[3.14.1]`](CHANGELOG.md) "Breaking" before upgrading: images signed
+by sigil ≤ 3.14.0 must be re-signed.
 
 See [`docs/development/roadmap.md`](docs/development/roadmap.md) for the full
 forward-looking work + backlog, and [`CHANGELOG.md`](CHANGELOG.md) for

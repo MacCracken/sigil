@@ -9,6 +9,17 @@
 #
 # Points: extended coordinates (X, Y, Z, T) where x=X/Z, y=Y/Z, T=X*Y/Z
 # Each coordinate is a u256 (32 bytes), point = 128 bytes
+#
+# CONSTANT-TIME (3.14.1). Key generation and signing — [a]B, [r]B, their encodings, the nonce
+# reduction and S = r + h*a — run without a branch or a memory address that depends on the key,
+# the nonce or anything derived from them: the field (bigint_ext.cyr) and the scalar arithmetic
+# mod L (sc_reduce / sc_muladd, below) use mask selects and branch-free carries, the comb picks
+# its table entry by scanning the whole row, and the point formulas are straight-line. Through
+# 3.14.0 the field and scalar code beneath them branched on values (3.14.1 audit EDX-1 / EDX-2).
+# ed25519_keypair and ed25519_sign then burn the dead stack their workers used
+# (_c25519_burn_stack, bigint_ext.cyr; EDX-3). Verification handles only public data and keeps
+# two variable-time shortcuts for speed: [h]A through a 4-bit window and [S]B through a direct
+# table index (_ge_scalarmult_vartime / _ge_scalarmult_base_vartime, public scalars only).
 
 # ================================================================
 # Constants (allocated on init)
@@ -20,7 +31,7 @@ var _ed_B = 0;       # base point (128 bytes: X,Y,Z,T)
 var _ed_B_table = 0; # fixed-base table: 64 rows × 16 pts × 128B = 128KB
 var _ed_L = 0;       # group order (32 bytes)
 var _ed_sqrtm1 = 0;
-var _ed25519_inited = 0;   # 0 = not built, 1 = being built, 2 = published (atomics only)
+var _ed25519_inited = 0;   # 0 = not built, 1 = being built, 2 = published, 3 = build failed (atomics only)
 
 # ================================================================
 # Point layout: 128 bytes = 4 x u256
@@ -47,13 +58,8 @@ fn ge_t(p): i64 { return p + 96; }
 # Set `p` to the neutral element (X, Y, Z, T) = (0, 1, 1, 0) with direct
 # limb stores (no allocation). Returns 0.
 fn ge_identity(p): i64 {
-    # Identity in extended coordinates: (X,Y,Z,T) = (0,1,1,0).
-    # Written limb-direct rather than via u256_from(0)/u256_from(1),
-    # which each `alloc(32)`: the stdlib bump allocator is NOT
-    # thread-safe (CLAUDE.md quirk #7), and ge_identity is on the
-    # parallel verify hot path (ge_scalarmult / _ge_table_select),
-    # so any alloc here would race once `_sigil_batch_mutex` is
-    # dropped. memset + two stores is also faster.
+    # Identity in extended coordinates: (X,Y,Z,T) = (0,1,1,0), stored limb-direct: no
+    # allocation on the hot paths that call this (_ge_table_select, the scalar multiplies).
     memset(p, 0, 128);
     store64(p + 32, 1);   # Y = 1
     store64(p + 64, 1);   # Z = 1
@@ -192,9 +198,11 @@ fn ge_cmov(dst, src, bit): i64 {
 
 # r = [s]p for a 32-byte little-endian scalar `s` (all 256 bits, LSB first).
 # Every bit does one ge_add, one ge_cmov select and one ge_double, so the
-# point-op sequence is independent of s (the fp_* field ops still branch on
-# values). r is set to identity before p is read: r must not alias p. Needs
-# ed25519_init(). Returns 0.
+# point-op sequence is independent of s, and since 3.14.1 so is the field
+# arithmetic beneath it: constant-time in s and p. (No caller in src/ since
+# 3.14.1: verify's public [h]A uses _ge_scalarmult_vartime.) r is set to
+# identity before p is read: r must not alias p. Needs ed25519_init().
+# Returns 0.
 fn ge_scalarmult(r, s, p): i64 {
     # Per-call stack points — see ge_add.
     var q[128];   var qb = &q;
@@ -220,11 +228,48 @@ fn ge_scalarmult(r, s, p): i64 {
     return 0;
 }
 
+# r = [s]p for a PUBLIC 32-byte little-endian scalar `s` — VARIABLE-TIME: a 4-bit fixed window,
+# most significant first, that skips the doublings before the first non-zero digit and the
+# addition for a zero digit, and indexes its 16-entry table of [k]p by the digit. Never pass it
+# a key, a nonce or anything derived from one; ed25519_verify's [h]A (h and A public) is its
+# only caller. About 15 + 252 + 60 point operations against the ladder's 512 (3.14.1, EDX-6).
+# r must not alias p. Needs ed25519_init(). Returns 0.
+fn _ge_scalarmult_vartime(r, s, p): i64 {
+    var tbl[2048];   # tbl[k] = [k]p, k = 0..15
+    var tb = &tbl;
+    ge_identity(tb);
+    ge_copy(tb + 128, p);
+    var k = 2;
+    while (k < 16) {
+        ge_add(tb + k * 128, tb + (k - 1) * 128, p);
+        k = k + 1;
+    }
+    ge_identity(r);
+    var started = 0;
+    var i = 63;
+    while (i >= 0) {
+        if (started == 1) {
+            ge_double(r, r);
+            ge_double(r, r);
+            ge_double(r, r);
+            ge_double(r, r);
+        }
+        var digit = (load8(s + i / 2) & 0xFF) >> ((i & 1) * 4);
+        digit = digit & 0xF;
+        if (digit != 0) {
+            ge_add(r, r, tb + digit * 128);
+            started = 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
 # ================================================================
 # Fixed-base scalar multiplication: R = [s]B  (uses _ed_B_table)
 # 4-bit windowed comb: 64 windows × 16 precomputed points per window.
 # Cost: 64 constant-time table selects + 64 ge_adds, no doublings.
-# Must be constant-time — s is secret in keypair/sign.
+# Constant-time — s is secret in keypair/sign.
 # ================================================================
 
 # Branchless: sets dst := row[digit] in constant time. Iterates all
@@ -249,8 +294,9 @@ fn _ge_table_select(dst, row, digit): i64 {
 
 # r = [s]B for a 32-byte little-endian scalar `s`, via the fixed-base comb
 # `_ed_B_table`: 64 4-bit windows, each a full-row _ge_table_select (every entry
-# scanned, no digit-indexed load) plus one ge_add, no doublings. Needs
-# ed25519_init() (the table is built there). Returns 0.
+# scanned, no digit-indexed load) plus one ge_add, no doublings. Constant-time in
+# s (the field arithmetic too, since 3.14.1). Needs ed25519_init() (the table is
+# built there). Returns 0.
 fn ge_scalarmult_base(r, s): i64 {
     # Per-call stack points — see ge_add.
     var sel[128]; var selb = &sel;
@@ -277,13 +323,35 @@ fn ge_scalarmult_base(r, s): i64 {
     return 0;
 }
 
+# r = [s]B for a PUBLIC 32-byte little-endian scalar `s` — VARIABLE-TIME: the comb of
+# ge_scalarmult_base with the row entry read directly at the digit's index and the addition
+# skipped for a zero digit. ed25519_verify's [S]B (S public) is its only caller; never pass it a
+# secret. Needs ed25519_init(). Returns 0.
+fn _ge_scalarmult_base_vartime(r, s): i64 {
+    ge_identity(r);
+    var i = 0;
+    while (i < 64) {
+        var digit = (load8(s + i / 2) & 0xFF) >> ((i & 1) * 4);
+        digit = digit & 0xF;
+        if (digit != 0) {
+            ge_add(r, r, _ed_B_table + i * 16 * 128 + digit * 128);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # ================================================================
 # Build _ed_B_table at init — runs once, not perf-critical.
 # Layout: table[i][k] = k * (16^i) * B. 64 rows × 16 entries × 128B.
 # ================================================================
 
+# Builds _ed_B_table (128 KB, bump-allocated once). Returns 0, or -1 when the allocation is
+# refused (ed25519_init then fails closed).
 fn _build_ed_B_table(): i64 {
-    _ed_B_table = alloc(131072);   # 64 * 16 * 128
+    var tbl = alloc(131072);   # 64 * 16 * 128
+    if (tbl == 0) { return 0 - 1; }
+    _ed_B_table = tbl;
     var base_i[128];
     ge_copy(&base_i, _ed_B);
 
@@ -354,9 +422,13 @@ var _ed_decomp_exp = 0;
 # bit set. Callers MUST check the result: the zeroed point (Z = 0) absorbs
 # every ge_add and encodes as 00..00, so a verifier that used it anyway would
 # accept R = 00..00 with any S < L for any message. Variable-time (branches on
-# the decoded value): public inputs only. Calls ed25519_init().
+# the decoded value): public inputs only. Calls ed25519_init(), and fails the
+# same way (-1, `p` zeroed) when that cannot build its tables.
 fn ge_from_bytes(p, s): i64 {
-    ed25519_init();
+    if (ed25519_init() != 0) {
+        memset(p, 0, 128);
+        return 0 - 1;
+    }
 
     # Per-call stack scratch, 32 bytes each — see ge_add.
     var negu[32];   var negub = &negu;
@@ -457,137 +529,214 @@ fn ge_from_bytes(p, s): i64 {
 # Ed25519 initialization
 # ================================================================
 
-# Lazily build the read-only Ed25519 constants with bump `alloc`: d, 2d, sqrt(-1), the group order
-# L, the base point B, the 128 KB fixed-base comb table, the (p-5)/8 exponent and 2^256 mod L.
-# Idempotent. Thread-safe (3.13.1): the first caller builds the tables under an atomic 0 -> 1 CAS
-# and publishes them (state 2); racing first callers wait for that. The flag used to be a plain
-# int, so a concurrent first call could read a half-filled table. Returns 0.
+# Builds the read-only Ed25519 constants with bump `alloc`: d, 2d, sqrt(-1), the group order L,
+# the base point B, the 128 KB fixed-base comb table and the (p-5)/8 exponent. Returns 0, or -1
+# as soon as an allocation is refused (3.14.1, EDX-7: through 3.14.0 every result was used
+# unchecked, so an exhausted heap made the first Ed25519 call write through address 0).
+fn _ed25519_build(): i64 {
+    if (_init_ed_p() != 0) { return 0 - 1; }
+
+    # d = -121665/121666 mod p
+    _ed_d = _sg_u256_from_hex("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3");
+    if (_ed_d == 0) { return 0 - 1; }
+
+    # 2*d
+    _ed_2d = alloc(32);
+    if (_ed_2d == 0) { return 0 - 1; }
+    fp_add(_ed_2d, _ed_d, _ed_d);
+
+    # sqrt(-1) mod p
+    _ed_sqrtm1 = _sg_u256_from_hex("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0");
+    if (_ed_sqrtm1 == 0) { return 0 - 1; }
+
+    # L (group order)
+    _ed_L = _sg_u256_from_hex("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed");
+    if (_ed_L == 0) { return 0 - 1; }
+
+    # Base point B in extended coordinates: y = 4/5 mod p, x recovered from the curve equation
+    # (encoded: 5866666666666666666666666666666666666666666666666666666666666666), Z = 1, T = xy.
+    var bx = _sg_u256_from_hex("216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a");
+    if (bx == 0) { return 0 - 1; }
+    var by = _sg_u256_from_hex("6666666666666666666666666666666666666666666666666666666666666658");
+    if (by == 0) { return 0 - 1; }
+    _ed_B = alloc(128);
+    if (_ed_B == 0) { return 0 - 1; }
+    _sg_u256_copy(ge_x(_ed_B), bx);
+    _sg_u256_copy(ge_y(_ed_B), by);
+    memset(ge_z(_ed_B), 0, 32);
+    store64(ge_z(_ed_B), 1);
+    fp_mul(ge_t(_ed_B), ge_x(_ed_B), ge_y(_ed_B));
+
+    # Precomputed fixed-base table for signing/keypair/verify (2.3.0).
+    if (_build_ed_B_table() != 0) { return 0 - 1; }
+
+    # (p-5)/8 exponent for ge_from_bytes square-root recovery.
+    _ed_decomp_exp = _sg_u256_from_hex("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd");
+    if (_ed_decomp_exp == 0) { return 0 - 1; }
+    return 0;
+}
+
+# Lazily build the read-only Ed25519 constants (_ed25519_build). Idempotent and thread-safe: the
+# first caller builds them under an atomic 0 -> 1 claim and publishes them (state 2); racing
+# first callers wait for the result. Returns 0 when the tables are ready, or -1 when the build
+# could not allocate them (3.14.1) — a state that sticks (3), so every later call fails the same
+# way, and every Ed25519 entry point then fails closed: verify returns 0, sign -1 with the
+# signature zeroed, keypair -1 with both keys zeroed.
 fn ed25519_init(): i64 {
-    if (atomic_load(&_ed25519_inited) == 2) {
+    var st = atomic_load(&_ed25519_inited);
+    if (st == 2) {
         # Acquire: the table reads that follow must not pass this flag read. x86 (TSO) never
         # reorders loads with loads, so the fence is needed on aarch64 only — this fast path
-        # runs on every field op (fp_add / fp_sub / fp_neg call _init_ed_p each time).
+        # runs on every Ed25519 call.
         #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();
         #endif
         return 0;
     }
-    if (atomic_cas(&_ed25519_inited, 0, 1) == 1) {
-        _init_ed_p();
-
-        # Pre-computed constants (avoids expensive fp_pow at init)
-
-        # d = -121665/121666 mod p
-        # = 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3
-        _ed_d = _sg_u256_from_hex("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3");
-
-        # 2*d
-        _ed_2d = alloc(32);
-        fp_add(_ed_2d, _ed_d, _ed_d);
-
-        # sqrt(-1) mod p
-        # = 0x2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0
-        _ed_sqrtm1 = _sg_u256_from_hex("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0");
-
-        # L (group order)
-        _ed_L = _sg_u256_from_hex("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed");
-
-        # Base point B: pre-computed extended coordinates
-        # B.y = 4/5 mod p = 0x6666...6658
-        # B.x = recovered from curve equation
-        # Encoded point (compressed): 5866666666666666666666666666666666666666666666666666666666666666
-        # X = 0x216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a
-        # Y = 0x6666666666666666666666666666666666666666666666666666666666666658
-        _ed_B = alloc(128);
-        var Bx = _sg_u256_from_hex("216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a");
-        var By = _sg_u256_from_hex("6666666666666666666666666666666666666666666666666666666666666658");
-        var Bz = _sg_u256_from(1);
-        var Bt = alloc(32);
-        fp_mul(Bt, Bx, By);
-        _sg_u256_copy(ge_x(_ed_B), Bx);
-        _sg_u256_copy(ge_y(_ed_B), By);
-        _sg_u256_copy(ge_z(_ed_B), Bz);
-        _sg_u256_copy(ge_t(_ed_B), Bt);
-
-        # Precomputed fixed-base table for signing/keypair/verify (2.3.0).
-        _build_ed_B_table();
-
-        # (p-5)/8 exponent for ge_from_bytes square-root recovery.
-        _ed_decomp_exp = _sg_u256_from_hex("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd");
-
-        # R = 2^256 mod L for sc_reduce. Initialised here so the
-        # parallel-batch main-thread pre-warm in sv_verify_batch
-        # covers it (sc_reduce is called from ed25519_verify).
-        _scr_r256 = _sg_u256_from_hex("0ffffffffffffffffffffffffffffffec6ef5bf4737dcf70d6ec31748d98951d");
-        atomic_fence();
-        atomic_store(&_ed25519_inited, 2);
-        return 0;
+    if (st == 0) {
+        if (atomic_cas(&_ed25519_inited, 0, 1) == 1) {
+            if (_ed25519_build() != 0) {
+                atomic_store(&_ed25519_inited, 3);
+                return 0 - 1;
+            }
+            atomic_fence();
+            atomic_store(&_ed25519_inited, 2);
+            return 0;
+        }
     }
-    # Another thread is building the tables: wait for it to publish them.
-    while (atomic_load(&_ed25519_inited) != 2) { }
+    # Another thread holds the claim: wait for its result.
+    st = atomic_load(&_ed25519_inited);
+    while (st == 1) { st = atomic_load(&_ed25519_inited); }
     atomic_fence();
-    return 0;
+    if (st == 2) { return 0; }
+    return 0 - 1;
 }
 
 # ================================================================
-# Scalar reduce: 64-byte hash -> 32-byte scalar mod L
+# Scalar arithmetic mod L, constant-time (3.14.1, EDX-2)
 # ================================================================
+# Barrett reduction (HAC Algorithm 14.42) with b = 2^64, k = 4:
+#   mu = floor(2^512 / L)  (5 limbs),  q1 = x >> 192,  q3 = (q1 * mu) >> 320,
+#   r  = (x - q3 * L) mod 2^320, which lies in [0, 3L) (HAC Fact 14.43),
+# then two subtractions of L, each kept by mask. The same multiplies and the same two
+# subtractions run for every input. Through 3.14.0 sc_reduce folded hi * (2^256 mod L) into lo
+# until hi was zero (62-65 rounds, each a 256-bit multiply) and then subtracted L while lo >= L
+# (1-15 times): its time followed the secret nonce hash and h*a + r, and it cost ~20 us a call.
 
-# R = 2^256 mod L — read-only constant, init-once via
-# ed25519_init() so the parallel-batch pre-warm covers it.
-var _scr_r256 = 0;
-
-# Reduce a 64-byte little-endian integer (e.g. a SHA-512 digest) mod the group
-# order L into a 4-limb u256 at `out` (< L). Folds hi * (2^256 mod L) into lo
-# until hi is zero, then subtracts L; the iteration count depends on the value
-# (not constant-time). Needs ed25519_init(). Returns 0.
-fn sc_reduce(out, s64): i64 {
-    # Reduce 512-bit value mod L using: val = hi*2^256 + lo ≡ hi*R + lo (mod L)
-    # where R = 2^256 mod L. Iterate until hi == 0.
-    #
-    # Per-call stack scratch — see ge_add.
-    var lo[32];   var lob = &lo;
-    var hi[32];   var hib = &hi;
-    var prod[64]; var prodb = &prod;
-
-    # Load 64-byte input as two u256 (little-endian).
-    u256_load_le(lob, s64);
-    u256_load_le(hib, s64 + 32);
-
-    # Iteratively reduce: lo = lo + hi*R, split result, repeat until hi == 0
-    while (_sg_u256_is_zero(hib) == 0) {
-        u256_mul_full(prodb, hib, _scr_r256);
-        # new_hi = product high 256 bits
-        store64(hib, load64(prodb + 32));
-        store64(hib + 8, load64(prodb + 40));
-        store64(hib + 16, load64(prodb + 48));
-        store64(hib + 24, load64(prodb + 56));
-        # new_lo = old_lo + product_lo (carry propagates to hi)
-        var carry = _sg_u256_add(lob, lob, prodb);
-        if (carry > 0) {
-            # Add carry to hi limb 0, propagate manually
-            var h0 = load64(hib) + 1;
-            store64(hib, h0);
-            if (h0 == 0) {
-                var h1 = load64(hib + 8) + 1;
-                store64(hib + 8, h1);
-                if (h1 == 0) {
-                    var h2 = load64(hib + 16) + 1;
-                    store64(hib + 16, h2);
-                    if (h2 == 0) {
-                        store64(hib + 24, load64(hib + 24) + 1);
-                    }
-                }
-            }
+# out[0 .. nout) = (a · b) mod 2^(64·nout) for little-endian limb arrays a (na limbs) and b (nb
+# limbs). Schoolbook rows with branch-free carries; the loops and the row truncation depend only
+# on the public counts. out must not alias a or b. Returns 0.
+fn _sc_mul_trunc(out, a, na, b, nb, nout): i64 {
+    var ones = 0 - 1;
+    var k = 0;
+    while (k < nout) {
+        store64(out + k * 8, 0);
+        k = k + 1;
+    }
+    var i = 0;
+    while (i < na) {
+        var av = load64(a + i * 8);
+        var jmax = nb;
+        if (i + jmax > nout) { jmax = nout - i; }
+        var c = 0;
+        var j = 0;
+        while (j < jmax) {
+            var bv = load64(b + j * 8);
+            var lo = av * bv;
+            var hi = _nmul64_hi(av, bv);
+            var o = out + (i + j) * 8;
+            var prev = load64(o);
+            var s = prev + lo;
+            var c1 = ((prev & lo) | ((prev | lo) & (s ^ ones))) >> 63;
+            var s2 = s + c;
+            var c2 = ((s & c) | ((s | c) & (s2 ^ ones))) >> 63;
+            store64(o, s2);
+            c = hi + c1 + c2;
+            j = j + 1;
         }
+        if (i + nb < nout) { store64(out + (i + nb) * 8, c); }
+        i = i + 1;
     }
+    return 0;
+}
 
-    # Final reduction mod L
-    while (_sg_u256_cmp(lob, _ed_L) >= 0) {
-        _sg_u256_sub(lob, lob, _ed_L);
+# r (5 limbs) -= l (5 limbs) when r >= l, kept by mask: the borrow of r - l decides, no branch.
+# Returns 0.
+fn _sc_csub(r, l): i64 {
+    var ones = 0 - 1;
+    var d[40];
+    var db = &d;
+    var bw = 0;
+    var i = 0;
+    while (i < 5) {
+        var x = load64(r + i * 8);
+        var y = load64(l + i * 8);
+        var t = x - y - bw;
+        var nx = x ^ ones;
+        bw = ((nx & y) | ((nx | y) & t)) >> 63;
+        store64(db + i * 8, t);
+        i = i + 1;
     }
+    var mask = bw - 1;   # all ones when r >= l
+    i = 0;
+    while (i < 5) {
+        var x = load64(r + i * 8);
+        store64(r + i * 8, x ^ (mask & (x ^ load64(db + i * 8))));
+        i = i + 1;
+    }
+    _sigil_wipe64(db, 40);
+    return 0;
+}
 
-    _sg_u256_copy(out, lob);
+# Reduce a 64-byte little-endian integer (e.g. a SHA-512 digest) mod the group order L into a
+# 4-limb u256 at `out` (< L). Constant-time (Barrett, above); the per-call scratch, which holds
+# the input and its quotient, is wiped before return. `out` may alias `s64`. Returns 0.
+fn sc_reduce(out, s64): i64 {
+    var ones = 0 - 1;
+    var x[64];   var xb = &x;
+    var mu[40];  var mub = &mu;
+    var ll[40];  var llb = &ll;
+    var q2[80];  var q2b = &q2;
+    var r2[40];  var r2b = &r2;
+    var r[40];   var rb = &r;
+    u256_load_le(xb, s64);
+    u256_load_le(xb + 32, s64 + 32);
+    # mu = floor(2^512 / L)
+    store64(mub, 0xed9ce5a30a2c131b);
+    store64(mub + 8, 0x2106215d086329a7);
+    store64(mub + 16, 0xffffffffffffffeb);
+    store64(mub + 24, 0xffffffffffffffff);
+    store64(mub + 32, 0xf);
+    # L, with a zero fifth limb
+    store64(llb, 0x5812631a5cf5d3ed);
+    store64(llb + 8, 0x14def9dea2f79cd6);
+    store64(llb + 16, 0);
+    store64(llb + 24, 0x1000000000000000);
+    store64(llb + 32, 0);
+
+    _sc_mul_trunc(q2b, xb + 24, 5, mub, 5, 10);   # q2 = q1 * mu
+    _sc_mul_trunc(r2b, q2b + 40, 5, llb, 4, 5);   # r2 = q3 * L mod 2^320
+
+    # r = (x mod 2^320) - r2 mod 2^320
+    var bw = 0;
+    var i = 0;
+    while (i < 5) {
+        var a = load64(xb + i * 8);
+        var y = load64(r2b + i * 8);
+        var t = a - y - bw;
+        var nx = a ^ ones;
+        bw = ((nx & y) | ((nx | y) & t)) >> 63;
+        store64(rb + i * 8, t);
+        i = i + 1;
+    }
+    _sc_csub(rb, llb);
+    _sc_csub(rb, llb);
+    _sg_u256_copy(out, rb);
+
+    _sigil_wipe64(xb, 64);
+    _sigil_wipe64(q2b, 80);
+    _sigil_wipe64(r2b, 40);
+    _sigil_wipe64(rb, 40);
     return 0;
 }
 
@@ -595,33 +744,37 @@ fn sc_reduce(out, s64): i64 {
 # sc_muladd: out = (a * b + c) mod L
 # ================================================================
 
-# out = (a * b + c) mod L for 4-limb u256 scalars — the RFC 8032 S = r + h*a
-# step. Forms the 512-bit sum, reduces it with sc_reduce (variable-time), and
-# zeroes its product scratch before returning. Needs ed25519_init(). Returns 0.
+# out = (a * b + c) mod L for 4-limb u256 scalars (any 256-bit a, b, c) — the RFC 8032
+# S = r + h*a step. Forms the 512-bit sum with branch-free carries, reduces it with sc_reduce,
+# and wipes its product scratch. Constant-time. Returns 0.
 fn sc_muladd(out, a, b, c): i64 {
-    # Per-call stack scratch (3.14.0; per crypto lane 3.9.6 to 3.13.x).
-    # sc_muladd computes S = (r + h*a) on the Ed25519 signing path, so
-    # `prod` holds secret-derived material: it is wiped before return.
+    var ones = 0 - 1;
     var prod[64]; var prodb = &prod;
     u256_mul_full(prodb, a, b);
 
-    # Add c to the 512-bit product: low 256 bits, then the carry through limbs 4..7 — branch-free
-    # (the operands are secret). 3.13.1: the carry went into limb 4 only, so when limb 4 was all
-    # ones (~2^-67 per signature) it was lost and S came out wrong by 2^320 — an invalid
-    # signature, which verify rejects.
-    var carry = _sg_u256_add(prodb, prodb, c);
-    var li = 4;
-    while (li < 8) {
-        var v = load64(prodb + li * 8);
-        store64(prodb + li * 8, v + carry);
-        # the add wraps (carry out) only when carry is 1 and v was all ones, i.e. v + 1 == 0
-        var t = v + 1;
-        carry = carry & ((((t | (0 - t)) >> 63) & 1) ^ 1);
-        li = li + 1;
+    # Add c to the 512-bit product: the low four limbs, then the carry through limbs 4..7.
+    # (3.13.1: the carry used to go into limb 4 only, so when limb 4 was all ones, ~2^-67 per
+    # signature, it was lost and S came out wrong by 2^320.)
+    var k = 0;
+    var i = 0;
+    while (i < 4) {
+        var x = load64(prodb + i * 8);
+        var y = load64(c + i * 8);
+        var t = x + y + k;
+        k = ((x & y) | ((x | y) & (t ^ ones))) >> 63;
+        store64(prodb + i * 8, t);
+        i = i + 1;
+    }
+    while (i < 8) {
+        var x = load64(prodb + i * 8);
+        var t = x + k;
+        k = ((x & k) | ((x | k) & (t ^ ones))) >> 63;
+        store64(prodb + i * 8, t);
+        i = i + 1;
     }
 
     sc_reduce(out, prodb);
-    memset(prodb, 0, 64);   # intermediate secret product — wipe it
+    _sigil_wipe64(prodb, 64);   # intermediate secret product
     return 0;
 }
 
@@ -632,12 +785,25 @@ fn sc_muladd(out, a, b, c): i64 {
 # Derive an Ed25519 key pair from a 32-byte `seed` (RFC 8032 §5.1.5): a is the
 # clamped first 32 bytes of SHA-512(seed) and pk = encode([a]B). Writes the
 # 32-byte pk to `pk_out` and the 64-byte secret key seed || pk to `sk_out`.
-# Returns 0.
+# Constant-time in the seed; the dead stack the derivation used is burned before
+# returning (3.14.1). Returns 0, or -1 with both outputs zeroed when ed25519_init
+# cannot build its tables (3.14.1; it crashed there before).
 fn ed25519_keypair(seed, sk_out, pk_out): i64 {
-    ed25519_init();
-    # `secret var` (cyrius 5.3.5+) gives compiler-guaranteed
-    # zeroization on scope exit — replaces the pre-3.3 manual
-    # memset(_kp_*, 0, ...) pattern against module-global buffers.
+    if (ed25519_init() != 0) {
+        memset(sk_out, 0, 64);
+        memset(pk_out, 0, 32);
+        return 0 - 1;
+    }
+    _ed25519_keypair_worker(seed, sk_out, pk_out);
+    # The frames below here held a, the hash and [a]B's projective coordinates. This function
+    # holds no `secret var` of its own, so nothing spills after the burn (architecture note 004).
+    _c25519_burn_stack(_C25519_BURN);
+    return 0;
+}
+
+# ed25519_keypair's work, after the init check. Returns 0.
+fn _ed25519_keypair_worker(seed, sk_out, pk_out): i64 {
+    # `secret var`: compiler-wiped on return (cyrius 5.3.5+).
     secret var hash[64];
     secret var scalar[32];
     sha512(seed, 32, &hash);
@@ -648,10 +814,12 @@ fn ed25519_keypair(seed, sk_out, pk_out): i64 {
 
     memcpy(&scalar, &hash, 32);
 
-    # A = [a]B  (fixed-base, constant-time table lookup)
+    # A = [a]B  (fixed-base, constant-time). The extended point is wiped after encoding: its
+    # projective coordinates are a function of a (3.14.1, SWEEP-8; ed25519_sign always did this).
     var A[128];
     ge_scalarmult_base(&A, &scalar);
     ge_to_bytes(pk_out, &A);
+    memset(&A, 0, 128);
 
     memcpy(sk_out, seed, 32);
     memcpy(sk_out + 32, pk_out, 32);
@@ -668,32 +836,41 @@ fn ed25519_keypair(seed, sk_out, pk_out): i64 {
 # re-derived from the seed and compared in constant time with sk[32..64]; on a
 # mismatch no nonce is derived, `sig_out` is zeroed and -1 is returned (a
 # signature over an unchecked public half is the "double public key" oracle:
-# two such signatures of one message share R and yield a from S1 - S2). Zeroes
-# its expanded-key, nonce and scalar buffers before returning. Returns 0 on
-# success, -1 on a public-half mismatch.
+# two such signatures of one message share R and yield a from S1 - S2).
+# Constant-time in the key and the nonce (3.14.1). Zeroes its expanded-key,
+# nonce and scalar buffers and burns the dead stack its work used before
+# returning. Returns 0 on success, -1 on a public-half mismatch or when
+# ed25519_init cannot build its tables (`sig_out` zeroed either way).
 fn ed25519_sign(sk, msg, msg_len, sig_out): i64 {
-    ed25519_init();
-    # Per-call stack scratch (3.14.0). Through 3.9.5 these were function-
-    # scope `secret var`s, then static, and two concurrent TLS handshakes
-    # signing CertificateVerify raced them; 3.9.6 to 3.13.x carved them per
-    # crypto lane. Each secret buffer is wiped explicitly before return
-    # (below).
+    if (ed25519_init() != 0) {
+        memset(sig_out, 0, 64);
+        return 0 - 1;
+    }
+    var rc = _ed25519_sign_worker(sk, msg, msg_len, sig_out);
+    # The frames below here held a, the nonce r, their hashes and [r]B / [a]B's projective
+    # coordinates (3.14.1, EDX-3: through 3.14.0 limbs of a were found there after a signature).
+    _c25519_burn_stack(_C25519_BURN);
+    return rc;
+}
+
+# ed25519_sign's work, after the init check. Returns 0, or -1 on a public-half mismatch.
+fn _ed25519_sign_worker(sk, msg, msg_len, sig_out): i64 {
+    # Per-call stack scratch. Each secret buffer is wiped explicitly before return (below),
+    # and ed25519_sign burns the whole frame afterwards.
     #   Secret: az = H(sk)[0..64] (clamped scalar a + nonce seed);
     #   r_scalar = per-signature nonce; nhash = nonce hash;
-    #   a_scalar = long-term scalar a as u256. Leaking any one recovers
-    #   the signing secret.
+    #   a_scalar = long-term scalar a as u256; R_point = [r]B (its Z is a
+    #   function of r). Leaking any one recovers the signing secret.
     var az[64];        var azb = &az;
     var nhash[64];     var nhashb = &nhash;
     var r_scalar[32];  var r_scalarb = &r_scalar;
     var a_scalar[32];  var a_scalarb = &a_scalar;
-    # Public-derivable; no need to zeroize.
+    var R_point[128];  var R_pointb = &R_point;
+    # Public: h = H(R || A || M) and S are part of, or computable from, the signature.
     var hram[64];      var hramb = &hram;
     var h_scalar[32];  var h_scalarb = &h_scalar;
-    var R_point[128];   var R_pointb = &R_point;
     var S_result[32];  var S_resultb = &S_result;
-    # SHA-512 streaming context on the stack (3.14.0; per crypto lane from
-    # 3.9.6, an `fl_alloc` before that) + the `_into` variant, reused for
-    # the two sequential hashes below. No allocator.
+    # SHA-512 streaming context, reused for the two sequential hashes below.
     var sctx[208];     var sctxb = &sctx;
     # Re-derived public key A = [a]B. The extended (projective) point is
     # wiped after encoding — its Z coordinate is a function of the secret
@@ -727,9 +904,11 @@ fn ed25519_sign(sk, msg, msg_len, sig_out): i64 {
 
     sc_reduce(r_scalarb, nhashb);
 
-    # R = [r]B  (fixed-base, constant-time table lookup)
+    # R = [r]B  (fixed-base, constant-time). The projective point is wiped after encoding
+    # (3.14.1, SWEEP-8: it was kept as "public-derivable", but its Z is a function of r).
     ge_scalarmult_base(R_pointb, r_scalarb);
     ge_to_bytes(sig_out, R_pointb);
+    memset(R_pointb, 0, 128);
 
     # h = SHA-512(R || A || msg) mod L  (reuse the stack ctx). A is the
     # re-derived key, equal to sk[32..64] after the check above.
@@ -755,6 +934,7 @@ fn ed25519_sign(sk, msg, msg_len, sig_out): i64 {
     memset(nhashb, 0, 64);
     memset(r_scalarb, 0, 32);
     memset(a_scalarb, 0, 32);
+    memset(sctxb, 0, 208);
     return 0;
 }
 
@@ -767,17 +947,17 @@ fn ed25519_sign(sk, msg, msg_len, sig_out): i64 {
 # Returns 1 if valid, 0 otherwise — including when `pk` fails to decode
 # (ge_from_bytes, §5.1.3) or S >= L. R is not decoded: [S]B - [h]A is
 # re-encoded canonically and compared byte-for-byte with sig[0..32], so a
-# non-canonical or undecodable R never matches.
+# non-canonical or undecodable R never matches. Also 0 when ed25519_init
+# cannot build its tables (3.14.1).
 #
-# 3.3: alloc-free on the hot path — no bump-allocator calls in the
-# verify body (the stdlib allocator is not thread-safe, quirk #7).
-# 3.14.0: every per-call buffer below, and in every helper it calls
-# (ge_*, fp_*, sc_reduce, sha*), is a function-scope stack array, per
-# call and per thread (cyrius >= 6.3.15), so concurrent sv_verify_batch
-# workers need no mutex and no lane. (3.6 to 3.13.x carved them per
-# crypto lane.)
+# Every input is public, so [S]B and [h]A take the variable-time shortcuts
+# (_ge_scalarmult_base_vartime / _ge_scalarmult_vartime, 3.14.1 EDX-6: the
+# constant-time ladder for [h]A was ~3/4 of a verify). No allocation: every
+# per-call buffer here and in the helpers it calls (ge_*, fp_*, sc_reduce,
+# sha*) is a function-scope stack array, per call and per thread (cyrius >=
+# 6.3.15), so concurrent sv_verify_batch workers share nothing.
 fn ed25519_verify(pk, msg, msg_len, sig): i64 {
-    ed25519_init();
+    if (ed25519_init() != 0) { return 0; }
     var hram[64];     var hramb = &hram;
     var h_scalar[32]; var h_scalarb = &h_scalar;
     var S_scalar[32]; var S_scalarb = &S_scalar;
@@ -804,9 +984,8 @@ fn ed25519_verify(pk, msg, msg_len, sig): i64 {
         if (_sg_u256_cmp(ge_y(T1b), ge_z(T1b)) == 0) { return 0; }
     }
 
-    # h = SHA-512(R || pk || msg) mod L. Stack-allocated
-    # SHA-512 context — sha512_init() would fl_alloc, which is not
-    # thread-safe under concurrent batch-verify workers.
+    # h = SHA-512(R || pk || msg) mod L, through a stack SHA-512 context (no allocation on the
+    # verify path).
     var hctx[208];    var hctxb = &hctx;
     sha512_init_into(hctxb);
     sha512_update(hctxb, sig, 32);
@@ -824,11 +1003,9 @@ fn ed25519_verify(pk, msg, msg_len, sig): i64 {
     # exactly one valid signature encoding.
     if (_sg_u256_cmp(S_scalarb, _ed_L) >= 0) { return 0; }
 
-    # [S]B  (fixed-base; S is public, but base table wins on speed anyway)
-    ge_scalarmult_base(SBb, S_scalarb);
-
-    # [h]A
-    ge_scalarmult(hAb, h_scalarb, Ab);
+    # [S]B and [h]A: S, h and A are public, so the variable-time forms.
+    _ge_scalarmult_base_vartime(SBb, S_scalarb);
+    _ge_scalarmult_vartime(hAb, h_scalarb, Ab);
 
     # R_check = [S]B - [h]A (negate hA: negate X and T)
     fp_neg(ge_x(hAb), ge_x(hAb));
@@ -847,8 +1024,8 @@ fn ed25519_verify(pk, msg, msg_len, sig): i64 {
 
 # Generate a fresh Ed25519 key pair from a 32-byte CSPRNG seed
 # (`_sigil_random_fill`): 64-byte sk (seed || pk) to `sk_out`, 32-byte pk to
-# `pk_out`. Returns 1 on success; on entropy failure zeroes both outputs and
-# returns 0.
+# `pk_out`. Returns 1 on success; on entropy failure, or when ed25519_keypair
+# fails (3.14.1), zeroes both outputs and returns 0.
 fn ed25519_generate_keypair(sk_out, pk_out): i64 {
     # Entropy via sigil's single fail-closed CSPRNG boundary
     # (src/random.cyr → stdlib random_bytes): per-target getrandom /
@@ -857,12 +1034,11 @@ fn ed25519_generate_keypair(sk_out, pk_out): i64 {
     # derivation, which closes the prior silent-failure paths (unchecked
     # open, short read). On failure we zeroize the output keys and return 0.
     #
-    # Returns 1 on success, 0 on entropy failure. Callers that ignore the
-    # return value retain the previous "always 0" ABI, but keys produced in
-    # that case are all-zero (sk_out / pk_out derive from a zeroed seed) so
-    # any verify against them fails deterministically rather than silently
-    # accepting a garbage key. `secret var` clears `seed` on every return
-    # path (Cyrius 5.3.5+); the init memset keeps it defined on failure.
+    # Returns 1 on success, 0 on failure. A caller that ignores the return
+    # value gets all-zero keys (both outputs are zeroed), so any verify
+    # against them fails deterministically rather than silently accepting a
+    # garbage key. `secret var` clears `seed` on every return path (Cyrius
+    # 5.3.5+); the init memset keeps it defined on failure.
     secret var seed[32];
     memset(&seed, 0, 32);
     if (_sigil_random_fill(&seed, 32) != 0) {
@@ -870,6 +1046,6 @@ fn ed25519_generate_keypair(sk_out, pk_out): i64 {
         memset(pk_out, 0, 32);
         return 0;
     }
-    ed25519_keypair(&seed, sk_out, pk_out);
+    if (ed25519_keypair(&seed, sk_out, pk_out) != 0) { return 0; }
     return 1;
 }

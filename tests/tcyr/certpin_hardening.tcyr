@@ -1,0 +1,94 @@
+# certpin_hardening.tcyr — the 3.14.1 certificate-pinning repairs.
+#
+#   CERTPIN-1  certpin_find_entry matched the host byte for byte, so "Example.COM" or
+#              "example.com." (the same DNS name: RFC 4343 case-insensitivity, the root's
+#              trailing dot) read as NO_PIN_CONFIGURED, and a first-use-trust caller skipped the
+#              pin altogether. Hosts now compare ASCII-case-insensitively with one trailing '.'
+#              dropped from each side, the rule x509's dNSName matching took at 3.13.14.
+#   DOCS-1     certpin_validate_pin_format took '=' anywhere and 44 characters with no padding,
+#              spellings that can never equal a computed pin; it now requires the canonical
+#              base64 of exactly 32 bytes. certpin_compute_spki_pin left three per-call buffers
+#              (file, PEM body, DER) on the never-freed bump heap; they are freed now.
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+
+var CH_PEM = "-----BEGIN CERTIFICATE-----\nMIIBhjCCAS2gAwIBAgIUDc0DQrrF2adgbQalAiR8FtUqWYwwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOc2lnaWwtcGluLXRlc3QwHhcNMjYwOTI0MDI1MTQyWhcNMzYw\nOTIxMDI1MTQyWjAZMRcwFQYDVQQDDA5zaWdpbC1waW4tdGVzdDBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABNHGpbGrTRyR88qEDJh1+pDkaevoHgDwMuW/0nay0xWF\nJqoj2aPUaqzYhuUFBCmxTtMdXUiYybFW7V4o49RDKTOjUzBRMB0GA1UdDgQWBBSz\n1cArvUuWOjpnxsCldlpQVPoDBzAfBgNVHSMEGDAWgBSz1cArvUuWOjpnxsCldlpQ\nVPoDBzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIHTo8UDsLCzY\n4mcZ7szmZAZBkCg7EWXwOlMkuK+TGIYpAiABSi+APB8oofEqS4nYk2eQig6jizTu\nSaZ09ZE32oXXkw==\n-----END CERTIFICATE-----\n";
+var CH_PIN = "Demx3DoItksQYIZQ082snDUYi3AooETnsmmMdoPrvyY=";
+var CH_WRONG = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+# A one-entry pin set for `host` pinned to `pin`.
+fn _ch_set(host, pin): i64 {
+    var pins = alloc(8);
+    store64(pins, pin);
+    var e = certpin_entry_new(host, 0);
+    certpin_entry_set_pins(e, pins, 1);
+    var entries = alloc(8);
+    store64(entries, e);
+    var s = certpin_set_new(1);
+    certpin_set_set_entries(s, entries, 1);
+    return s;
+}
+
+fn main() {
+    alloc_init();
+    assert(scratch_init("certpin") != 0, "scratch directory created");
+
+    test_group("CERTPIN-1: a case or trailing-dot variant of a pinned host is still pinned");
+    var wrong = _ch_set("example.com", CH_WRONG);
+    assert_eq(certpin_verify_pin("example.com", CH_PIN, wrong, 0), CERTPIN_MISMATCH, "exact host: mismatch");
+    assert_eq(certpin_verify_pin("Example.COM", CH_PIN, wrong, 0), CERTPIN_MISMATCH,
+      "Example.COM: mismatch, not no-pin");
+    assert_eq(certpin_verify_pin("example.com.", CH_PIN, wrong, 0), CERTPIN_MISMATCH,
+      "example.com. (trailing dot): mismatch, not no-pin");
+    assert_eq(certpin_verify_pin("EXAMPLE.COM.", CH_PIN, wrong, 0), CERTPIN_MISMATCH, "both at once");
+    var right = _ch_set("example.com", CH_PIN);
+    assert_eq(certpin_verify_pin("Example.COM", CH_PIN, right, 0), CERTPIN_VALID, "Example.COM + the right pin: valid");
+    assert_eq(certpin_verify_pin("example.com.", CH_PIN, right, 0), CERTPIN_VALID, "example.com. + the right pin: valid");
+    assert_eq(sigil_cert_pin_status("eXample.com", CH_PIN, right, 0), CERTPIN_VALID, "through sigil_cert_pin_status");
+    var dotted = _ch_set("Example.ORG.", CH_PIN);
+    assert_eq(certpin_verify_pin("example.org", CH_PIN, dotted, 0), CERTPIN_VALID, "an entry spelled with a dot and capitals matches too");
+
+    test_group("CERTPIN-1: different names stay different");
+    assert_eq(certpin_verify_pin("example.com..", CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "only ONE trailing dot is dropped");
+    assert_eq(certpin_verify_pin("example.co", CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "a prefix is another host");
+    assert_eq(certpin_verify_pin("xexample.com", CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "a longer name is another host");
+    assert_eq(certpin_verify_pin("example.con", CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "one byte different");
+    assert_eq(certpin_verify_pin(".", CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "the root");
+    assert_eq(certpin_verify_pin("", CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "empty host");
+    assert_eq(certpin_verify_pin(0, CH_PIN, right, 0), CERTPIN_NO_PIN_CONFIGURED, "null host");
+
+    test_group("DOCS-1: certpin_validate_pin_format takes canonical 32-byte pins only");
+    assert_eq(certpin_validate_pin_format(CH_PIN), 1, "a computed pin is valid");
+    assert_eq(certpin_validate_pin_format(CH_WRONG), 1, "another real pin is valid");
+    assert_eq(certpin_validate_pin_format("Demx3DoItksQYIZQ=82snDUYi3AooETnsmmMdoPrvyY="), 0, "'=' mid-string");
+    assert_eq(certpin_validate_pin_format("Demx3DoItksQYIZQ082snDUYi3AooETnsmmMdoPrvyYA"), 0, "44 characters, no padding");
+    assert_eq(certpin_validate_pin_format("Demx3DoItksQYIZQ082snDUYi3AooETnsmmMdoPrvy=="), 0, "two pads: 31 bytes");
+    assert_eq(certpin_validate_pin_format("Demx3DoItksQYIZQ082snDUYi3AooETnsmmMdoPrvyZ="), 0, "non-zero bits under the pad");
+    assert_eq(certpin_validate_pin_format("Demx3DoItksQYIZQ082snDUYi3AooETnsmmMdoPrvy="), 0, "43 characters");
+    assert_eq(certpin_validate_pin_format("Demx3DoItksQYIZQ082snDUYi3AooETnsmmMdoPrv-y="), 0, "a byte outside the alphabet");
+    assert_eq(certpin_validate_pin_format(0), 0, "null");
+
+    test_group("DOCS-1: certpin_compute_spki_pin frees its per-call buffers");
+    var cp = scratch_path("pin.pem");
+    file_write_all(cp, CH_PEM, strlen(CH_PEM));
+    var t0, v0 = certpin_compute_spki_pin(cp);
+    assert_eq(is_ok(t0), 1, "pin computed");
+    if (is_ok(t0) == 1) { assert_streq(v0, CH_PIN, "and it is openssl's"); }
+    var before = alloc_used();
+    var k = 0;
+    while (k < 20) {
+        var tk, vk = certpin_compute_spki_pin(cp);
+        assert_eq(is_ok(tk), 1, "pin computed again");
+        k = k + 1;
+    }
+    var grown = alloc_used() - before;
+    assert(grown < 4096, "20 computations leave only their 45-byte results on the bump heap");
+    assert_streq(sigil_cert_pin_compute(cp), CH_PIN, "sigil_cert_pin_compute agrees");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

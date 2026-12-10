@@ -14,16 +14,22 @@
 # program that also includes bayan gets no second body for one name. No sigil bundle requires
 # `lib/bayan.cyr` any more.
 #
-# Nothing here is constant-time: the compares exit early and the carries branch. The callers are
-# the public-data verify paths and init-time constant building; every secret EC scalar runs on
-# src/ec_ct.cyr (architecture note 004), and the Ed25519 signer's secret arithmetic goes through
-# bigint_ext.cyr's field code, which uses only `_sg_u256_copy` / `_sg_u256_add` / `_sg_u256_sub` /
-# `_sg_u256_cmp` / `_sg_u256_is_zero` on reduced field elements, exactly as it used bayan's.
+# Nothing here is constant-time: the compares exit early, the carries and the zero tests branch.
+# Use these only on public data and init-time constants — the verify paths (ECDSA P-256 verify,
+# ge_from_bytes' canonical-y check, the S < L test of ed25519_verify) and curve-constant
+# building. Secret values never reach them: every secret P-256 / P-384 scalar runs on
+# src/ec_ct.cyr (architecture note 004), and since 3.14.1 the Curve25519 field (bigint_ext.cyr)
+# and scalar (ed25519.cyr's sc_reduce / sc_muladd) code that X25519 and Ed25519 signing run on
+# does its own branch-free arithmetic and calls only `_sg_u256_copy` / `_sg_u256_limb` (plain
+# loads and stores) on secret-derived values. Through 3.14.0 this header said the Ed25519
+# signer's field code used `_sg_u256_add` / `_sub` / `_cmp` / `_is_zero` safely "on reduced field
+# elements"; it did not — those branches ran on the signing nonce and key (3.14.1 audit EC384-1).
 
 # A new u256 holding the 64-bit value `val` (allocated with alloc(), never freed: callers use it
-# for init-once constants).
+# for init-once constants), or 0 when the allocation is refused.
 fn _sg_u256_from(val): i64 {
     var r = alloc(32);
+    if (r == 0) { return 0; }
     store64(r, val);
     store64(r + 8, 0);
     store64(r + 16, 0);
@@ -40,9 +46,11 @@ fn _sg_u256_copy(dst, src): i64 {
     return 0;
 }
 
-# A new u256 equal to `a` (allocated with alloc(), never freed).
+# A new u256 equal to `a` (allocated with alloc(), never freed), or 0 when the allocation is
+# refused.
 fn _sg_u256_clone(a): i64 {
     var r = alloc(32);
+    if (r == 0) { return 0; }
     _sg_u256_copy(r, a);
     return r;
 }
@@ -138,13 +146,14 @@ fn _sg_u256_shl1(r, a): i64 {
 }
 
 # A new u256 from the hex string `s` (1 to 64 hex digits, most significant first, no prefix),
-# allocated with alloc(); 0 when `s` is empty, longer than 64 digits or holds a non-hex byte.
-# For init-time constants (the curve parameters).
+# allocated with alloc(); 0 when `s` is empty, longer than 64 digits or holds a non-hex byte, or
+# when the allocation is refused. For init-time constants (the curve parameters).
 fn _sg_u256_from_hex(s): i64 {
     var len = strlen(s);
     if (len == 0) { return 0; }
     if (len > 64) { return 0; }
     var r = _sg_u256_from(0);
+    if (r == 0) { return 0; }
     var i = 0;
     while (i < len) {
         var c = load8(s + i) & 0xFF;

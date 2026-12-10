@@ -1,0 +1,264 @@
+# secureboot_module_compressed.tcyr — secureboot_verify_module and a COMPRESSED module file
+# (3.14.1, review of the OSI-4 / POLSYS-1 fix).
+#
+# The kernel build signs a module and compresses it afterwards (scripts/Makefile.modinst:
+# cmd_sign, then cmd_zstd / cmd_xz / cmd_gzip), so a .ko.zst / .ko.xz / .ko.gz carries its
+# appended-signature trailer INSIDE the compressed stream, and the file's own last 40 bytes
+# are compressed data. Reading only the trailer, the first 3.14.1 fix reported every
+# compressed module Ok with has_sig = 0 — "unsigned" about a signed module — and on Arch,
+# Fedora and Ubuntu every installed module is compressed. sigil has no decompressor, so a
+# compressed module is now Err(not_supported) and never a has_sig answer.
+#
+# Fixtures: a minimal ELF64 with a .modinfo section ("license=GPL", "name=sigilfix") and
+# fixture A of secureboot_module_sig.tcyr appended with sign-file's trailer (602 bytes), then
+# compressed as the kernel build does: `zstd -T0`, `xz --check=crc32 --lzma2=dict=1MiB`,
+# `gzip -n`. kmod 34's modinfo reports all four as signed by "Sigil Module Test Key",
+# sha256 (checked when they were made), and each decompresses back to the plain fixture.
+#
+# Public API only, so it also builds against the 3.14.0 tree for the red-before check.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+include "lib/mmap.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/sysinfo.cyr"
+include "src/secureboot_core.cyr"
+include "tests/scratch.cyr"
+
+fn mod_plain(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "7f454c4602010100000000000000000001003e000100000000000000000000000000000000000000");
+    str_builder_add_cstr(s, "7000000000000000");
+    str_builder_add_cstr(s, "000000004000000000004000030002006c6963656e73653d47504c006e616d653d736967696c6669");
+    str_builder_add_cstr(s, "7800002e6d6f6469");
+    str_builder_add_cstr(s, "6e666f002e7368737472746162000000000000000000000000000000000000000000000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "00000000000000000000000000000000000000000000000000000000000000000100000001000000");
+    str_builder_add_cstr(s, "0200000000000000");
+    str_builder_add_cstr(s, "000000000000000040000000000000001a0000000000000000000000000000000100000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "0a00000003000000000000000000000000000000000000005a000000000000001400000000000000");
+    str_builder_add_cstr(s, "0000000000000000");
+    str_builder_add_cstr(s, "010000000000000000000000000000003081ff06092a864886f70d010702a081f13081ee02010131");
+    str_builder_add_cstr(s, "0d300b0609608648");
+    str_builder_add_cstr(s, "016503040201300b06092a864886f70d0107013181cc3081c90201013062304a3117301506035504");
+    str_builder_add_cstr(s, "0a0c0e536967696c");
+    str_builder_add_cstr(s, "2054657374204f7267311e301c06035504030c15536967696c204d6f64756c652054657374204b65");
+    str_builder_add_cstr(s, "79310f300d060355");
+    str_builder_add_cstr(s, "040b0c064b65726e656c0214422f582ccd2d2ab79ddabe2a0dcbdb93df071fea300b060960864801");
+    str_builder_add_cstr(s, "6503040201300a06");
+    str_builder_add_cstr(s, "082a8648ce3d0403020447304502204294643f85bcf8cb310f0ac4b95ae7756766eb78f6d56ea0e8");
+    str_builder_add_cstr(s, "2f773afaa5a55002");
+    str_builder_add_cstr(s, "2100a03f73e06ec7049053ab31b2d5cd82cd57d0c5a23d3a0c48a2733ddcb385e7f3000002000000");
+    str_builder_add_cstr(s, "0000000001027e4d");
+    str_builder_add_cstr(s, "6f64756c65207369676e617475726520617070656e6465647e0a");
+    return str_builder_build(s);
+}
+
+fn mod_zst(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "28b52ffd645a01cd0b0064137f454c460201010001003e00700040004000030002006c6963656e73");
+    str_builder_add_cstr(s, "653d47504c006e61");
+    str_builder_add_cstr(s, "6d653d736967696c66697800002e6d6f64696e666f002e73687374727461620002401a010a000000");
+    str_builder_add_cstr(s, "035a143081ff0609");
+    str_builder_add_cstr(s, "2a864886f70d010702a081f13081ee020101310d300b0609608648016503040201013181cc3081c9");
+    str_builder_add_cstr(s, "0201013062304a31");
+    str_builder_add_cstr(s, "173015060355040a0c0e532054657374204f7267311e301c030c154d6f64756c654b6579310f300d");
+    str_builder_add_cstr(s, "0b0c064b65726e65");
+    str_builder_add_cstr(s, "6c0214422f582ccd2d2ab79ddabe2a0dcbdb93df071fea0a06082a8648ce3d040302044730450220");
+    str_builder_add_cstr(s, "4294643f85bcf8cb");
+    str_builder_add_cstr(s, "310f0ac4b95ae7756766eb78f6d56ea0e82f773afaa5a550022100a03f73e06ec7049053ab31b2d5");
+    str_builder_add_cstr(s, "cd82cd57d0c5a23d");
+    str_builder_add_cstr(s, "3a0c48a2733ddcb385e7f301027e7369676e617475726520617070656e6465647e0a1c0028cb43fd");
+    str_builder_add_cstr(s, "ed665618c980eda1");
+    str_builder_add_cstr(s, "700133f0c4b78586418aac61821f300250008c9399319016080a3a06ba40764d68decd3ec60a7420");
+    str_builder_add_cstr(s, "10580c36821d626e");
+    str_builder_add_cstr(s, "42002eb609090a");
+    return str_builder_build(s);
+}
+
+fn mod_xz(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "fd377a585a0000016922de3604c0dc02da0421011000000000000000846f2a9fe0025901545d003f");
+    str_builder_add_cstr(s, "914584683d89a6da");
+    str_builder_add_cstr(s, "9ca6ac2e2bcbcbf1e1fa9267e76b74489bb4df6ffa46780b7f272af384baf8f0048f4e187d0ce159");
+    str_builder_add_cstr(s, "d5aa996428538443");
+    str_builder_add_cstr(s, "2912d2c690063052a87feb0c79f567b247f5ddc09c5d1fb62f47def67061f5a3868b857d8dc24c5a");
+    str_builder_add_cstr(s, "3522a61f1ec1cb03");
+    str_builder_add_cstr(s, "c229362c930fbeb38dc1fcea492a241f2d4d73c3e187e81b2ac956c8cb5d15de044a2df2de4fdf7c");
+    str_builder_add_cstr(s, "f9471d74e359da9e");
+    str_builder_add_cstr(s, "b7b69ba8cd261ac7a859b9e06112a5981e26abda2e84fd8625eb6fe9473e046730238de2bbdd4604");
+    str_builder_add_cstr(s, "b399ae2b7d1b53ee");
+    str_builder_add_cstr(s, "07ff12aacb685c2e0fb2fe716887a1b61a6dad806f07292a298a27cf24d3c69aa242288f3440ba4b");
+    str_builder_add_cstr(s, "b45284cc647a201d");
+    str_builder_add_cstr(s, "cadf8f8ebde5be372c9e71dadb3830a45e3d57ee0f83a7267510cfb00a1d4ecb8def406c21034d7a");
+    str_builder_add_cstr(s, "056f0e238b61bb43");
+    str_builder_add_cstr(s, "993ec0ce375f3ea58e233da3fc3ec0c98eb5abb8df122cff7158dce8168a062957640c3bc9bf21df");
+    str_builder_add_cstr(s, "626000000c3b7a43");
+    str_builder_add_cstr(s, "0001f402da040000932d76793e300d8b020000000001595a");
+    return str_builder_build(s);
+}
+
+fn mod_gz(): i64 {
+    var s = str_builder_new();
+    str_builder_add_cstr(s, "1f8b0800000000000003ab77f57163626464800146063b06040f010a90d80e509299818921273339");
+    str_builder_add_cstr(s, "35af38d5d63dc087");
+    str_builder_add_cstr(s, "212f3137d5b638333d33272db38281412f373f25332f2d9f41af38a3b8a4a82431098bb9a4024628");
+    str_builder_add_cstr(s, "6642137780d25258");
+    str_builder_add_cstr(s, "d423032e2066c6626e14941621a0dfa0f13f1ba7569b47db775e4676a6058d1f0d1adf01c3cf90d7");
+    str_builder_add_cstr(s, "809b8d33a1cd8331");
+    str_builder_add_cstr(s, "9599858911c4812962346c3c63d07812a8c820c9c0cb50dc40948d3994858b872f1814520a21a9c5");
+    str_builder_add_cstr(s, "250afe45e9867206");
+    str_builder_add_cstr(s, "322009661e5188846f7e4a694e2a44de3bb5d290df801724cfcdc3e69d5a94979ac324e2a41fa173");
+    str_builder_add_cstr(s, "56576bfbdc5bfbb4");
+    str_builder_add_cstr(s, "784fdf9e7c9f5dfe15aa33b8d83880ce3867cbc2ccc4e26ee0caa4e03425c5be75cf8fd386fc5c47");
+    str_builder_add_cstr(s, "76463d2f4d4f7b5d");
+    str_builder_add_cstr(s, "f1ed6ade8217fae556bf962e0d60526458605ffc20ef38cb84e0d5869bae9e6d3a1b7ee1e8225b2b");
+    str_builder_add_cstr(s, "1e8f45c5b67736b7");
+    str_builder_add_cstr(s, "3eff8c087b46a63aa82381919e9758525a94aa905850909a97929a52c705000c3b7a435a020000");
+    return str_builder_build(s);
+}
+
+fn hexnib(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return 0;
+}
+
+# Decode the hex Str `h` into a fresh buffer; its length goes to `len_out`.
+fn unhex(h, len_out): i64 {
+    var n = str_len(h) / 2;
+    var b = alloc(n + 1);
+    var p = str_data(h);
+    var i = 0;
+    while (i < n) {
+        store8(b + i, (hexnib(load8(p + i * 2)) << 4) | hexnib(load8(p + i * 2 + 1)));
+        i = i + 1;
+    }
+    store64(len_out, n);
+    return b;
+}
+
+fn write_mod(name, buf, n): i64 {
+    var p = scratch_path(name);
+    file_write_all(p, buf, n);
+    return p;
+}
+
+# 1 when verify_module refuses `path` as not_supported, else 0.
+fn refused(path): i64 {
+    var t, v = secureboot_verify_module(path);
+    if (is_err_result(t) == 0) { return 0; }
+    if (syserr_kind(v) != SIGIL_ERR_NOT_SUPPORTED) { return 0; }
+    return 1;
+}
+
+# 1 when verify_module reads `path` Ok with has_sig 1 and fixture A's claims, else 0.
+fn signed_a(path): i64 {
+    var t, v = secureboot_verify_module(path);
+    if (is_err_result(t) == 1) { return 0; }
+    if (secureboot_sig_has_sig(v) != 1) { return 0; }
+    if (streq(secureboot_sig_signer(v), "Sigil Module Test Key") == 0) { return 0; }
+    return streq(secureboot_sig_algorithm(v), "sha256");
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("secureboot_module_compressed") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    var nb[8];
+
+    test_group("the plain module: signed");
+    var plain = unhex(mod_plain(), &nb);
+    var plain_len = load64(&nb);
+    assert_eq(plain_len, 602, "the plain fixture is 602 bytes");
+    assert_eq(signed_a(write_mod("plain.ko", plain, plain_len)), 1,
+      "uncompressed: has_sig 1, signer Sigil Module Test Key, sha256");
+
+    test_group("the same module compressed: not_supported, never has_sig 0");
+    var z = unhex(mod_zst(), &nb);
+    var zl = load64(&nb);
+    assert_eq(zl, 391, "the zstd fixture is 391 bytes");
+    var zp = write_mod("plain.ko.zst", z, zl);
+    var zt, zv = secureboot_verify_module(zp);
+    assert_eq(is_err_result(zt), 1, ".ko.zst: Err, not Ok has_sig 0");
+    if (is_err_result(zt) == 1) {
+        assert_eq(syserr_kind(zv), SIGIL_ERR_NOT_SUPPORTED, ".ko.zst: the Err is not_supported");
+    }
+    var x = unhex(mod_xz(), &nb);
+    var xl = load64(&nb);
+    assert_eq(xl, 408, "the xz fixture is 408 bytes");
+    assert_eq(refused(write_mod("plain.ko.xz", x, xl)), 1, ".ko.xz: Err(not_supported)");
+    var g = unhex(mod_gz(), &nb);
+    var gl = load64(&nb);
+    assert_eq(gl, 375, "the gzip fixture is 375 bytes");
+    assert_eq(refused(write_mod("plain.ko.gz", g, gl)), 1, ".ko.gz: Err(not_supported)");
+    # The file name plays no part: the magic is what is read.
+    assert_eq(refused(write_mod("renamed.ko", z, zl)), 1, "zstd bytes named .ko: still refused");
+
+    test_group("the magic decides, and only the whole magic");
+    # A zstd skippable frame (0x184D2A50..5F, little-endian) also opens a zstd stream.
+    var sk = alloc(16);
+    memset(sk, 0, 16);
+    store8(sk, 0x5A);
+    store8(sk + 1, 0x2A);
+    store8(sk + 2, 0x4D);
+    store8(sk + 3, 0x18);
+    assert_eq(refused(write_mod("skippable.ko.zst", sk, 16)), 1, "a zstd skippable frame: refused");
+    var g2 = alloc(2);
+    store8(g2, 0x1F);
+    store8(g2 + 1, 0x8B);
+    assert_eq(refused(write_mod("gz2.ko.gz", g2, 2)), 1, "a bare 2-byte gzip magic: refused");
+    # Near misses: a signed module whose first bytes merely start like a magic is read.
+    var nm = alloc(plain_len);
+    memcpy(nm, plain, plain_len);
+    store8(nm, 0x28);
+    store8(nm + 1, 0xB5);
+    store8(nm + 2, 0x2F);
+    store8(nm + 3, 0x00);
+    assert_eq(signed_a(write_mod("near_zst.ko", nm, plain_len)), 1, "28 B5 2F 00: not zstd, read as signed");
+    store8(nm, 0xFD);
+    store8(nm + 1, 0x37);
+    store8(nm + 2, 0x7A);
+    store8(nm + 3, 0x58);
+    store8(nm + 4, 0x5A);
+    store8(nm + 5, 0x01);
+    assert_eq(signed_a(write_mod("near_xz.ko", nm, plain_len)), 1, "FD 37 7A 58 5A 01: not xz, read as signed");
+    store8(nm, 0x1F);
+    store8(nm + 1, 0x8C);
+    assert_eq(signed_a(write_mod("near_gz.ko", nm, plain_len)), 1, "1F 8C: not gzip, read as signed");
+    var one = write_mod("one.ko", g2, 1);
+    var ot, ov = secureboot_verify_module(one);
+    assert_eq(is_err_result(ot), 0, "a 1-byte file (half a gzip magic) is Ok");
+    if (is_err_result(ot) == 0) { assert_eq(secureboot_sig_has_sig(ov), 0, "and unsigned"); }
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
