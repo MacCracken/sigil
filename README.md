@@ -497,6 +497,8 @@ constant-time code is gated in CI. See [CHANGELOG `[3.14.2]`](CHANGELOG.md).
 **v3.14.3 — CMS signature verification** (`src/cms.cyr`: RFC 3161 timestamp
 tokens, detached signatures) **and TDX quote v5.** See
 [CHANGELOG `[3.14.3]`](CHANGELOG.md).
+**v3.14.4 — P-384 signature verify 2.2× faster** (13.39 → 6.01 ms), with no
+change in any answer. See [CHANGELOG `[3.14.4]`](CHANGELOG.md).
 
 See [`docs/development/roadmap.md`](docs/development/roadmap.md) for the full
 forward-looking work + backlog, and [`CHANGELOG.md`](CHANGELOG.md) for

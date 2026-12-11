@@ -296,6 +296,12 @@ their specs inline; this file is the cross-module overview.
 - `u384_mul_full`'s limb products come from `src/mul64.cyr` since
   3.12.2 (see the RSA section), which retired the module-local
   `_p384_mul64`.
+- **Explicit-Formulas Database** (Bernstein, Lange) — Jacobian coordinates with a = -3: dbl-2001-b,
+  madd-2007-bl and add-2007-bl, for verify on both curves (`_evm_*`, `_p384v_add`).
+  - https://www.hyperelliptic.org/EFD/g1p/auto-shortw-jacobian-3.html
+- **Hankerson, Menezes, Vanstone — "Guide to Elliptic Curve Cryptography"** (2004), Algorithms 3.35 and
+  3.36: the width-w signed digits of a scalar and the multiplication that uses them (`_p384v_naf`,
+  `_p384v_var`; w = 5).
 
 ### ECDSA P-256 / P-384 deterministic signing — `src/ecdsa_sign.cyr`
 

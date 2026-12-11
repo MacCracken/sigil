@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.4] - 2026-12-10
+
+P-384 signature checks take less than half the time. No answer changes; pin unchanged (6.7.18).
+
+### Performance
+
+- **`ecdsa_p384_verify` 13.39 → 6.01 ms (2.23×)** (x86_64, best of three rounds against 3.14.3 on one core, the order
+  alternated; two earlier comparisons gave 2.26× and 2.18×; `benches/history.csv`). It covers every P-384
+  signature sigil checks: X.509 chains, TLS CertificateVerify, SEV-SNP reports, CMS.
+  - The point arithmetic runs in Montgomery form on the engine's field operations, through the formulas P-256's
+    verify got at 3.14.1. `u2·Q` uses signed digits over a table of eight points, and `r` is checked without
+    making the result affine, so one inversion is left (`s^-1 mod n`).
+  - The first verify in a process, which builds the comb table, went from 62 to 44 ms. The table is 144 KB
+    (was 216 KB).
+  - The first verify needs 27 KB of stack while it builds that table (was 7 KB); every later one needs 5 KB.
+  - P-256's code is unchanged. The other 50 rows of the benchmark suite run code this release does not touch; between
+    the three comparisons they moved together by up to about 5% in both directions, which is the host.
+
+### Changed
+
+- `p384_scalarmul_base` and `p384_scalarmul_var` return the same point with a different Z (both are Jacobian).
+  `p384_scalarmul_var` can now return -1, with the point at infinity, when the engine's one-time allocation is
+  refused.
+
+### Tests
+
+- `p384_verify_fast.tcyr` holds the new path to the old one, which stays in the file as the reference: all 1,440
+  comb entries, the point addition's special cases, the digits, and both scalar multiplications.
+  - 113 outside vectors, each agreed by a separate Python implementation, OpenSSL 4.1.1 and 3.14.3. They reach
+    what random signing never does: an x between n and p, the two values of `r` that a check without an
+    inversion could wrongly accept, and keys off the curve that only the curve check stops. They run again
+    without the comb table, and from eight threads at once.
+  - Beyond the suite, 3,000 random signatures, half of them damaged: OpenSSL, 3.14.3 and this version agree on
+    every one.
+
 ## [3.14.3] - 2026-12-10
 
 Two things consumers asked for: CMS signature verification (libro's timestamps) and TDX quote v5. No existing

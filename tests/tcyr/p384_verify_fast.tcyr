@@ -1,0 +1,644 @@
+# p384_verify_fast.tcyr — the fast P-384 verify gives the answers it gave before, edges included.
+#
+# 3.14.4 moved verify's point arithmetic to Montgomery form on the engine's field operations
+# (_p384v_* in src/ecdsa_p384.cyr, over the _evm_* formulas it shares with P-256): signed digits
+# over a Jacobian table for u2·Q, an affine comb for u1·G, and a check of r against X / Z^2
+# with no inversion. None of it may change a verdict.
+#
+# Two kinds of evidence:
+#   - against the ordinary-form reference in the same file, which shares no arithmetic with the
+#     fast path (fp_p384_* Solinas reduction, pt384_add / pt384_double, the pt384_scalarmul
+#     ladder): every comb entry, the point addition's special cases, the digit recoding, and both
+#     scalar muls, with the scalars that make a partial sum meet a table entry or cancel it;
+#   - against outside verdicts: 113 vectors made with a from-scratch Python implementation and
+#     checked one by one with OpenSSL 4.1.1, the two agreeing on every verdict. Beyond ordinary
+#     signatures and single-bit damage they fix R directly (Q = r^-1·(s·R - e·G)) or choose
+#     u1, u2 and the private key, which reaches what random signing never does: x(R) between n
+#     and p, where r is x - n; and the two forgeries a check without an inversion could let
+#     through, r = x + p - n and r = x + 2^384 - n, where r + n is x again once it is
+#     reduced mod p or cut to 384 bits. The out-of-range r and s, and the keys off the curve or
+#     with a coordinate at or above p, are ones whose arithmetic does reach r: only the range and
+#     curve checks refuse them.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+
+# 48 pseudo-random bytes from a counter.
+fn _rnd48(out, ctr): i64 {
+    var c[8];
+    store64(&c, ctr);
+    sha384(&c, 8, out);
+    return 0;
+}
+
+# 1 if the ordinary-form Jacobian points a and b are the same point (fp_p384_* only).
+fn _same(a, b): i64 {
+    var ia = pt384_is_infinity(a);
+    var ib = pt384_is_infinity(b);
+    if (ia + ib == 2) { return 1; }
+    if (ia + ib == 1) { return 0; }
+    var za[48]; var zb[48]; var l[48]; var r[48];
+    fp_p384_sq(&za, a + 96);
+    fp_p384_sq(&zb, b + 96);
+    fp_p384_mul(&l, a, &zb);
+    fp_p384_mul(&r, b, &za);
+    if (u384_eq(&l, &r) == 0) { return 0; }
+    fp_p384_mul(&za, &za, a + 96);
+    fp_p384_mul(&zb, &zb, b + 96);
+    fp_p384_mul(&l, a + 48, &zb);
+    fp_p384_mul(&r, b + 48, &za);
+    return u384_eq(&l, &r);
+}
+
+# out = the ordinary-form Jacobian p in Montgomery form.
+fn _to_m(out, p): i64 {
+    _ect_to_mont(out, p, _ect_fp384);
+    _ect_to_mont(out + 48, p + 48, _ect_fp384);
+    _ect_to_mont(out + 96, p + 96, _ect_fp384);
+    return 0;
+}
+
+# out = -p (ordinary form).
+fn _neg(out, p): i64 {
+    pt384_copy(out, p);
+    fp_p384_neg(out + 48, p + 48);
+    return 0;
+}
+
+# 1 if _p384v_add gives p + q and p - q as pt384_add does, for ordinary-form p and q, with out
+# a separate buffer and with out == p.
+fn _add_ok(p, q): i64 {
+    var mp[144]; var mc[240]; var got[144]; var o[144]; var ref[144]; var nq[144];
+    _to_m(&mp, p);
+    _to_m(&mc, q);
+    _p384v_cache(&mc);
+    _neg(&nq, q);
+    var neg = 0;
+    while (neg < 2) {
+        if (neg == 0) { pt384_add(&ref, p, q); } else { pt384_add(&ref, p, &nq); }
+        _p384v_add(&got, &mp, &mc, neg);
+        _evm_to_ordinary(&o, &got, _ect_fp384);
+        if (_same(&o, &ref) == 0) { return 0; }
+        memcpy(&got, &mp, 144);
+        _p384v_add(&got, &got, &mc, neg);
+        _evm_to_ordinary(&o, &got, _ect_fp384);
+        if (_same(&o, &ref) == 0) { return 0; }
+        neg = neg + 1;
+    }
+    return 1;
+}
+
+# 1 if _p384v_naf's digits are well formed and sum to k: each zero or odd in -15 .. 15, non-zero
+# ones five or more places apart, none at or past the returned length, the top one positive.
+fn _naf_ok(k48): i64 {
+    var k[56];                                            # ones right after the scalar's 48 bytes,
+    memset(&k, 0xFF, 56);                                 # so a read past them shows in a digit
+    memcpy(&k, k48, 48);
+    var naf[392];
+    memset(&naf, 0x5A, 392);
+    var top = _p384v_naf(&naf, &k);
+    if (load8(&naf + 385) != 0x5A) { return 0; }         # wrote past its 385 bytes
+    if (top > 385) { return 0; }
+    var acc[56];                                          # seven limbs, two's complement
+    memset(&acc, 0, 56);
+    var last = 1000;
+    var i = 384;
+    while (i >= 0) {
+        var d = load8(&naf + i) & 0xFF;
+        if (d > 127) { d = d - 256; }
+        if (i >= top && d != 0) { return 0; }
+        if (i == top - 1 && d <= 0) { return 0; }
+        if (d != 0) {
+            if ((d & 1) == 0 || d > 15 || d < 0 - 15) { return 0; }
+            if (last - i < 5) { return 0; }
+            last = i;
+        }
+        var c = 0;                                        # acc = 2·acc
+        var j = 0;
+        while (j < 7) {
+            var x = load64(&acc + j * 8);
+            store64(&acc + j * 8, (x << 1) | c);
+            c = (x >> 63) & 1;
+            j = j + 1;
+        }
+        var ext = 0;                                      # acc += d, sign-extended
+        if (d < 0) { ext = 0 - 1; }
+        c = 0;
+        j = 0;
+        while (j < 7) {
+            var x = load64(&acc + j * 8);
+            var y = ext;
+            if (j == 0) { y = d; }
+            var t = x + y + c;
+            c = (((x & y) | ((x | y) & (t ^ (0 - 1)))) >> 63) & 1;
+            store64(&acc + j * 8, t);
+            j = j + 1;
+        }
+        i = i - 1;
+    }
+    if (load64(&acc + 48) != 0) { return 0; }
+    return u384_eq(&acc, &k);
+}
+
+# k = scalar number `i` (0 .. NEDGE - 1) of the edge list.
+var NEDGE = 78;
+fn _edge(k, i): i64 {
+    memset(k, 0, 48);
+    if (i < 36) { store64(k, i); return 0; }                                # 0 .. 35
+    if (i < 66) {                                                           # n - 15 .. n + 14
+        var t[48];
+        memset(&t, 0, 48);
+        if (i < 51) { store64(&t, 51 - i); u384_sub(k, _p384_n, &t); }
+        else { store64(&t, i - 51); u384_add(k, _p384_n, &t); }
+        return 0;
+    }
+    if (i == 66) { memset(k, 0xFF, 48); return 0; }                         # 2^384 - 1
+    if (i == 67) { store8(k + 47, 0x80); return 0; }                        # 2^383
+    if (i == 68) { memset(k, 0x55, 48); return 0; }
+    if (i == 69) { memset(k, 0xAA, 48); return 0; }
+    if (i == 70) { memset(k, 0xFF, 48); store8(k, 0xF0); return 0; }
+    if (i == 71) { memset(k + 40, 0xFF, 8); return 0; }                     # the top limb alone
+    if (i == 72) { memset(k, 0x21, 48); return 0; }                         # one bit in five-ish
+    if (i == 73) { memset(k, 0x11, 48); return 0; }                         # every comb digit 1
+    if (i == 74) { var j = 0; while (j < 6) { store8(k + j * 8 + 7, 0xF8); j = j + 1; } return 0; }  # windows over limb edges
+    if (i == 75) { var j = 1; while (j < 6) { store64(k + j * 8, 0x1F); j = j + 1; } return 0; }
+    if (i == 76) { store8(k + 47, 0x78); return 0; }                        # a short top window
+    store8(k + 47, 0xF8);
+    return 0;
+}
+
+var v_bad = 0;
+var v_ok = 0;
+var v_no = 0;
+
+var NVEC = 113;
+var v_n = 0;
+var v_pk = 0; var v_dg = 0; var v_dl = 0; var v_sig = 0; var v_want = 0;    # the vectors, decoded
+
+# One outside vector: the verdict of the digest-taking verify must be `want`. Kept for _worker.
+fn _v(pkh, dgh, dl, sigh, want, name): i64 {
+    var pk = hex_decode(pkh, 192);
+    var dg = hex_decode(dgh, dl * 2);
+    var sig = hex_decode(sigh, 192);
+    var got = _ecdsa_p384_verify_digest(pk, dg, dl, sig);
+    if (got != want) {
+        v_bad = v_bad + 1;
+        assert_eq(got, want, name);
+    }
+    if (want == 1) { v_ok = v_ok + 1; } else { v_no = v_no + 1; }
+    if (v_n < NVEC) {
+        store64(v_pk + v_n * 8, pk); store64(v_dg + v_n * 8, dg); store64(v_dl + v_n * 8, dl);
+        store64(v_sig + v_n * 8, sig); store64(v_want + v_n * 8, want);
+    }
+    v_n = v_n + 1;
+    return 0;
+}
+
+# One thread: every vector, starting at its own, so that at any moment the threads are on
+# different keys and signatures. arg -> {first vector, wrong verdicts (out)}.
+fn _worker(arg): i64 {
+    var first = load64(arg);
+    var bad = 0;
+    var i = 0;
+    while (i < NVEC) {
+        var o = ((first + i) % NVEC) * 8;
+        var got = _ecdsa_p384_verify_digest(load64(v_pk + o), load64(v_dg + o), load64(v_dl + o), load64(v_sig + o));
+        if (got != load64(v_want + o)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    store64(arg + 8, bad);
+    return 0;
+}
+
+# Every vector, in order.
+fn _vectors(): i64 {
+    v_bad = 0; v_ok = 0; v_no = 0; v_n = 0;
+    _v("c6f3e59f2c8549973e3c07f14d34dd0e6032b9ed39e9b2371d4eb174567bb4dd64b2e693a59896ad37a76f2b7aa0b488ff573bfe9cb6e78d737eefefc441db0fdbd0e7520835cf07e634359b09029db47a6a37009fc1334d65c284893b8d8134", "1a8a2f0ea14d939e5cb7eeb1662c4c0a812e65e2", 20,
+      "08753c03e398e3065582ec2dae0edd8c034bbce91f0cac47abeadf365f6e07a18faf1bf40c52db3f1e27c2f4ab10245d203d6213a7bd4ad86f52219f963cb7269fb7c1df71531b71da9fdbbf8a3af07432a50ac37f462ca2ce9ca17a3e7f76a0", 1, "20-byte digest");
+    _v("c6f3e59f2c8549973e3c07f14d34dd0e6032b9ed39e9b2371d4eb174567bb4dd64b2e693a59896ad37a76f2b7aa0b488ff573bfe9cb6e78d737eefefc441db0fdbd0e7520835cf07e634359b09029db47a6a37009fc1334d65c284893b8d8134", "1a8a2f0ea14d939e5cb7eeb1662c4c0a812e65e2", 20,
+      "08753c03e398e3065582ec2dae0edd8c034bbce91f0cac47abeadf365f6e07a18faf1bf40c52db3f1e27c2f4ab10245ddfc29dec5842b52790adde6069c348d960483e208eace48decc371c269fc3d6b257502eec96a7ad81e4f77f08e45b2d3", 1, "20-byte digest, (r, n - s)");
+    _v("c6f3e59f2c8549973e3c07f14d34dd0e6032b9ed39e9b2371d4eb174567bb4dd64b2e693a59896ad37a76f2b7aa0b488ff573bfe9cb6e78d737eefefc441db0fdbd0e7520835cf07e634359b09029db47a6a37009fc1334d65c284893b8d8134", "9a8a2f0ea14d939e5cb7eeb1662c4c0a812e65e2", 20,
+      "08753c03e398e3065582ec2dae0edd8c034bbce91f0cac47abeadf365f6e07a18faf1bf40c52db3f1e27c2f4ab10245d203d6213a7bd4ad86f52219f963cb7269fb7c1df71531b71da9fdbbf8a3af07432a50ac37f462ca2ce9ca17a3e7f76a0", 0, "20-byte digest, top digest bit flipped");
+    _v("d86bede8f53ab5c0d203095ad459a657c3353db4315166fe010d7239170c1f5fdbfc93f7cf24e3367eb42466efa991dca8a3f83cc38d22801b103de0d422cebe7ef02a5768933f5381e0a0be2192026db197ff6cecb2df8795be53b872611eb4", "1a32f6f60d2bca023afccdf90ab5aa1f370c03ea399cb151422de2ce", 28,
+      "2a577a08a4ab64b32535bc411d4d13d31a4e5702ad707dacde1cd93693c20ce2377b147076d7c934faa86ef802413945ae7464ec8d7ee46243474d272ba4ee0a0a062b000fd626fac48cceaee772301791a63cf5b8429b2abf106e14437039ee", 1, "28-byte digest");
+    _v("d86bede8f53ab5c0d203095ad459a657c3353db4315166fe010d7239170c1f5fdbfc93f7cf24e3367eb42466efa991dca8a3f83cc38d22801b103de0d422cebe7ef02a5768933f5381e0a0be2192026db197ff6cecb2df8795be53b872611eb4", "1a32f6f60d2bca023afccdf90ab5aa1f370c03ea399cb151422de2ce", 28,
+      "2a577a08a4ab64b32535bc411d4d13d31a4e5702ad707dacde1cd93693c20ce2377b147076d7c934faa86ef802413945518b9b1372811b9dbcb8b2d8d45b11f5f5f9d4fff029d90502d67ed30cc4fdc7c673d0bc906e0c502ddbab568954ef85", 1, "28-byte digest, (r, n - s)");
+    _v("d86bede8f53ab5c0d203095ad459a657c3353db4315166fe010d7239170c1f5fdbfc93f7cf24e3367eb42466efa991dca8a3f83cc38d22801b103de0d422cebe7ef02a5768933f5381e0a0be2192026db197ff6cecb2df8795be53b872611eb4", "9a32f6f60d2bca023afccdf90ab5aa1f370c03ea399cb151422de2ce", 28,
+      "2a577a08a4ab64b32535bc411d4d13d31a4e5702ad707dacde1cd93693c20ce2377b147076d7c934faa86ef802413945ae7464ec8d7ee46243474d272ba4ee0a0a062b000fd626fac48cceaee772301791a63cf5b8429b2abf106e14437039ee", 0, "28-byte digest, top digest bit flipped");
+    _v("1bed2bed4b483c369888231bd4ce9cf3b5eed8bb36a907dfc19cde8d52d86cdd040f3c8f95490d8fc6a347db68847b1ca6dccc4b573b389ff3cadc81d31c2cb770a8ad6e9b21890ccf38fcac57b1d69fa6adb4ee5447f48353b3da8771ce37a3", "947032c34ea4ef436e45ddb502e4e2a6ba63ac4417255dac85f1411a6ed0f423", 32,
+      "db21d303f07c32a5d362ec3759716d60c861826c17403ac4c7af31a4efcf47a023127f561fbeadf9fc40631dfaf7c10f2e24bbffbd9cf7f02cb6272cf6a24a9904e2f946e35d3bc004ed9c92f356ea5a16a8f6bb3abd22b0680bebedb12fe040", 1, "32-byte digest");
+    _v("1bed2bed4b483c369888231bd4ce9cf3b5eed8bb36a907dfc19cde8d52d86cdd040f3c8f95490d8fc6a347db68847b1ca6dccc4b573b389ff3cadc81d31c2cb770a8ad6e9b21890ccf38fcac57b1d69fa6adb4ee5447f48353b3da8771ce37a3", "947032c34ea4ef436e45ddb502e4e2a6ba63ac4417255dac85f1411a6ed0f423", 32,
+      "db21d303f07c32a5d362ec3759716d60c861826c17403ac4c7af31a4efcf47a023127f561fbeadf9fc40631dfaf7c10fd1db44004263080fd349d8d3095db566fb1d06b91ca2c43fc275b0ef00e04385417116f70df384ca84e02d7d1b954933", 1, "32-byte digest, (r, n - s)");
+    _v("1bed2bed4b483c369888231bd4ce9cf3b5eed8bb36a907dfc19cde8d52d86cdd040f3c8f95490d8fc6a347db68847b1ca6dccc4b573b389ff3cadc81d31c2cb770a8ad6e9b21890ccf38fcac57b1d69fa6adb4ee5447f48353b3da8771ce37a3", "147032c34ea4ef436e45ddb502e4e2a6ba63ac4417255dac85f1411a6ed0f423", 32,
+      "db21d303f07c32a5d362ec3759716d60c861826c17403ac4c7af31a4efcf47a023127f561fbeadf9fc40631dfaf7c10f2e24bbffbd9cf7f02cb6272cf6a24a9904e2f946e35d3bc004ed9c92f356ea5a16a8f6bb3abd22b0680bebedb12fe040", 0, "32-byte digest, top digest bit flipped");
+    _v("70c221d3ed48d702aeb297a1a64ca94f05e3a926e4a9a864c0503a0bd8244818f857bf9145142fb952a77b04dc2e6f5fe321cf5f689f0362bf309bddd30aaaed8b9089998a93f5fd4b0eaf00de36ec01985f4d468c9d37cc77d061be78f7775b", "71199f01da808ca300b86cbff5593a5254e1012606c5a81abb5e7a2d5efa683f1a762a79236fe6058e3209137cfb6351", 48,
+      "4c5e57fb8b7aa7fe8c0c5e011fbdf9adef1f05be68dd4182da41be9237cae8ec0cf2e5dd92d80b9310f955d45d898e034338f58c79cf01b3cafde162c5fa4dbbde8e8b078f1843137f81fe34a4418f281361f7ceb45b6b9313dfa02aaddd5ddd", 1, "48-byte digest");
+    _v("70c221d3ed48d702aeb297a1a64ca94f05e3a926e4a9a864c0503a0bd8244818f857bf9145142fb952a77b04dc2e6f5fe321cf5f689f0362bf309bddd30aaaed8b9089998a93f5fd4b0eaf00de36ec01985f4d468c9d37cc77d061be78f7775b", "71199f01da808ca300b86cbff5593a5254e1012606c5a81abb5e7a2d5efa683f1a762a79236fe6058e3209137cfb6351", 48,
+      "4c5e57fb8b7aa7fe8c0c5e011fbdf9adef1f05be68dd4182da41be9237cae8ec0cf2e5dd92d80b9310f955d45d898e03bcc70a738630fe4c35021e9d3a05b244217174f870e7bcec47e14f4d4ff59eb744b815e394553be7d90c79401ee7cb96", 1, "48-byte digest, (r, n - s)");
+    _v("70c221d3ed48d702aeb297a1a64ca94f05e3a926e4a9a864c0503a0bd8244818f857bf9145142fb952a77b04dc2e6f5fe321cf5f689f0362bf309bddd30aaaed8b9089998a93f5fd4b0eaf00de36ec01985f4d468c9d37cc77d061be78f7775b", "f1199f01da808ca300b86cbff5593a5254e1012606c5a81abb5e7a2d5efa683f1a762a79236fe6058e3209137cfb6351", 48,
+      "4c5e57fb8b7aa7fe8c0c5e011fbdf9adef1f05be68dd4182da41be9237cae8ec0cf2e5dd92d80b9310f955d45d898e034338f58c79cf01b3cafde162c5fa4dbbde8e8b078f1843137f81fe34a4418f281361f7ceb45b6b9313dfa02aaddd5ddd", 0, "48-byte digest, top digest bit flipped");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d14ef0ad3b53ec71e4f1e26f08d484e554", 64,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 1, "64-byte digest");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d14ef0ad3b53ec71e4f1e26f08d484e554", 64,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a801024f39cfcb4b20aea2a784238377743d69bb764f38c27a3fa698bbea2966143d546e20a0b0099c53999c49a0823e610", 1, "64-byte digest, (r, n - s)");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "15ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d14ef0ad3b53ec71e4f1e26f08d484e554", 64,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "64-byte digest, top digest bit flipped");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d14ff0ad3b53ec71e4f1e26f08d484e554", 64,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 1, "64-byte digest, a bit past the 48 used");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d04ef0ad3b53ec71e4f1e26f08d484e554", 64,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "64-byte digest, the last bit used");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 1, "the base signature");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f9168d55d25a7327e5f402a57d3477a5aa87c8781c733b10b1db01eae607a87b8226cf99dabd2e3cbc7e3e3913b6bf2e4a746", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "key negated");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a81efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "r + 1");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14364", 0, "s + 1");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80", 0, "r and s swapped");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "r = 0");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 0, "s = 0");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "r = n");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", 0, "s = n");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52974efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "r = n + 1");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52974", 0, "s = n + 1");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffffefdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "r = p");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", 0, "s = p");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffefdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "r = 2^384 - 1");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 0, "s = 2^384 - 1");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f91682aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b8", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "key off the curve");
+    _v("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "key (0, 0)");
+    _v("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff2aa2da58cd81a0bfd5a82cb885a55783787e38cc4ef4e24fe1519f857847dd920662542c1c34381c1c6ec4950d1b58b9", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "key x = p");
+    _v("4bbb1a3d36aaa7d8b48f6a6e7c5eb4cba40c713015b386b36e8827ca719f874f50eb069db4c77e9ab45985bf782f9168ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "95ad843cb7aef11c4b5a89f85b7b34bd9e0adc788e592bbabadbdc49bdaa9f01b239490dbbf189d9f1c83ba4ac20c5d1", 48,
+      "ec2e1a6f0af561f1b18bffa91771f8f8937937217515a8f59ecb0884943c094449389b70a4b5878aae7feffd34d70a80efdb0c63034b4df515d587bdc7c888bc2964489b0c73d85bccf9c1c351a0cc9b82d32ba83db00db5b35254d0c4a14363", 0, "key y = 2^384 - 1");
+    _v("11f853efabb4051d7d3ae016cf3634c083f3d00228710487b991ba04b0956bb01b2fc05bcfa8a23395f876232314fa9ed9a6d7f41f3f7bd9a307a244f5cc707af63e2080220a9b8d9d39badeb3a0893a7785920b5060f20971602fec9bf2e307", "f73f44841bebf421d907fb09e60ef73adb34f0361197399ccc2acd1ae2c494c61de820cf5f2a872c4a5b84a3c910b0dd", 48,
+      "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020e9cd4d216889bb977061f4d0613f8c289cc4c7ea193c5d1e259f45485612cad0c42bbcafeadd6a51562976547e4c8de", 1, "x = n + 2, r = 2");
+    _v("11f853efabb4051d7d3ae016cf3634c083f3d00228710487b991ba04b0956bb01b2fc05bcfa8a23395f876232314fa9ed9a6d7f41f3f7bd9a307a244f5cc707af63e2080220a9b8d9d39badeb3a0893a7785920b5060f20971602fec9bf2e307", "f73f44841bebf421d907fb09e60ef73adb34f0361197399ccc2acd1ae2c494c61de820cf5f2a872c4a5b84a3c910b0dd", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc529750e9cd4d216889bb977061f4d0613f8c289cc4c7ea193c5d1e259f45485612cad0c42bbcafeadd6a51562976547e4c8de", 0, "x = n + 2, r given as x itself");
+    _v("ed8002cf0c95e8d122889e1692be86749272ff6e73db5d60e42c1a2a806fb07c2acce00511538069cefa32ac89e78a09102cecab813387f00642db88a775da3f87f823392467d05037cd73e335bf45a8ba4d7de3b4c8a6d57974882e84dbe16b", "a5c6eff56ea70740ec3903649e54d9629016cccf65122ff7d06ccf188169fca893e1b702d006fe0ec7744daefc7f5e38", 48,
+      "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000035e1d45a9e54331aa403905c022f8646966dfdefe3d9be3443d4966c4fb84e1a572365482aa113941c95bee65670a1412", 0, "x = n + 2, r = 3");
+    _v("9d03523ecbbf5af6cd985e959db3cee659644c645a94af194e30656a072fa2a791d76843827c371f0180555945a83c57efcb62d85af7573ae4d10353145616a6df47c9f5e0621763367ef0f50541ff3ab1ca5a0f53dfc44bf1cdacddd31718ee", "c6e4b94494b5951c44e1f81c03cfb0d674e04fc915d0858e81ed2416d38588c5cf83a428c4975b208af2e00064a8057c", 48,
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003a5219817a72ddb0e995f36cd659af2f2615d4bfc07e08b9cc136e4e59746344f7d41fc38f37df4cbb3f54a2f0c4f3e53", 1, "x = n + 3, r = 3");
+    _v("9d03523ecbbf5af6cd985e959db3cee659644c645a94af194e30656a072fa2a791d76843827c371f0180555945a83c57efcb62d85af7573ae4d10353145616a6df47c9f5e0621763367ef0f50541ff3ab1ca5a0f53dfc44bf1cdacddd31718ee", "c6e4b94494b5951c44e1f81c03cfb0d674e04fc915d0858e81ed2416d38588c5cf83a428c4975b208af2e00064a8057c", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52976a5219817a72ddb0e995f36cd659af2f2615d4bfc07e08b9cc136e4e59746344f7d41fc38f37df4cbb3f54a2f0c4f3e53", 0, "x = n + 3, r given as x itself");
+    _v("97b3509822bbe1a17f6954b59a448ebec9a2152e15d656a44372ff46c1fb0324743eff83c86e6cf6c748978e98625d919ae1744044fdc0770d4ca01888771ba81bdc1c74a53a78df64ce12838c439caab63c8b95a711e43f1d32a680f48d4042", "d546e8606a93de61957443f2b87bc5222343184f9e7412d3534cf53bb2aa2cf4cb64907e953008d0349c79c77547756b", 48,
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004848f0d42a8922b522b7138f57f7c0c0f37bded2b51d660c9bc3ae034e786c058a9041620f966d0e7aedc45d4e333cf29", 0, "x = n + 3, r = 4");
+    _v("a233ea58bd887f8b0ce3fbddb41451f9ba46303c0f8af5ccfc7fbff05d34e0f8771a1294233ec1cba61a5f138492c29c24d4d1cb60319446c9a9501a709ea1fab7cdab3317818e2262f5075e3bb4d8842fa80e3ab26403e1d7852d6803ca28b6", "70a61a3f63368cc7f1ed5bd3bab8710f7d1a90a410b78f47337edb73e82d27c61d8af8add87ce9ff8d80552a8724c138", 48,
+      "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000041cef9ce6dcb534a40a47b559115940b3254e2f533ca44aae01aa91e678725a2a5e889ffdc2a002f011f636ff722fe34a", 1, "x = n + 4, r = 4");
+    _v("a233ea58bd887f8b0ce3fbddb41451f9ba46303c0f8af5ccfc7fbff05d34e0f8771a1294233ec1cba61a5f138492c29c24d4d1cb60319446c9a9501a709ea1fab7cdab3317818e2262f5075e3bb4d8842fa80e3ab26403e1d7852d6803ca28b6", "70a61a3f63368cc7f1ed5bd3bab8710f7d1a90a410b78f47337edb73e82d27c61d8af8add87ce9ff8d80552a8724c138", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc529771cef9ce6dcb534a40a47b559115940b3254e2f533ca44aae01aa91e678725a2a5e889ffdc2a002f011f636ff722fe34a", 0, "x = n + 4, r given as x itself");
+    _v("4b8744e34dcf8cd4589d0777ae04efe6c8dde0400e9e4b0c936086ea6f84c44dd7cf6b0f9704b80e5376731a3170fcb622274b25127db96c290be6ac6bbc989b5f65f71ecbb28571e464b4bfc9ed0049ef14d0569396fc284c6750509d5e501e", "f71e0378cb07dd79c268e9c158d25742f2b790b1eb1da96c5ced6b34219edf7103193e2ba8fadf37da4b497372ebd74e", 48,
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005306263104ae8e18836ef0558b53bdff34da87abe51ae2b9f1153621e0f59ab83cdcf8894a7e0cfc39347e13a1667acdc", 0, "x = n + 4, r = 5");
+    _v("539e09ce6f1ea0415611d44f88e99a005938f40989b8c570122be9bca84e3f8009ee23109e3450161905d5509bf2deb833b4843eb45e556e48f2b658907c11139da02b0443d2268f9a4e9dea02994e3245a9a87e7de0afb2a4d811d90fb2135e", "bd0b1fe79839f10ae8ea6fa4478b7648c9c3db7f02628ea5380b0cd3195e751733bb887511c95d4c1a2d053cbe9285d8", 48,
+      "000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68ba8e1a542b975b25724633b7af2185ed30eeb93b43855d2919855d00085d816b79ec46cd9bf87b873bef551b51e36a109", 1, "the largest x on the curve, r = x - n");
+    _v("627adda18f4852f87c5a6262d5f9b87646eb64983487d227c04552e7a11ea208df8e3a838ae1d9bf7a62649b7b05546b04b6dac3138b74973d7ec2cd0425a3748548b0a81ab7d9b42905326213ae1405751bd60e5e0763643c4523ff177d54e4", "81a68ee763ce2bd85f6439ea83a2b6ee8db7f3157d08bfea57806a12e474d28e68c238f3c1dd655a9178aa56644bc0a3", 48,
+      "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000024bb4ee16b28f9c4cc20f3bca16f56c90ec0e390c85791758489190d0155b469b43cf759d799056a4d3fecdafe0901140", 1, "x = r = 2");
+    _v("627adda18f4852f87c5a6262d5f9b87646eb64983487d227c04552e7a11ea208df8e3a838ae1d9bf7a62649b7b05546b04b6dac3138b74973d7ec2cd0425a3748548b0a81ab7d9b42905326213ae1405751bd60e5e0763643c4523ff177d54e4", "81a68ee763ce2bd85f6439ea83a2b6ee8db7f3157d08bfea57806a12e474d28e68c238f3c1dd655a9178aa56644bc0a3", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc529754bb4ee16b28f9c4cc20f3bca16f56c90ec0e390c85791758489190d0155b469b43cf759d799056a4d3fecdafe0901140", 0, "x = 2, r given as 2 + n");
+    _v("e82224346edc562feb1804ea7e9617e1ad9c7455fa4e064b4a600ccaad1019f7028748de324f6ac6c3f9d94cec33d2c7dcadc7e1ab9fd14d7888fb59b5bebaba74a94160efa0cc599e9f5e6a0da0921e446e9ea957a49eda97bd472f46f0cd53", "d09585f393e5578cf3c6f0c8a5131bfb6f7ba2f2b8d9462554e434b57091c8ae8abcc67aa2f09448cda77676ebe26ddf", 48,
+      "000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68ef7354e0ae210eccadb7711f0485a09ff68f7b65e7d563552109ab6166644ed7f314c665424801d90b9cd342d7b1af1d4", 0, "x = 2, r = x + p - n");
+    _v("e51beba24a109e1015eb899d5fb2126bd3dd32d7b9babe7893852f4f476e36a502e3213c9c881e9c22e3405a56cfbd65ad042e06d302aada9cbde73bc3f6da8ded0d28c18daeea08dd44874edaa9cb82361e3d918f9a6d6208357db5b0ee1e2a", "1b2cbb550935280738302b62d1366c0b0bdfd03a9add973a4b485ea5a1af3354295b4b09e2127d29e88975cde897913c", 48,
+      "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000035595dde2127c3bd1805ed21032206476fdd4333dda634b7c2e9f52e71345b11bc83e0a98187dbac7f02fa5392cf81f8e", 1, "x = r = 3");
+    _v("e51beba24a109e1015eb899d5fb2126bd3dd32d7b9babe7893852f4f476e36a502e3213c9c881e9c22e3405a56cfbd65ad042e06d302aada9cbde73bc3f6da8ded0d28c18daeea08dd44874edaa9cb82361e3d918f9a6d6208357db5b0ee1e2a", "1b2cbb550935280738302b62d1366c0b0bdfd03a9add973a4b485ea5a1af3354295b4b09e2127d29e88975cde897913c", 48,
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc529765595dde2127c3bd1805ed21032206476fdd4333dda634b7c2e9f52e71345b11bc83e0a98187dbac7f02fa5392cf81f8e", 0, "x = 3, r given as 3 + n");
+    _v("c7627e24266c573d158e4ed4543903e34ed656d13b110e07ee0ac0e8f1df7f57941b8e19b0a3ebe6cd98e2c4a0604df71b9f023356beb368f3f83d3c6ea271524bef7c73dbf86ec1b5048fd5da1ec0f89d4260e9454407e7631632a98193de92", "4a6ec78eeac697cf3a899fc7d38e62b9f8fac7ab7fe26b67d991bc7f8484b331320aad6580c21f87b890fb30b6f88eac", 48,
+      "000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68f4744049a95421b779c3ea319890147df8494d53bd3468347e36a0e67d771c2fdbaeb26299091ba92469a4705363e75ea", 0, "x = 3, r = x + p - n");
+    _v("523a17d4869ca41d5e9d9ee3b3f1510ce4806bc8364eaf9182e5c508c029b537c17c4eababfa00e1bf45af4a1af337a5214127d6f6a0b7577883b00fee8538f2790e3f46744285938917ad46dbfe442bba6ea2a7de5925b0f03340fd98a65db3", "4c3771f866e66c467e889b109c3008ae8008932e808ff85639f051ad686ab55d84783463f78ee52a795a406452e8b6d5", 48,
+      "20e2908f988c83f0ad007e0d1842b4d319085e6f89c34948f632f165f82ba9fa6bef245b7e161c1ab90e600b332cb54047cbbffab115b93a0f87b532e92acd83ec827629f4ba2ceffa53c3cda55e4d792115a2adc1c05ac1938b7d2ba14e56aa", 0, "r = x + 2^384 - n (r + n wraps onto x)");
+    _v("1e0406adae2364400a347ce67e94294a760234322cf061b6b7936dafcf213e3a52ea862e9313fd91ce2cbcc3371ea9733871d77e7cf750263a260fa9df1677528b4a80c7411b82b7006cf0e0fd1bb871e4f99594842dd2092474734ebd3157e1", "e1bab94e03e3fc05c47711a799709b9fe2b58c56096679e4b196488e106b3527cd36bd78f53df0dc1a2e6890d279ece9", 48,
+      "9b30a01e4ef967f01fa051ede77b780e7052f88158be078061b98d6d2337ccdfb7e43d559337e7bcd2bde581119173a1a66a88236b9918ce5862265f57772462b84bd600caa8ff27909bd0310ab871644ef37363f6fd32e428cb4c213daaa719", 0, "r = x + 2^384 - n (r + n wraps onto x)");
+    _v("7088d0012afc8f9aa8ae8291076297d2e7eba2793c4f40421350a4aebbe194d315e8d2bb94369af4f2b370ede82522cee3a1fc536321949d231de0c29285c42e179601a9a8e3a9f9a3f7dde0ef02eefff60f2bb4fd3fcc24cc2c8f26110f3562", "f7f5d59aad840093205771e240d82196864a803d43b47312f5babc0c3c66dd05fa40a8cce73d225b439a8767e329f821", 48,
+      "6b7ca5dafa80a7b238300c73cd5e62e148594531d0abf32ec39f54f2781dc6e0a4a8ae0d62a2f7b6fcb93a90ea6d2c59dc8142aa85fd5b5dc7600161b0717c5f935dcdb4b0f5d71c0917dc3ef74c0ebc19757f017cacfe5b597433ebc1aea0af", 0, "r = x + 2^384 - n (r + n wraps onto x)");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "b335544822455644bb38a8281e312e769066d7f01e8b4a94a75ba3b508f8201f8d9835a40fef0c29a9e2456f696b84cd81228c7c43345f362107a8d0654676b17c460a6e239a30f9d0aca9f465abc4d2e6a74a57d88678a4302570dbdab9edbc", 1, "u1 = 0");
+    _v("08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df618e80f1fa5b1b3cedb7bfe8dffd6dba74b275d875bc6cc43e904e505f256ab4255ffd43e94d39e22d61501e700a940e80", "077a41d4606ffa1464793c7e5fdc7d98cb9d3910202dcd06bea4f240d3566da6b408bbae5026580d02d7e5c70500c831", 48,
+      "077a41d4606ffa1464793c7e5fdc7d98cb9d3910202dcd06bea4f240d3566da6b408bbae5026580d02d7e5c70500c831077a41d4606ffa1464793c7e5fdc7d98cb9d3910202dcd06bea4f240d3566da6b408bbae5026580d02d7e5c70500c831", 1, "u1 = 1, u2 = 1, Q = 2G");
+    _v("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df61", 48,
+      "08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df6108d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df61", 1, "u1 = u2 = 1, Q = G (doubles)");
+    _v("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "80ba8aec77c3aa855b3289c2e673ecad65148793bdba1ad1c947a16e1c64d485aa579f5f5b506e9d24479b60b1170c60", 48,
+      "80ba8aec77c3aa855b3289c2e673ecad65148793bdba1ad1c947a16e1c64d485aa579f5f5b506e9d24479b60b1170c609d96e2f09a28fcdf9ae3a295a8cb9da163b7c1e9bbf476366b1f16c8a3edc65c80dfb0d097322f0dc9a2fb276bb02b59", 1, "u1 = u2 random, Q = G");
+    _v("11de24a2c251c777573cac5ea025e467f208e51dbff98fc54f6661cbe56583b037882f4a1ca297e60abcdbc3836d84bc8fa696c77440f92d0f5837e90a00e7c5284b447754d5dee88c986533b6901aeb3177686d0ae8fb33184414abe6c1713a", "7788d7f60ccae96d734e586321a23d9bd38cb12ed4aa8649ac0b6cfc943631858cda27ee2439cbe6b8ee9cba931f7c66", 48,
+      "2dba210e4d863e5dd6b431f835c444c8fa54c48cf585a1ee081f91a2141db69c5ee6baa05a4f63e8ecedcd4f9e4d8bcd2dba210e4d863e5dd6b431f835c444c8fa54c48cf585a1ee081f91a2141db69c5ee6baa05a4f63e8ecedcd4f9e4d8bcd", 1, "u2·Q = 5G, u1 = 5 + 48 (first comb add doubles)");
+    _v("11de24a2c251c777573cac5ea025e467f208e51dbff98fc54f6661cbe56583b037882f4a1ca297e60abcdbc3836d84bc705969388bbf06d2f0a7c816f5ff183ad7b4bb88ab2a211773679acc496fe513ce889791f51704cce7bbeb55193e8ec5", "c62800d4b9f4a5bf5fd6fb4e753f01e8cbdabfacfa009a01325ad924d65182daad87c8af9d15264532ef4a0eae2456cd", 48,
+      "eb967d99bfe2cdfec7d895a5b4edde398642eb77303050301fcabe3798c46ace66629c442ca537cc68701396222c0089eb967d99bfe2cdfec7d895a5b4edde398642eb77303050301fcabe3798c46ace66629c442ca537cc68701396222c0089", 1, "u2·Q = -5G, u1 = 5 + 48 (first comb add cancels)");
+    _v("9c3adb9111fe252ca5a2ff485cf5a64f4de52ef9689a5eb5aba8ddfa4745a605aa49a4148fbebc6780dddc249a26a33d83e8d95f813af4db50b9f80b22b4829a69dcb8452f0576634c69c4c0108a6a32dbae5b8175af7420344000dc47355061", "b7b858e6fd79b0f0bab35951c2ff63f87c3eaa59360ce44888925825ecc9d6f280f1c7921ab242a1d2737ac20d7c24a0", 48,
+      "bfd801ad6a376d9a472531fcb6656c267feddc9296c17366a3c96affbd00f0adc0d8f0dce3e120b9480baf95df631f31bfd801ad6a376d9a472531fcb6656c267feddc9296c17366a3c96affbd00f0adc0d8f0dce3e120b9480baf95df631f31", 1, "u2·Q = 43G, u1 = 5 + 48 (second comb add doubles)");
+    _v("a0e5cd10144167c592288353932cf40888e935bdd5f169ba8f41cbe07c3e20b6ff2ca2a90bdc08ac90903c9d776e9fa3edf21868e72eab0155abd0a3e1831b4129c6936bc5e9fdb118240f51e80802f4f362341462be685503a3aaa62161a781", "d98548a30902ccc9f91b56fe0fcc518cc7309fe3c1b4b39c457873261a54df96e35b1c8decf18ca74a1978a37c95a42d", 48,
+      "533b2e620c5a9b83c953d265b486d71ca8d503472a493891d7bc200669cdb1a216c2938454a40bda6fc967c799f68d7a533b2e620c5a9b83c953d265b486d71ca8d503472a493891d7bc200669cdb1a216c2938454a40bda6fc967c799f68d7a", 1, "u2·Q = -53G, u1 = 5 + 48 + 7·256 (cancels, then restarts)");
+    _v("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc4f93a", 48,
+      "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000303992492492492492492492492492492492492492492492492471ef9a011dd6635b0dc5beaf04f73b21abf4a0cf5070a315", 0, "u2·Q = -u1·G (R = O)");
+    _v("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7c9e821b569d9d390a26167406d6d23d6070be242d765eb831625ceec4a0f473ef59f4e30e2817e6285bce2846f15f1a0", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003039", 48,
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003039cf9fae5c921b3785546c9dd199071f4efbc55ede264db1d69c6616659dae8ec37237e522e39981bcc644b0a24c341e7e", 0, "u2·Q = -u1·G random (R = O)");
+    _v("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "2abc1aeea0ba7d6438a71c70866fa945c8f1624eba2c3233b6b605d0b8f181d3818b8daa44adbf07594bdd992d278f5e", 48,
+      "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7d543e5115f45829bc758e38f799056ba370e9db145d3cdcc10ad47b13b45ac0bd68e80080402e87393a03bd19f9d9a15", 1, "u1 = n - 1, u2 = 2, Q = G");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "d41490906d654b5de3ee36da44db5c76a9de7d461ff0398b2474076ed6ab999ba94ff91e6714ad73e916de2b96184b4d", 48,
+      "d41490906d654b5de3ee36da44db5c76a9de7d461ff0398b2474076ed6ab999ba94ff91e6714ad73e916de2b96184b4d2beb6f6f929ab4a21c11c925bb24a389562182b9e00fc674a2ef46131d8b9443aeca1493e19bfa0703d53b3f36acde26", 1, "u1 = n - 1, u2 = n - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ff48de2214bae9904a48867b33f62e1aa3da6fbeda567046e18545ff6f47f3afee3e6086665b69b29bfee82e49701db8", 48,
+      "b3de6bba1ced5c279348cb54411e4ad0ee9c4b3f32328933e196ae37772c630be65df93a87726108cb364b818652b0144c219445e312a3d86cb734abbee1b52f1163b4c0cdcd76cbe5cc9f4a7d0acad371bc1477c13e467221b5cde94672795f", 1, "u2 = n - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ed03bcdba1f5e2a49bdbab33c8dffd1d1c811b84642cacaf4e34303c62853e20d97e6a89932d9968ac49f975952a1850", 48,
+      "acbd77158804e7be75acda6776e5c2ff886c9b61d89f3e760c6d19aed7c6a5af579f826f14d4cc65999e5eb75d3b93c312fc43245e0a1d5b642454cc372002e2e37ee47b9bd35350792f1d4591b1efbe7e9ba328b5830e1240a21ff5379b1123", 1, "u1 = n - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "f9bbef8d5b8fe259005393b415a520e4fee5e24d96f0627fd56e0b4379167f93834ccfaf2d3e75ee8914476e572306f8", 48,
+      "13e7ab89e70bbd562ae47b27740bbb1abe4cc74dd885bb5a576d97971ba9653013b1831b51e3e8c50abfcd7c32e32f20f60c2a3b0c7a2154ea8dc26c45fa2272a0d99c5913bd22529bac81b666627b474e414c249fbeb318678c32acb35391e3", 1, "u2 = n - 2");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "f24088582e028d7878f484f011e820bcff46b6b49fa4a107f8c39fc65e46b4fdb8d1315974c8c57297b5d706d2d9a73f", 48,
+      "4e46881a427122f3eaf625367fe50f9d1ffb2a336ac40a08d61f0ff4b2c5bc6176bcb0f15388449da8973e48f9fae4e306dfbbd3e8feb943c385bd87f70befa1805ca4a5b02daf7be74fd6ddcaf83c70cfa46e2c69f3f1042a9b2131fcf5c11a", 1, "u1 = n - 2");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "842ec86b60a4d86ac7ed0d964fdfa0b7e2037a19430153b8e2f26814934c642353aeaeebe250449cd0d70ad3e3606c99", 48,
+      "1bb2ebdd56166d7ba2f9fd33f2a87fdcb64fc578e8c76384689b290c44ce003868a7544071a7030689863182451d3c0fb1bb2ebdd56166d7ba2f9fd33f2a87fdcb64fc578e8c76381f9df7da1c32cf8d131c5eae9913e354eb7ab49191196040", 1, "u2 = 16");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "24d45e884c96d5e389e331ff9cf774d3d1a9cf883f8be0b5ce6a34aafa3a3dafea1da1cfdc336948f5ec64713b90c45d", 48,
+      "f4625c5ff38e5b73ea92cd8d6fea4372793ebceb2364e7119d285e3bc9ba9026d4c0f96140e68e8df526bb1691666af9124d45e884c96d5e389e331ff9cf774d3d1a9cf883f8be0b595cd822cee716b8f4237af8224e410c3e2d87ddc0855edd", 1, "u1 = 16");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "af5e680cfbe2b55a08972cbf0bad144e43e9928d3e824d81105e63d7b7bef2db9d835e55dff3d1d6a8e50b963abe9503", 48,
+      "820d514092aad53c21a185ef3156e05730b5270bdc018fc629e2a972d6279f957a9a809614457cc226fd314547a64e9f6200c88b53ebee6cf2eb623b3f233a5f7b55f33ceed2ea56df6c9dcb359d55d0173f75cf48063363fb8f6638d4041341", 1, "u2 = 17");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "a4fe8207cb5a35977d5363a44701425c9f09a5e80c87dfca16096d1a61e9d4d7dbf53bf67b7cbce5701cd5232fed7499", 48,
+      "552e258795ba4f5be45e38d8662775db17b886f246db1fb768d23aca664da013276eca452b32b6141fbdd1174f3b97c345f0da78edd82145257d6036d70012f663b545fe97534966303609989993356e6cf6702963a95fb1f30c12849c698915", 1, "u1 = 17");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "24e56ff61fd410c112517fde6299b23cc0d21de1bc39811a587564b0932be93e4d90f9560720a1c839741561877e44e4", 48,
+      "430629a39f4e30c29e4609338325102684bde694a82f83f7ac9117bc4dcde7beaad1ae60f0dcbd447a3b2653c5d2e8e5d8df2aa22e6de08a6833cebf98e029cfb1b38b912eb735cdff60398395878087aa3da5c1f227ab58caa6e501700f430d", 1, "u2 = 31");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "8f3d3e30a368df3fd774fd140a6e031cb10d646a1796e2f76d854008741dc39bb8db51a69194c18f4f5be2fac1003749", 48,
+      "3654ce7670336a99ff29a302f7e15478c6363a485de51b17859c007805ce927eda2f3b0e8635aef0d9f1062197c5a16c9101f9bf81246a4c61c9f7a5cec9be092f006e981146ee8bfd43034789ab9b563646e91cd1b8410e3a299963b0535a94", 1, "u1 = 31");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "253886d655698651f6c04abc6390fc2e60a99fb0fb46e379eedf441abdd74de531dddb952843a126310dd06ba4c0b3ac", 48,
+      "351e1dddee5692b915b7e01fd40c92b3f8609c0aaec6f81b36a1be8d36bdbc526108e6ba385495ef9320c49136e83c9720a3d25c0efadda884897365d01f694b4596524de64417088e2ff7e57c5a03826ab5da1b40d2285bfa636de2cce8a203", 1, "u2 = 33");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "4aaca6cf612491ed3fa41b39decf74a0e40b8e579400519a752f7d55e43c63245dba6503e60b06e65b4ba91598b0931b", 48,
+      "d60bcc19da2a6fa057084a3f0c6185b712b1b435e39f26acc94633d566c3754fefe1eb21b7a2003dbd431b60b1472b02db799872e3e9d5e066c6e98d63d7bdb74cba88313307c4695765360c04acc513f0809a51923921b5195e036ac9a4e1cf", 1, "u1 = 33");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "a67a5de8460a90ca25f6418be3ae99afbfd001b87c611fd03570bfab98825b933ef98b3b6530fcc17d7493fdef16f2f8", 48,
+      "434ce0616727f2f532794fe208004a64c36b0d63400b1cf80683890bad4e18b1057cedb492e1259a78024793059376c271a243d60945e439c8724701ca2d96cd445c6f8e905fafc55c35543bcbfe87ab623683f6e2957a342de2ac11db8b2d37", 1, "u2 = 2^383");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "34cf3f3a774bd5b850da74e839c0dd8b8e99078bfc9b07f4fa85b2e5959b1797b5605db3edf91a08538a93b34e348094", 48,
+      "9c53514f207a1aa308dffe9c8d8d0b8b3cebc2a1493649a109968a68bdfd4673aeeb46b1a0b447c37808d3976f7d1c4ed34eaeab4ccb84f9eec96d1bc9b9bbcca9d2a8bf4dd3a10ef9a862510b98aba750a7665578fa5ed58ec54a4f6db0d26b", 1, "u1 = 2^383");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "7136ea69c1977676227bba6c3ee376714bfd7a9f71f149b62fbd473f4d3d6695c456a1cbd658cdf3d1fa754f37d2efa0", 48,
+      "d139087dfc5bad4db2afacbeb5add0fcc86a4a7cff4c836570d4eb20919efeb935c7e29c74cb66b95018dcd0ba31e592f18f28fabc89ee213eba6c1091336cb86580bb371b35b90697395dd77c8a1f6d07b33bca88e73a2ef13866fea267ffd9", 1, "u2 = 2^379 - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "3fd33ed83da6b43a6d9033c835d0503295421dd317a8a60bdd2ae4243a0d5e8bd32e455d280576329adb15f40f222c2b", 48,
+      "4a5bfdd400eae5e2435dad04455405e8c943b74796cd443ee69c80e3bb08c63ec0b8ed15bccc6bfd7729679ac10acc9ca1d61b1a73a2d9b17f65b5e640d71829a85275fb4a66b46bc48472de84644712c239e83f4b53d55751f1d1cc06d7d646", 1, "u1 = 2^379 - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "08bc49797fa8a20c183ed68d1a13161837485c54b14e894bd0bfc8f3fdcd069b59015b934d070b77bf5e37f5499138b8", 48,
+      "b603cd8bbfceb0f7f33614632708feb2f1ae2dbe34630cd18ad4ca386bbc3546d541866d9247fb36a06d037eaa8f75ce92aa65f85679ea49824b4db356fa80ee0a2a37551e9e354fee34de32cbcdad4355e31424269e6ee54a4ea59973059670", 1, "u2 = 0x5555...");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "6b288df1a8c070e6501a8fabd770020d2f5984b76913c77dbfbe28abc167f710b61d6c239bc6b41f13798575a5dc26b7", 48,
+      "cd295225079dd2c5e2096e02248bce00d7af9ca4c536b95198c474913bad13959f22677eec7fa664f4f94578abbef9e34ec30d0744bf332c57c94c168ecbc461da467f69d6f43159124185c64855dc5dde190a71d31b1b924b13fceea1ddfd7b", 1, "u1 = 0x5555...");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "a0d2c0a3c643a587a2d56ff3422c06c3a47c0f074167f3c6b42d59c1942e40e306614a82cc1c47e6b367235d85a29bed", 48,
+      "6e5811d1183c25ed4b41d1b992dbd6b609a7a628e4b82f76b4d8f7230ad150897b717adca75594b3645652271a25597cee1ebcb33f5fec2adcb3380bb2ebdc4a3b1ecf73f158a1365e61f920b535c3bff3d4166d9ed9db226a277e021ac52b6a", 1, "u2 = 0xaaaa...");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "8cde4cc9451de5ac189c67ad8488d0f17b26fe532a0c0ef41b7565df0a2d60b25cd3e4f3f74e08ffa6a8cc9e29c304f9", 48,
+      "89852fce9611ae4bb39616cf721c5e5e63d375b17cca3b2e40be559b6842c994e516b45562e05f6cd1d33dc3939e3cde30af7132ee78f2f8cbffbb3bdd0a03b0d104d785e497999d84beea16ed7d453c1ccf4dd1671ec6314a32f35b38fb045f", 1, "u1 = 0xaaaa...");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "60e6d0c5d0758d6f832d70c36726d239dea259bfc4a7b8f90a9f6d9216b653b236526212eb01b50cc294b1a6b91ecf2e", 48,
+      "ac89dd0dc835e9106ba8dbdc84e627c46fd314c01811c50167f0eaf3174bb0e3f0e9952cb4d51d1e1d78553605d3a3745ece29de78ce6816bd144de2a84e5f8cde18a563a88ca06184d8b0aec3177c57aee3f86883afdb2245f0f89399e3349e", 1, "u2 = 0x8421...");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "088de84c732802c241977a2924c735d28391e6df6d2db01f23d43945bd251658b10ff4809a3ff7c43a53859df35af357", 48,
+      "bbbcb30be2dde0151c7f3e67e7f0345ce57b69e8bcf09115c4d234b2eb570b179b0efb8dad0921b6fbefc71d06a2911d8f1d918ab725e827c6b70a7810171a5f15602941075690229a4e29109cd001a4a0aebe48014410e3742712c4c6ff19b6", 1, "u1 = 0x8421...");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "96b282a4c264848f1ac156ee9bbab6f57643ad86a01243a8918fa17f45f9a3ce0765df4d84f92321bd6296c51b44ef77", 48,
+      "8626aa010ff21411e230e86b4f1122a61f97171171ac22c61a7f1356c0f64caf6c663f39caf13d5987792be43bac3181b2cbbb5f25ec05b7170e1a7125db4aaa49f84d2eac91d88cf7e588ec6139d198d5d33b24292bc5ea7068f596ed5bc6e8", 1, "u2 = 0xfff...f0");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "48dd88407eb531858c7cc609bd615febd9d87a210f56b2076708d0f8982a049a08a3008d846a6b13dca37ecd7ead1e95", 48,
+      "6c023b639e7159a4c001a55f7386c0c418443c8a4d223782ffe4868b4aa8813585382e7260fcbb4067d44265c415d4834459e8d0d2224f7313e43c5f25f91b467ecdf105b9391ff9009b0a36e3ce5351f79067f61519c05271f31555add5fea4", 1, "u1 = 0xfff...f0");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ee9400b41715cd6c3e49cdd13061d439f12d59243d0446ae63e7f31e69c119ba7b5eab74c09b9686dd581d6f475f1ea4", 48,
+      "63f9090f67b977d26a85092a7593969e1564e33f3a245e4145e36ee01eed4579067c30c6becb491bb5735d8916c5e638a85a30e73d9cbf243abbb5a9bfb0419f527df6b8dbdf3ce38b0bced3617c709ea3bc822ae1253905c7bc4b3dd75d15b9", 1, "u2 = limb edges");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "134c5c52fa6b6487a632a01f4a4cc836cee3894d2cbd745ba22fd4e859026832928e3c7bf5b5c0e59f33ec0fe54af072", 48,
+      "aebf9a5c462bf8cbfeb7eafff31c6eba6f018a10e3118f0d60c93a68cbce716e0a092d4ecec9b0a3d7f9ec928ebe2f66f1079827d732b721f009b87626ded27af3376913c45068a9d0d41336f325226be4672ef643b45f34d7b6bb34f37695f5", 1, "u1 = limb edges");
+    _v("07fca17d3720b3f2ee7764e084dfa4f6d2bbc68dfef6d2c12e7d99de9f7d8121278b5c6dca5246a616a282c655ecbc1b08c518a288cb4f0b73e96aa2838dc324eb6288135582d4a26aa263fb6a30963d4cc7996f3fafc4b89783b554a6aefada", "a8bc3c6d9b587d5e3f86fec9249265b8c8fe7d2fa6d4bbbbe0c3255c57d764de118932facbcc87edb39e04c7255dbdb2", 48,
+      "ca8fea0b75b49e8508c261de2a45f8288370248eaf3e87c00fcd185090afc732b93c86827ff84e8b1b90a310f16385a8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005", 1, "s = 5");
+    _v("07fca17d3720b3f2ee7764e084dfa4f6d2bbc68dfef6d2c12e7d99de9f7d8121278b5c6dca5246a616a282c655ecbc1b08c518a288cb4f0b73e96aa2838dc324eb6288135582d4a26aa263fb6a30963d4cc7996f3fafc4b89783b554a6aefada", "a8bc3c6d9b587d5e3f86fec9249265b8c8fe7d2fa6d4bbbbe0c3255c57d764de118932facbcc87edb39e04c7255dbdb2", 48,
+      "ca8fea0b75b49e8508c261de2a45f8288370248eaf3e87c00fcd185090afc732b93c86827ff84e8b1b90a310f16385a8ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52978", 0, "s = 5 given as 5 + n");
+    _v("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005", 0, "key off the curve, e = 0, r = x(u2·Q)");
+    _v("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "e0a72f05397829cbc14e5e0a72f05397829cbc14e5e0a72f05397829cbc14e5d29cbc14d7d6343eb1a1f58d1db6db6ebf05397829cbc14e5e0a72f05397829cbc14e5e0a72f05397664e62d5dffc3e1e40f2e77fe309f5b30385b91e5419702f", 0, "key off the curve, e = 0, r = x(u2·Q)");
+    _v("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "77b55302fb2c63a0c5c0b64521a97592d50f8fa368f65e79c1a271943f878e31da1ca8e7cc86dc314cd9c97cbec9c503fccd90f9f0cbb2b967fcb5a76aa49bc7750fbc3c2d68e92c4ddfb36e1ef928503df225dc84497be6046d34af0c814c80", 0, "key off the curve, e = 0, r = x(u2·Q)");
+    _v("80a79da6863588cb3820800b20c8b58df2a3d78698a40d1cc959b8c66eaa96a74cecfec5c3a2039e035bc51d4be2e7a30476a731d701fc08f3929106003d80c657196c6494509683f3af4e4bb8681195d42c7a3268390525d6850564b5200f7f", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "80a79da6863588cb3820800b20c8b58df2a3d78698a40d1cc959b8c66eaa96a74cecfec5c3a2039e035bc51d4be2e7a380a79da6863588cb3820800b20c8b58df2a3d78698a40d1cc959b8c66eaa96a74cecfec5c3a2039e035bc51d4be2e7a3", 0, "key off the curve, e = 0, r = x(u2·Q)");
+    _v("80a79da6863588cb3820800b20c8b58df2a3d78698a40d1cc959b8c66eaa96a74cecfec5c3a2039e035bc51d4be2e7a30476a731d701fc08f3929106003d80c657196c6494509683f3af4e4bb8681195d42c7a3268390525d6850564b5200f7f", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "1a58a21816f09fa40f5af8de47953c7e3bcac7379b5cc93d080dccfc9c988abff0cb9e32f73b057259a2b53e179cb66d8d2c510c0b784fd207ad7c6f23ca9e3f1de5639bcdae649e67b88d3f4867dc4fa472d5f29ff5d676a34767547230eff0", 0, "key off the curve, e = 0, r = x(u2·Q)");
+    _v("80a79da6863588cb3820800b20c8b58df2a3d78698a40d1cc959b8c66eaa96a74cecfec5c3a2039e035bc51d4be2e7a30476a731d701fc08f3929106003d80c657196c6494509683f3af4e4bb8681195d42c7a3268390525d6850564b5200f7f", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "2476d9bc2e46a588b44b8d91bd136843b54934b137807e32c51afec600a2569ecb04e06731a44ed16195d33c8de8606e371c4398bbbef813c900a49f256fc305940179dbecb4e5bee6c3adf0ee5c8eff9c1d3b02ce4ed478c0843ea291467674", 0, "key off the curve, e = 0, r = x(u2·Q)");
+    _v("0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000028cdeadbbd04911a3c1931e26df3fa6439dca9c7eb286fbd46fc319f0e2bb780232baf57825fc0c1912ada2fefe84024c", "009b3b4d20f9b3c5dcd998cc4d140f630b9e59e53cb8b16c4cf1ce1d60bc943050f7195319db0f41c6eff2cd8d1abf99", 48,
+      "a0ec72e6e88e5f5020c78e243b86c22d79ade8ce570affa5bc67b0f39260ff4c0fc2febcbee7f6f6d0a9981904d32ae619344622a10f507d22246ff38103c5abbfce499dbc2ffb4f6d7f460b16eace57e5a60b9024719b08f8f2c705a29ecf20", 1, "key with x = 2");
+    _v("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000001000000018cdeadbbd04911a3c1931e26df3fa6439dca9c7eb286fbd46fc319f0e2bb780232baf57825fc0c1912ada2fefe84024c", "009b3b4d20f9b3c5dcd998cc4d140f630b9e59e53cb8b16c4cf1ce1d60bc943050f7195319db0f41c6eff2cd8d1abf99", 48,
+      "a0ec72e6e88e5f5020c78e243b86c22d79ade8ce570affa5bc67b0f39260ff4c0fc2febcbee7f6f6d0a9981904d32ae619344622a10f507d22246ff38103c5abbfce499dbc2ffb4f6d7f460b16eace57e5a60b9024719b08f8f2c705a29ecf20", 0, "the same key, x given as 2 + p");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "768ae9d9476420be6a7652a4b4e50dc50a5b7104fa93531343e6f68eff181653533a4ee8c1b5304b2b8326d0c331ff9e41c133ba2a30cc7a3fffbe0182cb1ac626da5991bd0dcd530b1afc2eaa48ff8f2fb8e92da66632b2994ac0e8e88ef0df", 1, "e = 0");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 48,
+      "768ae9d9476420be6a7652a4b4e50dc50a5b7104fa93531343e6f68eff181653533a4ee8c1b5304b2b8326d0c331ff9e41c133ba2a30cc7a3fffbe0182cb1ac626da5991bd0dcd530b1afc2eaa48ff8f2fb8e92da66632b2994ac0e8e88ef0e0", 0, "e = 0, s + 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972", 48,
+      "7ba5c696a2632773ca5b0e41487ce7b288ee9e173acd390ee244538ea219c3504781632dd4e2d2acb164ea4aac0237216ea9492889e2de25c5f41d70cd475790a410314718a511d9741ca02fe8dba8540110c3b478572401361d0ebf6a818ad7", 1, "e = n - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972", 48,
+      "7ba5c696a2632773ca5b0e41487ce7b288ee9e173acd390ee244538ea219c3504781632dd4e2d2acb164ea4aac0237216ea9492889e2de25c5f41d70cd475790a410314718a511d9741ca02fe8dba8540110c3b478572401361d0ebf6a818ad8", 0, "e = n - 1, s + 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", 48,
+      "3c421f154287826d76ea63050a096ea7d2bfd818e7f87bf7fed8782488e64b4b2024d7f3e4bf7b60339b65e6b4e4d03b83d433440f6ef3855be3149616d7d208a7f06ad87605c3260f893d3db2d0da980df182885f18b278bb45d908c2535f96", 1, "e = n");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", 48,
+      "3c421f154287826d76ea63050a096ea7d2bfd818e7f87bf7fed8782488e64b4b2024d7f3e4bf7b60339b65e6b4e4d03b83d433440f6ef3855be3149616d7d208a7f06ad87605c3260f893d3db2d0da980df182885f18b278bb45d908c2535f97", 0, "e = n, s + 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52974", 48,
+      "e6c30fbc900aa1bb919a75272b7777fd4ba8dbb879620a5e20e89416a464c728b6b524c305832daadcccf582ba20d0908377999ae6af7a22c432be2eb1fb8266c253c4913cf41ff6f8e3eee318460d528aa3fa657105633e95e340184564e3ae", 1, "e = n + 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52974", 48,
+      "e6c30fbc900aa1bb919a75272b7777fd4ba8dbb879620a5e20e89416a464c728b6b524c305832daadcccf582ba20d0908377999ae6af7a22c432be2eb1fb8266c253c4913cf41ff6f8e3eee318460d528aa3fa657105633e95e340184564e3af", 0, "e = n + 1, s + 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 48,
+      "504d48142c8d2b7335c8a587b1d30b2e78e28891b1c174665a9eab65586e6e72e455ee8fa529ef84cc5142bdb1a4988227712f2158760ea52366b389a506b9f463f08245a3f1bffd6f9c183255dc803def4c5de8b583651831f1bb244e81ee98", 1, "e = 2^384 - 1");
+    _v("f779eb673ab042bd2d4f723f71570fc848ac5758d5e9fbfb293c6c6434f45cd23e4e4320b87083bb9859067ecc8d11aa30a4204fbae9a3b218cede789479302b28e724c33c41208600482b908bf4f4b3807b172c625fe7870de97f04213ac852", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 48,
+      "504d48142c8d2b7335c8a587b1d30b2e78e28891b1c174665a9eab65586e6e72e455ee8fa529ef84cc5142bdb1a4988227712f2158760ea52366b389a506b9f463f08245a3f1bffd6f9c183255dc803def4c5de8b583651831f1bb244e81ee99", 0, "e = 2^384 - 1, s + 1");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _p384_init();
+    _ect384_init();
+    var G = pt384_alloc();
+    pt384_from_affine(G, _p384_gx, _p384_gy);
+
+    # ============================================================
+    test_group("signed digits: well formed, and they sum to the scalar");
+    var k = alloc(48);
+    var bad = 0;
+    var i = 0;
+    while (i < NEDGE) {
+        _edge(k, i);
+        if (_naf_ok(k) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "78 edge scalars");
+    bad = 0;
+    i = 0;
+    while (i < 2000) {
+        _rnd48(k, i);
+        if (i % 4 == 1) { memset(k + 8 + (i % 40), 0xFF, 8 - (i % 8)); }
+        if (_naf_ok(k) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "2000 random scalars, a quarter with a run of ones");
+
+    # ============================================================
+    test_group("_p384v_add == pt384_add, for p + q and p - q, special cases included");
+    var O = pt384_alloc(); var P = pt384_alloc(); var Q = pt384_alloc(); var N = pt384_alloc();
+    var P2 = pt384_alloc();
+    _rnd48(k, 9001); pt384_scalarmul(P, k, G);
+    _rnd48(k, 9002); pt384_scalarmul(Q, k, G);
+    assert_eq(_add_ok(P, Q), 1, "two unrelated points");
+    assert_eq(_add_ok(P, P), 1, "p == q: doubles, and cancels to infinity");
+    _neg(N, P);
+    assert_eq(_add_ok(P, N), 1, "q == -p");
+    # P again with other coordinates: (X·z^2, Y·z^3, Z·z)
+    var z = alloc(48); var z2 = alloc(48);
+    _rnd48(z, 9003); store8(z + 47, 0x11);
+    fp_p384_sq(z2, z);
+    fp_p384_mul(P2, P, z2);
+    fp_p384_mul(z2, z2, z);
+    fp_p384_mul(P2 + 48, P + 48, z2);
+    fp_p384_mul(P2 + 96, P + 96, z);
+    assert_eq(_same(P, P2), 1, "the rescaled point is the same point");
+    assert_eq(_add_ok(P, P2), 1, "the same point under another Z: doubles, and cancels");
+    _neg(N, P2);
+    assert_eq(_add_ok(P, N), 1, "its negative under another Z");
+    assert_eq(_add_ok(O, Q), 1, "infinity + q");
+    assert_eq(_add_ok(P, O), 1, "p + infinity");
+    assert_eq(_add_ok(O, O), 1, "infinity + infinity");
+
+    # ============================================================
+    # p384_scalarmul_base(j·16^i) reads exactly entry [i][j]; the reference walks B_i = 16^i·G
+    # with pt384_add / pt384_double.
+    test_group("comb table == j·16^i·G for all 1440 entries");
+    var Bi = pt384_alloc(); var acc = pt384_alloc(); var got = pt384_alloc(); var ref = pt384_alloc();
+    pt384_copy(Bi, G);
+    bad = 0;
+    i = 0;
+    while (i < 96) {
+        pt384_copy(acc, Bi);
+        var j = 1;
+        while (j < 16) {
+            if (j > 1) { pt384_add(acc, acc, Bi); }
+            memset(k, 0, 48);
+            store64(k + (i / 16) * 8, j << ((i % 16) * 4));
+            p384_scalarmul_base(got, k);
+            if (_same(got, acc) == 0) { bad = bad + 1; }
+            j = j + 1;
+        }
+        pt384_double(Bi, Bi); pt384_double(Bi, Bi); pt384_double(Bi, Bi); pt384_double(Bi, Bi);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "all 1440 comb entries equal the reference");
+
+    # ============================================================
+    # k from n - 15 to n + 14 makes the last additions meet ±(the table entry): the partial sum
+    # is then -d·Q or d·Q mod n for the digit d being added.
+    test_group("p384_scalarmul_base / _var == the ladder");
+    var bb = 0; var bv = 0; var bj = 0; var rc = 0;
+    i = 0;
+    while (i < NEDGE + 8) {
+        if (i < NEDGE) { _edge(k, i); } else { _rnd48(k, 100 + i); }
+        pt384_scalarmul(ref, k, G);
+        rc = rc | p384_scalarmul_base(got, k);
+        if (_same(got, ref) == 0) { bb = bb + 1; }
+        rc = rc | p384_scalarmul_var(got, k, G);
+        if (_same(got, ref) == 0) { bv = bv + 1; }
+        if (i % 4 == 0) {
+            pt384_scalarmul(ref, k, P2);                  # a random point with Z != 1
+            pt384_copy(got, P2);
+            rc = rc | p384_scalarmul_var(got, k, got);    # in place
+            if (_same(got, ref) == 0) { bj = bj + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(bb, 0, "base: 78 edge and 8 random scalars");
+    assert_eq(bv, 0, "var over G: the same scalars");
+    assert_eq(bj, 0, "var over a point with Z != 1, in place");
+    assert_eq(rc, 0, "every call returned 0");
+    _rnd48(k, 9009);
+    pt384_copy(got, G);
+    p384_scalarmul_var(got, k, O);
+    assert_eq(pt384_is_infinity(got), 1, "k · infinity is infinity");
+    # A point with y = 0 lies on another curve of the family (same a, other b) and has order two:
+    # the table then holds only that point and infinity, as the reference's additions do.
+    var T2 = pt384_alloc();
+    memset(T2, 0, 144); store64(T2, 5); store64(T2 + 96, 1);
+    bad = 0;
+    i = 0;
+    while (i < 6) {
+        memset(k, 0, 48); store64(k, 30 + i);
+        pt384_scalarmul(ref, k, T2);
+        p384_scalarmul_var(got, k, T2);
+        if (_same(got, ref) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "a point of order two (off the curve): the reference's answers");
+
+    # ============================================================
+    test_group("outside verdicts: 113 vectors, OpenSSL and an independent implementation");
+    v_pk = alloc(NVEC * 8); v_dg = alloc(NVEC * 8); v_dl = alloc(NVEC * 8);
+    v_sig = alloc(NVEC * 8); v_want = alloc(NVEC * 8);
+    _vectors();
+    assert_eq(v_n, NVEC, "all of them ran");
+    assert_eq(v_bad, 0, "every verdict matches");
+    assert_eq(v_ok, 61, "valid vectors seen");
+    assert_eq(v_no, 52, "invalid vectors seen");
+
+    test_group("the same vectors with the comb table's allocation refused");
+    var saved = _p384_G_table;
+    assert_eq(saved != 0, 1, "the table was there");
+    _p384_G_table = 0;
+    _vectors();
+    _p384_G_table = saved;
+    assert_eq(v_bad, 0, "every verdict matches without the table");
+
+    # A working buffer kept in a module global shows here: the threads are on different keys.
+    test_group("the same vectors from 8 threads at once");
+    var args = alloc(8 * 16);
+    var ths = alloc(8 * 8);
+    var made = 0;
+    var wrong = 0;
+    i = 0;
+    while (i < 8) {
+        store64(args + i * 16, i * 14);
+        store64(args + i * 16 + 8, 1000);                 # until the thread reports
+        store64(ths + i * 8, thread_create(&_worker, args + i * 16));
+        if (load64(ths + i * 8) != 0) { made = made + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        if (load64(ths + i * 8) != 0) { thread_join(load64(ths + i * 8)); }
+        wrong = wrong + load64(args + i * 16 + 8);
+        i = i + 1;
+    }
+    assert_eq(made, 8, "eight threads started");
+    assert_eq(wrong, 0, "904 verdicts, none wrong");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

@@ -25,7 +25,7 @@ memory address depends on a secret*.
 
 Since 3.14.1 the traffic also runs the other way, for speed only: the verify modules borrow the
 engine's *field* operations (Montgomery `_ect_mul` / `_ect_add` / `_ect_sub` / `_ect_inv`) on
-public data — P-256's point arithmetic (`_evm_*`) and `s^-1 mod n` on both curves. The point
+public data — the point arithmetic of both curves (`_evm_*`, `_p384v_*`) and `s^-1 mod n`. The point
 formulas, tables and branches on the verify side stay variable-time, so the invariant above is
 unchanged: no secret may reach them. `pt_scalarmul_secret` / `pt384_scalarmul_secret` also check
 that the point is on the curve and return -1 otherwise.

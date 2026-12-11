@@ -145,7 +145,6 @@ Nothing here is known to be broken; it has not been run where it matters.
 
 **Performance**
 
-- [ ] **P-384 verify in Montgomery form**, as P-256's is: about 2× more.
 - [ ] **A constant-time fixed-base comb for k·G**: about 4× on EC key generation and signing, for ~320 KB
       of tables.
 - [ ] **RSA signing with a fixed window**: about 1.4×.
