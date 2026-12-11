@@ -1,0 +1,281 @@
+# verify_pins_and_chain.tcyr — the two 3.14.2 rules of src/verify.cyr
+#
+#   SWEEP-5  sv_add_key_pin refuses a pin whose prefix has no normal form (relative, a ".."
+#            segment, 0, or too long). Through 3.14.1 it was accepted and covered nothing, so the
+#            paths it was meant to protect accepted any signer.
+#   VT-8     policy_set_require_issuer_chain: an artifact's signer must have an issuance chain
+#            that verifies up to a Root key. Off by default, when a signer whose issuer_sig is
+#            missing or forged still verifies artifacts, as before.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/trust.cyr"
+include "src/integrity.cyr"
+include "src/policy.cyr"
+include "src/audit.cyr"
+include "src/verify.cyr"
+include "tests/scratch.cyr"
+
+fn write_str_file(path, s): i64 {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    if (fd < 0) { return 0; }
+    file_write(fd, s, strlen(s));
+    file_close(fd);
+    return path;
+}
+
+# Passed flag of the check named `name` in `vr`, or -1 if `vr` has no such check.
+fn check_named(vr, name): i64 {
+    var checks = vresult_checks(vr);
+    var n = vec_len(checks);
+    var i = 0;
+    while (i < n) {
+        var tc = vec_get(checks, i);
+        if (streq(check_name(tc), name) == 1) { return check_passed(tc); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# A fresh keypair: secret key (64 B) into `sk`, public key (32 B) into `pk`; returns the key id.
+fn new_key(sk, pk): i64 { return generate_keypair(sk, pk); }
+
+# A KeyVersion for `kid` with role `role`, issued by `issuer` (0 = none), valid from 100 s ago.
+fn mkkv(kid, pk, role, issuer): i64 {
+    var kv = key_version_new(kid, hex_encode(pk, 32));
+    kv_set_role(kv, role);
+    kv_set_issued_by(kv, issuer);
+    kv_set_valid_from(kv, clock_epoch_secs() - 100);
+    return kv;
+}
+
+# sv_verify_artifact's `passed` for `path` as ARTIFACT_CONFIG.
+fn passes(sv, path): i64 { return vresult_passed(sv_verify_artifact(sv, path, ARTIFACT_CONFIG)); }
+
+# A policy that requires issuer chains, strict, min_trust Verified.
+fn chain_policy(): i64 {
+    var p = trust_policy_new();
+    policy_set_require_issuer_chain(p, 1);
+    return p;
+}
+
+var g_skr = 0; var g_pkr = 0; var g_kidr = 0;
+var g_ski = 0; var g_pki = 0; var g_kidi = 0;
+var g_skp = 0; var g_pkp = 0; var g_kidp = 0;
+var g_vr = 0; var g_vi = 0; var g_vp = 0;
+
+# A fresh keyring P <- I <- R, every link signed. The KeyVersions are left in g_vr, g_vi, g_vp.
+fn chain_keyring(): i64 {
+    var kr = keyring_new(0);
+    g_vr = mkkv(g_kidr, g_pkr, KEY_ROLE_ROOT, 0);
+    g_vi = mkkv(g_kidi, g_pki, KEY_ROLE_INTERMEDIATE, g_kidr);
+    g_vp = mkkv(g_kidp, g_pkp, KEY_ROLE_PUBLISHER, g_kidi);
+    keyring_sign_issuance(g_skr, g_vi);
+    keyring_sign_issuance(g_ski, g_vp);
+    keyring_add_key(kr, g_vr);
+    keyring_add_key(kr, g_vi);
+    keyring_add_key(kr, g_vp);
+    return kr;
+}
+
+# A verifier over `kr` and `policy` with `path` signed by P.
+fn signed_verifier(kr, policy, path): i64 {
+    var sv = sigil_verifier_new(kr, policy);
+    sv_sign_artifact(sv, path, g_skp, g_kidp, ARTIFACT_CONFIG);
+    return sv;
+}
+
+fn main() {
+    alloc_init();
+    if (scratch_init("verify_pins_and_chain") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    ed25519_init();
+    g_skr = alloc(64); g_pkr = alloc(32); g_kidr = new_key(g_skr, g_pkr);
+    g_ski = alloc(64); g_pki = alloc(32); g_kidi = new_key(g_ski, g_pki);
+    g_skp = alloc(64); g_pkp = alloc(32); g_kidp = new_key(g_skp, g_pkp);
+
+    # ============================================================
+    # SWEEP-5 — a pin that can never match is refused
+    # ============================================================
+    test_group("sv_add_key_pin refuses a prefix with no normal form");
+    xmkdir(scratch_path("pin"), 448);
+    var f = write_str_file(scratch_path("pin/a.bin"), "signed by P");
+    var kr = chain_keyring();
+    var sv = signed_verifier(kr, trust_policy_new(), f);
+    assert_eq(sv_add_key_pin(sv, key_pin_new("other", "pin/")), 0, "a relative prefix: refused");
+    assert_eq(sv_add_key_pin(sv, key_pin_new("other", "./pin/")), 0, "'./' is relative too: refused");
+    assert_eq(sv_add_key_pin(sv, key_pin_new("other", scratch_path("x/../pin/"))), 0, "a '..' segment: refused");
+    assert_eq(sv_add_key_pin(sv, key_pin_new("other", scratch_path("pin/.."))), 0, "a trailing '..': refused");
+    assert_eq(sv_add_key_pin(sv, key_pin_new("other", 0)), 0, "a null prefix: refused");
+    assert_eq(sv_add_key_pin(sv, 0), 0, "a null pin (key_pin_new out of memory): refused");
+    var big = alloc(4200);
+    memset(big, 97, 4199);
+    store8(big + 4199, 0);
+    memcpy(big, f, strlen(f));
+    assert_eq(sv_add_key_pin(sv, key_pin_new("other", big)), 0, "a prefix past the 4096-byte path limit: refused");
+    assert_eq(vec_len(sv_key_pins(sv)), 0, "none of them was installed");
+    assert_eq(passes(sv, f), 1, "  ...and verification still answers");
+
+    test_group("sv_add_key_pin accepts every prefix that can match");
+    assert_eq(sv_add_key_pin(sv, key_pin_new(g_kidp, scratch_path("/./pin//"))), sv,
+      "'//' and '/./' have a normal form: the verifier comes back");
+    assert_eq(passes(sv, f), 1, "P under its own pin passes");
+    var sv2 = signed_verifier(kr, trust_policy_new(), f);
+    assert_eq(sv_add_key_pin(sv2, key_pin_new("other", scratch_path("pin/a"))), sv2, "a partial last component");
+    assert_eq(passes(sv2, f), 0, "P under another key's pin fails");
+    var sv3 = signed_verifier(kr, trust_policy_new(), f);
+    assert_eq(sv_add_key_pin(sv3, key_pin_new("other", "")), sv3, "the empty prefix pins every path");
+    assert_eq(passes(sv3, f), 0, "  ...so P fails under it");
+    assert_eq(sv_remove_key_pins(sv3, ""), 1, "  ...and it is removed by the same spelling");
+    assert_eq(passes(sv3, f), 1, "  ...after which P passes");
+
+    # ============================================================
+    # VT-8 — the policy's issuer-chain requirement
+    # ============================================================
+    test_group("require_issuer_chain is off by default");
+    var pd = trust_policy_new();
+    assert_eq(policy_require_issuer_chain(pd), 0, "trust_policy_new: off");
+    assert_eq(policy_set_require_issuer_chain(pd, 1), pd, "the setter returns the policy");
+    assert_eq(policy_require_issuer_chain(pd), 1, "  ...and sets it");
+    kr = chain_keyring();
+    kv_set_issuer_sig(g_vp, 0, 0);
+    var s0 = signed_verifier(kr, trust_policy_new(), f);
+    var r0 = sv_verify_artifact(s0, f, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(r0), 1, "off: a signer with no issuer_sig still passes");
+    assert_eq(check_named(r0, "issuer_chain"), 0 - 1, "off: no issuer_chain check is reported");
+
+    test_group("require_issuer_chain: a chain that verifies passes");
+    kr = chain_keyring();
+    var s1 = signed_verifier(kr, chain_policy(), f);
+    var r1 = sv_verify_artifact(s1, f, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(r1), 1, "P <- I <- R passes");
+    assert_eq(check_named(r1, "issuer_chain"), 1, "the issuer_chain check passed");
+    assert_eq(artifact_trust_level(vresult_artifact(r1)), TRUST_VERIFIED, "level Verified");
+    var f_r = write_str_file(scratch_path("root.bin"), "signed by the root itself");
+    sv_sign_artifact(s1, f_r, g_skr, g_kidr, ARTIFACT_CONFIG);
+    assert_eq(passes(s1, f_r), 1, "a Root key is its own chain");
+
+    test_group("require_issuer_chain: a broken chain fails");
+    kr = chain_keyring();
+    kv_set_issuer_sig(g_vp, 0, 0);
+    var s2 = signed_verifier(kr, chain_policy(), f);
+    var r2 = sv_verify_artifact(s2, f, ARTIFACT_CONFIG);
+    assert_eq(check_named(r2, "signature"), 1, "no issuer_sig: the artifact's signature is valid");
+    assert_eq(check_named(r2, "issuer_chain"), 0, "  ...the issuer_chain check fails");
+    assert_eq(artifact_trust_level(vresult_artifact(r2)), TRUST_UNVERIFIED, "  ...the level drops to Unverified");
+    assert_eq(vresult_passed(r2), 0, "  ...and the artifact fails");
+    kr = chain_keyring();
+    var sig = kv_issuer_sig(g_vp);
+    store8(sig + 5, (load8(sig + 5) ^ 1) & 0xFF);
+    assert_eq(passes(signed_verifier(kr, chain_policy(), f), f), 0, "a forged issuer_sig fails");
+    kr = chain_keyring();
+    keyring_sign_issuance(g_skp, g_vp);
+    assert_eq(passes(signed_verifier(kr, chain_policy(), f), f), 0, "a link signed by the wrong key fails");
+    kr = chain_keyring();
+    kv_set_issuer_sig(g_vi, 0, 0);
+    assert_eq(passes(signed_verifier(kr, chain_policy(), f), f), 0, "a break one link further up fails");
+    var kr_self = keyring_new(0);
+    keyring_add_key(kr_self, mkkv(g_kidp, g_pkp, KEY_ROLE_PUBLISHER, 0));
+    assert_eq(passes(signed_verifier(kr_self, chain_policy(), f), f), 0, "a Publisher with no issuer fails");
+    assert_eq(passes(signed_verifier(kr_self, trust_policy_new(), f), f), 1, "control: passes with it off");
+
+    test_group("require_issuer_chain: every min_trust and mode");
+    kr = chain_keyring();
+    kv_set_issuer_sig(g_vp, 0, 0);
+    var pu = chain_policy();
+    policy_set_min_trust(pu, TRUST_UNVERIFIED);
+    assert_eq(passes(signed_verifier(kr, pu, f), f), 0, "min_trust Unverified: still fails under strict");
+    var pa = chain_policy();
+    policy_set_allow_unsigned(pa, 1);
+    policy_set_min_trust(pa, TRUST_UNVERIFIED);
+    assert_eq(passes(signed_verifier(kr, pa, f), f), 0, "allow_unsigned does not excuse it");
+    var pp = chain_policy();
+    policy_set_enforcement(pp, ENFORCE_PERMISSIVE);
+    var rp = sv_verify_artifact(signed_verifier(kr, pp, f), f, ARTIFACT_CONFIG);
+    assert_eq(vresult_passed(rp), 1, "permissive only warns");
+    assert_eq(check_named(rp, "issuer_chain"), 0, "  ...with the failed check reported");
+    var f_un = write_str_file(scratch_path("unsigned.bin"), "no signature");
+    var s_un = sigil_verifier_new(kr, pa);
+    var r_un = sv_verify_artifact(s_un, f_un, ARTIFACT_CONFIG);
+    assert_eq(check_named(r_un, "issuer_chain"), 0 - 1, "an unsigned artifact has no signer to check");
+    assert_eq(vresult_passed(r_un), 1, "  ...and stays allow_unsigned's business");
+
+    test_group("require_issuer_chain across a key rotation");
+    # The chain checked is that of the version that verified the signature: an artifact signed
+    # by the old version inside the overlap is not judged by the new version's issuer_sig.
+    kr = chain_keyring();
+    var s_rot = signed_verifier(kr, chain_policy(), f);
+    var sk2 = alloc(64); var pk2 = alloc(32); new_key(sk2, pk2);
+    var v2 = mkkv(g_kidp, pk2, KEY_ROLE_PUBLISHER, g_kidi);
+    kv_set_valid_from(v2, clock_epoch_secs() - 50);
+    keyring_add_key(kr, v2);
+    assert_eq(keyring_validate_chain(kr, g_kidp), 0, "setup: the new version has no issuer_sig");
+    assert_eq(passes(s_rot, f), 1, "signed by the old version, whose chain verifies: passes");
+    keyring_sign_issuance(g_ski, v2);
+    kv_set_issuer_sig(g_vp, 0, 0);
+    assert_eq(keyring_validate_chain(kr, g_kidp), 1, "setup: now the new version's chain verifies");
+    assert_eq(passes(s_rot, f), 0, "  ...and the old version's does not: fails");
+
+    test_group("require_issuer_chain: the other entry points");
+    kr = chain_keyring();
+    var s_ok = signed_verifier(kr, chain_policy(), f);
+    var comps = vec_new();
+    vec_push(comps, f);
+    assert_eq(ireport_verified(sv_verify_boot_chain(s_ok, comps)), 1, "boot chain: a good signer verifies");
+    assert_eq(creport_is_compliant(sv_compliance_report(s_ok)), 1, "compliance report: compliant");
+    var fd = file_open(f, O_RDONLY, 0);
+    assert_eq(vresult_passed(sv_verify_fd(s_ok, fd, f, ARTIFACT_CONFIG)), 1, "sv_verify_fd: passes");
+    kv_set_issuer_sig(g_vp, 0, 0);
+    assert_eq(ireport_verified(sv_verify_boot_chain(s_ok, comps)), 0, "boot chain: a broken chain is an error");
+    var cr = sv_compliance_report(s_ok);
+    assert_eq(creport_is_compliant(cr), 0, "compliance report: not compliant");
+    assert_eq(vec_len(load64(cr + 24)), 1, "  ...listed as below the minimum");
+    assert_eq(vresult_passed(sv_verify_fd(s_ok, fd, f, ARTIFACT_CONFIG)), 0, "sv_verify_fd: fails");
+    file_close(fd);
+    var n = 64;
+    var arts = alloc(n * 16);
+    var i = 0;
+    while (i < n) { store64(arts + i * 16, f); store64(arts + i * 16 + 8, ARTIFACT_CONFIG); i = i + 1; }
+    var bad = 0;
+    var res = sv_verify_batch(s_ok, arts, n);
+    i = 0;
+    while (i < n) { if (vresult_passed(vec_get(res, i)) != 0) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "a parallel batch of 64 fails every one");
+    keyring_sign_issuance(g_ski, g_vp);
+    res = sv_verify_batch(s_ok, arts, n);
+    i = 0;
+    while (i < n) { if (vresult_passed(vec_get(res, i)) != 1) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "  ...and passes every one once the link is signed");
+
+    scratch_cleanup();
+    return assert_summary();
+}
+var exit_code = main(); sys_exit(exit_code);

@@ -523,8 +523,9 @@ fn _ghash_load_be64(p): i64 {
 # in full before z is written, so z may alias either input.
 # Branch-free and table-free: the only branches are on the public loop
 # counters. All working state is scalar (per-call); the H-derived words
-# are overwritten before return (best effort — expression temporaries
-# the compiler spills are not covered).
+# are overwritten before return. That leaves the compiler's expression
+# temporaries and the helpers' frames, which the GCM drivers burn after
+# the last multiply (_gcm_burn_sw, 3.14.2).
 fn _ghash_mul(z, x, h): i64 {
     var vh = _ghash_load_be64(h);
     var vl = _ghash_load_be64(h + 8);
@@ -953,6 +954,16 @@ fn _gcm_compute_j0(h, iv, iv_len, j0_out): i64 {
     return 0;
 }
 
+# Burns the dead stack below the GCM drivers after a call that used the software GHASH (3.14.2).
+# _ghash_mul clears its own words, but its helpers' frames and the compiler's expression
+# temporaries kept 2-3 words of H or of a GHASH accumulator; H forges tags for the key. The
+# CLMUL path keeps the operands in registers it clears, leaves no such word (ghash_clmul.tcyr),
+# and pays nothing here. aead_dead_stack.tcyr scans both drivers on the software path. Returns 0.
+fn _gcm_burn_sw(): i64 {
+    if (_ghash_clmul_ok == 0) { _sigil_stack_burn(); }
+    return 0;
+}
+
 fn _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_out, nr): i64 {
     var vrc = _gcm_check_lens(iv_len, aad_len, pt_len);
     if (vrc != SIGIL_ERR_NONE) { return vrc; }
@@ -1029,6 +1040,7 @@ fn _aes_gcm_encrypt_impl(key, iv, iv_len, aad, aad_len, pt, pt_len, ct_out, tag_
     memset(j0b, 0, 16);
     memset(zbb, 0, 16);
     memset(lbb, 0, 16);
+    _gcm_burn_sw();
     return 0;
 }
 
@@ -1189,6 +1201,7 @@ fn _aes_gcm_decrypt_impl(key, iv, iv_len, aad, aad_len, ct, ct_len, tag, pt_out,
     memset(j0b, 0, 16);
     memset(zbb, 0, 16);
     memset(lbb, 0, 16);
+    _gcm_burn_sw();
     return rc;
 }
 

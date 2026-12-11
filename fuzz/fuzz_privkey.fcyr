@@ -1,0 +1,312 @@
+# fuzz_privkey.fcyr — the EC / Ed25519 private-key parsers and pem_decode_privkey on mutated keys
+# (3.14.2). The RSA DER parser has its own harness, fuzz_rsa_privkey.fcyr.
+#
+# Every mutant sits in a block of exactly its length (fl_alloc, so `cyrius fuzz --poison` sees a
+# read past it). Invariants checked on each:
+#   DER (ed25519 / P-256 / P-384 *_privkey_from_der):
+#     - the answer is 0 or -1;
+#     - on -1 the caller's buffer is untouched: a refused key leaves no byte behind;
+#     - on 0 exactly 32 / 48 bytes are written, and they are bytes of the input: some run of it,
+#       left-padded with zeros. A parser reading d from the wrong offset still passes that, so the
+#       accepted value is also compared with the parse of the same bytes under the PEM layer's
+#       dispatcher, which must agree.
+#   PEM (pem_decode_privkey, with room for a scalar, for 64 bytes, and for an RSAK struct):
+#     - the answer is 32, 48, RSAK_SIZE, 0 - SIG_PRIVKEY_RSA or -1, with the matching algorithm;
+#     - on -1, and on the RSA sentinel, the buffer is either untouched or all zero;
+#     - nothing is ever written past key_max.
+# Seeds: the OpenSSL keys of tests/tcyr/privkey.tcyr. Deterministic xorshift64 PRNG.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+include "src/pem.cyr"
+include "src/privkey.cyr"
+
+var _rng_state = 0;
+
+fn rng_seed(s): i64 { _rng_state = s; return 0; }
+fn rng_next(): i64 {
+    var x = _rng_state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _rng_state = x;
+    return x;
+}
+# A value in 0 .. n-1.
+fn rng_below(n): i64 {
+    if (n <= 0) { return 0; }
+    var r = rng_next() % n;
+    if (r < 0) { r = 0 - r; }
+    return r;
+}
+
+# One mutation of src[0 .. n) into dst (capacity n + 8); returns the mutant's length. `text` 1
+# mutates with base64 and PEM characters, 0 with DER tags and lengths.
+fn _mutate(src, n, dst, text): i64 {
+    memcpy(dst, src, n);
+    var m = n;
+    var rounds = 1 + rng_below(3);
+    var r = 0;
+    while (r < rounds) {
+        if (m == 0) { return 0; }
+        var kind = rng_below(7);
+        var at = rng_below(m);
+        if (kind == 0) { store8(dst + at, (load8(dst + at) & 0xFF) ^ (1 << rng_below(8))); }
+        if (kind == 1) { store8(dst + at, rng_below(256)); }
+        if (kind == 2) {
+            var pal = "AQgI/+=\n\r -";                   # characters the PEM layer treats specially
+            if (text == 1) { store8(dst + at, load8(pal + rng_below(11)) & 0xFF); }
+            else {
+                var pick = rng_below(8);
+                var v = 0x30;                            # SEQUENCE
+                if (pick == 1) { v = 0x02; }             # INTEGER
+                if (pick == 2) { v = 0x04; }             # OCTET STRING
+                if (pick == 3) { v = 0x06; }             # OBJECT IDENTIFIER
+                if (pick == 4) { v = 0xA0; }             # [0]
+                if (pick == 5) { v = 0xA1; }             # [1]
+                if (pick == 6) { v = 0x81; }             # one long-form length byte, or [1] IMPLICIT
+                if (pick == 7) { v = 0x00; }
+                store8(dst + at, v);
+            }
+        }
+        if (kind == 3) { m = at; }                       # truncate
+        if (kind == 4) {                                 # delete a byte
+            if (at + 1 < m) { memcpy(dst + at, dst + at + 1, m - at - 1); }
+            m = m - 1;
+        }
+        if (kind == 5) {                                 # insert a byte
+            if (m < n + 7) {
+                var k = m;
+                while (k > at) { store8(dst + k, load8(dst + k - 1) & 0xFF); k = k - 1; }
+                store8(dst + at, rng_below(256));
+                m = m + 1;
+            }
+        }
+        if (kind == 6) {                                 # a length byte one off
+            store8(dst + at, ((load8(dst + at) & 0xFF) + 1) & 0xFF);
+        }
+        r = r + 1;
+    }
+    return m;
+}
+
+# 1 if each of the n bytes at p is `v`.
+fn _all(p, n, v): i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < n) { acc = acc | ((load8(p + i) & 0xFF) ^ v); i = i + 1; }
+    if (acc == 0) { return 1; }
+    return 0;
+}
+
+# 1 if out[0 .. w) is zeros followed by a run of bytes found in der[0 .. n).
+fn _from_input(out, w, der, n): i64 {
+    var z = 0;
+    while (z < w) {
+        if ((load8(out + z) & 0xFF) != 0) { break; }
+        z = z + 1;
+    }
+    var run = w - z;
+    if (run == 0) { return 1; }
+    var i = 0;
+    while (i + run <= n) {
+        if (memeq(out + z, der + i, run) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+const GUARD = 64;
+var _bad = 0;
+var _why = 0;          # the first invariant that failed
+var _der_ok = 0;
+var _der_no = 0;
+var _pem_ok = 0;
+var _pem_no = 0;
+var _pem_rsa = 0;
+
+fn _fail(why): i64 {
+    if (_bad == 0) { _why = why; }
+    _bad = _bad + 1;
+    return 0;
+}
+
+# One exactly-sized DER mutant through the three typed parsers.
+fn _drive_der(buf, n, out): i64 {
+    var which = 0;
+    while (which < 3) {
+        var w = 32;
+        memset(out, 0xAA, 48 + GUARD);
+        var rc = 0;
+        if (which == 0) { rc = ed25519_privkey_from_der(buf, n, out); }
+        if (which == 1) { rc = ecdsa_p256_privkey_from_der(buf, n, out); }
+        if (which == 2) { rc = ecdsa_p384_privkey_from_der(buf, n, out); w = 48; }
+        if (rc == 0 - 1) {
+            _der_no = _der_no + 1;
+            if (_all(out, 48 + GUARD, 0xAA) != 1) { _fail(1); }
+        } elif (rc == 0) {
+            _der_ok = _der_ok + 1;
+            if (_all(out + w, 48 + GUARD - w, 0xAA) != 1) { _fail(2); }
+            if (_from_input(out, w, buf, n) != 1) { _fail(3); }
+            # The PEM layer's dispatcher must reach the same parser and the same bytes. A SEC1 key
+            # without its [0] curve names none, so the dispatcher refuses it: not compared.
+            var alt[48];
+            var algo = 0;
+            var pk = _privkey_pkcs8_algo(buf, n);
+            if (pk != SIG_PRIVKEY_UNKNOWN) {
+                var arc = _privkey_from_der_kind(buf, n, 3, &alt, 48, &algo);
+                if (arc != w) { _fail(4); }
+                elif (memeq(&alt, out, w) != 1) { _fail(5); }
+                if (which == 0) { if (algo != SIG_PRIVKEY_ED25519) { _fail(6); } }
+                if (which == 1) { if (algo != SIG_PRIVKEY_ECDSA_P256) { _fail(6); } }
+                if (which == 2) { if (algo != SIG_PRIVKEY_ECDSA_P384) { _fail(6); } }
+            }
+        } else {
+            _fail(7);
+        }
+        which = which + 1;
+    }
+    return 0;
+}
+
+# One exactly-sized PEM mutant, with `kmax` bytes of room for the key.
+fn _drive_pem(buf, n, out, kmax): i64 {
+    memset(out, 0xAA, kmax + GUARD);
+    var algo = 99;
+    var rc = pem_decode_privkey(buf, n, out, kmax, &algo);
+    if (_all(out + kmax, GUARD, 0xAA) != 1) { _fail(11); }
+    if (rc == 0 - 1) {
+        _pem_no = _pem_no + 1;
+        if (_all(out, kmax, 0xAA) != 1) { if (_all(out, kmax, 0) != 1) { _fail(12); } }
+        return 0;
+    }
+    if (rc == 0 - SIG_PRIVKEY_RSA) {
+        _pem_rsa = _pem_rsa + 1;
+        if (algo != SIG_PRIVKEY_RSA) { _fail(13); }
+        if (kmax >= RSAK_SIZE) { _fail(14); }
+        if (_all(out, kmax, 0xAA) != 1) { _fail(15); }
+        return 0;
+    }
+    _pem_ok = _pem_ok + 1;
+    if (rc == 32) {
+        if (algo != SIG_PRIVKEY_ED25519) { if (algo != SIG_PRIVKEY_ECDSA_P256) { _fail(16); } }
+        if (_all(out + 32, kmax - 32, 0xAA) != 1) { _fail(17); }
+    } elif (rc == 48) {
+        if (algo != SIG_PRIVKEY_ECDSA_P384) { _fail(18); }
+        if (_all(out + 48, kmax - 48, 0xAA) != 1) { _fail(19); }
+    } elif (rc == RSAK_SIZE) {
+        if (algo != SIG_PRIVKEY_RSA) { _fail(20); }
+        if (kmax < RSAK_SIZE) { _fail(21); }
+    } else {
+        _fail(22);
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(0x5EED0B51D1A2C3F7);
+    var ds = vec_new();
+    var dn = vec_new();
+    vec_push(ds, hex_decode("302e020100300506032b657004220420399843cd6b8ea5ba0309fe5b38fe4dd271ee65f20f39a48efc7d7503c0775f12", 96)); vec_push(dn, 48);
+    vec_push(ds, hex_decode("3077020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca00a06082a8648ce3d030107a14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9", 242)); vec_push(dn, 121);
+    vec_push(ds, hex_decode("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b020101042057f0ea4e28fdc366606bbe091d7bba5d96f953ce0a16d9127676021989b4f3bca14403420004a065ea9bf5dbfec0421c2d494efa12a696c1bc3fcbb222d5cf118caeaaaaaf9b95f556a870683712899ddda5a65150e14f6f8544003e204cb2e6a0fc8a322db9", 276)); vec_push(dn, 138);
+    vec_push(ds, hex_decode("3081a402010104305d2ff7a36849e6845ca51584e128d9b6d24d04fd2e76a31381b8180d52b5e13595ca0be086c4e5e8350df1cca5338d00a00706052b81040022a16403620004910e1d021156572fffebcc2c8c6fd1618edb1fa2350ca543e931682666760439e76de4153ee82f5f144b00a207defbaca9b9304ff6ed02f304b00de8cdbd05484673164a0e41171d149f38e3cdca81528db58d11032540838d8689ab197b64d9", 334)); vec_push(dn, 167);
+    vec_push(ds, hex_decode("3081b6020100301006072a8648ce3d020106052b8104002204819e30819b02010104305d2ff7a36849e6845ca51584e128d9b6d24d04fd2e76a31381b8180d52b5e13595ca0be086c4e5e8350df1cca5338d00a16403620004910e1d021156572fffebcc2c8c6fd1618edb1fa2350ca543e931682666760439e76de4153ee82f5f144b00a207defbaca9b9304ff6ed02f304b00de8cdbd05484673164a0e41171d149f38e3cdca81528db58d11032540838d8689ab197b64d9", 370)); vec_push(dn, 185);
+    var ps = vec_new();
+    vec_push(ps, "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDmYQ81rjqW6Awn+Wzj+TdJx7mXyDzmkjvx9dQPAd18S\n-----END PRIVATE KEY-----\n");
+    vec_push(ps, "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIFfw6k4o/cNmYGu+CR17ul2W+VPOChbZEnZ2AhmJtPO8oAoGCCqGSM49AwEHoUQDQgAEoGXqm/Xb/sBCHC1JTvoSppbBvD/LsiLVzxGMrqqqr5uV9VaocGg3Eomd3aWmUVDhT2+FRAA+IEyy5qD8ijItuQ==\n-----END EC PRIVATE KEY-----\n");
+    vec_push(ps, "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgV/DqTij9w2Zga74JHXu6XZb5U84KFtkSdnYCGYm087yhRANCAASgZeqb9dv+wEIcLUlO+hKmlsG8P8uyItXPEYyuqqqvm5X1VqhwaDcSiZ3dpaZRUOFPb4VEAD4gTLLmoPyKMi25\n-----END PRIVATE KEY-----\n");
+    vec_push(ps, "-----BEGIN EC PRIVATE KEY-----\nMIGkAgEBBDBdL/ejaEnmhFylFYThKNm20k0E/S52oxOBuBgNUrXhNZXKC+CGxOXoNQ3xzKUzjQCgBwYFK4EEACKhZANiAASRDh0CEVZXL//rzCyMb9FhjtsfojUMpUPpMWgmZnYEOedt5BU+6C9fFEsAogfe+6ypuTBP9u0C8wSwDejNvQVIRnMWSg5BFx0UnzjjzcqBUo21jREDJUCDjYaJqxl7ZNk=\n-----END EC PRIVATE KEY-----\n");
+    vec_push(ps, "-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBdL/ejaEnmhFylFYThKNm20k0E/S52oxOBuBgNUrXhNZXKC+CGxOXoNQ3xzKUzjQChZANiAASRDh0CEVZXL//rzCyMb9FhjtsfojUMpUPpMWgmZnYEOedt5BU+6C9fFEsAogfe+6ypuTBP9u0C8wSwDejNvQVIRnMWSg5BFx0UnzjjzcqBUo21jREDJUCDjYaJqxl7ZNk=\n-----END PRIVATE KEY-----\n");
+    vec_push(ps, "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAvWEgC0txfpFTMkxDujB5tJJ11OOzwbiIM6JdIMnmZNOckYXfdKUG5at8j3fPrWSKWjxGUqSDt5oowCu4EI6MK8MxuvGM356JV8950DHUI2hDnM0nEc7fZA9o1amqd8wsWAlzhX74Z2UsIviUAPD17W8lv8p4xXKO9k7tVJ8yHd3+W97ROgoO1taDNhysv9Gx/mZH+0OdYcoTV7Uk0xa1xqdsFmbqaqbAco2UaXgq8KujswIxBlRbRN7gq7ybr+N+BiavUnf3jSEwSo/WDcCbLpzg5oQ525C6QwSW4PSYeSfmRegASvKqX6k3MeszF/BBAj6ShX89CAHpx+7r0Z5WSQIDAQABAoIBAF7pJ1Mhy06gbK6/lA3jL4u0/0Ljn3pODky6aav+I+6SM1ynWFcwQeWm7TVF2ZpP0hrpLGFMvAqvQw8UmhoKJuvj1q+XUX/dB34vqCAUaPoZzhDurE77e++83VB/yMRjWjIBApl8Cehfxx/7rslN+iK12phlU+O4xzdgVQddBZP7iHWIFF+QDYpgOb39xXhbP+eIafKp4cv5suUdRuFFk6/ewv0ZyyYTK8y7NnMk70vOuS8jbPU9oxQSqCnwfvbpYRnYPliqEtn0UR8rbyban3uSZZXZ0/7ZrroOhbVMbrrjTJXtEQit13uDj2tEidVZqn2uKprANSApVtwt1AXto4UCgYEA+jnKQJpWBKVCNHOJvoablf550Bysa5bXo/18Vkz4qTWOH+Vu/Q+M4q9sihO2z62LhLgsB5rDgDjM9WL05Sbnq0yIv2jTXqcbj2pjvFxj1/IL5a7jkqjpsmo485+fzNG3yQcdXjIVxtzSxr1rv/pmQBAUz4d0X4xmydACN50gYV8CgYEAwb/ijuV1OcYZbnEU7RmhqsZ4ZLvyYAVsRFJ7HqTSqf9//LMQGlBRtmr+CQfTd3ypeF9WfAiJPP27Ew2p9KDQzJTdW2Et2U05NbGs9YiJxXzSkXLCQUqZRPiMCfvkSUc57uQ5z0wuRDvxAJwfsoOfmEZvwFHQ2KHJOjEc7MrwIVcCgYEAleADaoqGtyWc7/m8KWhKzJ6tq59hDtg8tTbhQHe+AOvZAvXTcrPbuPNF2bZRKzdRd98wUCW8r5JWASySbqbM4GdpCOzqnakN8urQbkQQcYnC4oHMQU33HCxPjGyxtGZw5HHkf0UUkhY2EV/nqAd9MyXusRb69zgLYRm8Gj9845UCgYBWFSlWEAD7gFbASSHhDmhT9gZ7yz2vB/nIiVUGkni+6zQ0VGKtLk5/3B2uaXm9Nvgc8U79oNVI8fryRjni5KignOuUtCKoz7TBdIXCOb3srr7nvLMuSzS5/ixKK06MeEb3KxO8VL6htngnqzYyHGUGRRVVv4QpHAjKABQ36Rqz1QKBgQDGtg6aYaWvGOBDIp8QvyoAFA2o1tPVjuZPvjjWTeWNclkPTfRx7+7vbeLYaFV7stVJLbKaBLIxITg+w/4TanPQIp1LlYwyrDrtemK9hLmbJu/jgj1ekY80GNNCv7zyE9TzlwkvYRK6o8gWPW6sMkFg50wC1C+3HiVSIATJKipH7g==\n-----END RSA PRIVATE KEY-----\n");
+    var out = alloc(RSAK_SIZE + GUARD);
+    var scratch = alloc(8192);
+
+    test_group("seeds");
+    assert_eq(ed25519_privkey_from_der(vec_get(ds, 0), vec_get(dn, 0), out), 0, "Ed25519 PKCS#8 parses");
+    assert_eq(ecdsa_p256_privkey_from_der(vec_get(ds, 1), vec_get(dn, 1), out), 0, "P-256 SEC1 parses");
+    assert_eq(ecdsa_p256_privkey_from_der(vec_get(ds, 2), vec_get(dn, 2), out), 0, "P-256 PKCS#8 parses");
+    assert_eq(ecdsa_p384_privkey_from_der(vec_get(ds, 3), vec_get(dn, 3), out), 0, "P-384 SEC1 parses");
+    assert_eq(ecdsa_p384_privkey_from_der(vec_get(ds, 4), vec_get(dn, 4), out), 0, "P-384 PKCS#8 parses");
+    var i = 0;
+    while (i < vec_len(ds)) { _drive_der(vec_get(ds, i), vec_get(dn, i), out); i = i + 1; }
+    assert_eq(_der_ok, 5, "each seed is accepted by exactly one of the three parsers");
+    i = 0;
+    while (i < vec_len(ps)) {
+        _drive_pem(vec_get(ps, i), strlen(vec_get(ps, i)), out, RSAK_SIZE);
+        i = i + 1;
+    }
+    assert_eq(_pem_ok, 6, "each PEM seed decodes");
+    assert_eq(_bad, 0, "the seeds satisfy the invariants");
+
+    test_group("DER mutants");
+    var it = 0;
+    while (it < 300000) {
+        var si = rng_below(vec_len(ds));
+        var m = _mutate(vec_get(ds, si), vec_get(dn, si), scratch, 0);
+        var exact = fl_alloc(m + 1 - (m > 0));
+        memcpy(exact, scratch, m);
+        _drive_der(exact, m, out);
+        fl_free(exact);
+        it = it + 1;
+    }
+    assert_eq(_bad, 0, "every DER mutant: refused untouched, or accepted with bytes of the input");
+    assert_eq(_why, 0, "  ...no invariant failed");
+    assert(_der_ok > 10000, "over 10,000 mutants still parse");
+    assert(_der_no > 500000, "over 500,000 parses refused");
+
+    test_group("PEM mutants");
+    it = 0;
+    while (it < 40000) {
+        var pi = rng_below(vec_len(ps));
+        var src = vec_get(ps, pi);
+        var pm = _mutate(src, strlen(src), scratch, 1);
+        var ex = fl_alloc(pm + 1 - (pm > 0));
+        memcpy(ex, scratch, pm);
+        var kmax = 48;
+        if ((it % 3) == 1) { kmax = 64; }
+        if ((it % 3) == 2) { kmax = RSAK_SIZE; }
+        _drive_pem(ex, pm, out, kmax);
+        fl_free(ex);
+        it = it + 1;
+    }
+    assert_eq(_bad, 0, "every PEM mutant: the documented answers, and no key byte left by a refusal");
+    assert_eq(_why, 0, "  ...no invariant failed");
+    assert(_pem_ok > 2000, "over 2,000 mutants still decode");
+    assert(_pem_no > 10000, "over 10,000 refused");
+    assert(_pem_rsa > 1000, "over 1,000 answered the RSA buffer-too-small sentinel");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

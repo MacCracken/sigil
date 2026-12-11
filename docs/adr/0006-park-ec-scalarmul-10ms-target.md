@@ -1,7 +1,12 @@
 # 0006 — Disposition of the EC scalar-mult ≤ 10 ms P-256 verify target
 
-**Status**: Accepted — **premise revisited 2026-07-30, see ADR 0008**
+**Status**: Closed, target met — 3.12.2 (9.7 ms), 2.4 ms at 3.14.1 (maintainer, 2026-12-10)
 **Date**: 2026-06-16
+
+> **Closed (2026-12-10, sigil 3.14.2).** The maintainer closed the target as met.
+> `ecdsa_p256_verify` measured 9.732 ms at 3.12.2 and **2.43 ms** at 3.14.1 (Montgomery field,
+> `benches/history.csv`, `v3.14.1-pin-6.7.18-min-of-3`), four times under it. The lever
+> analysis below is history; nothing here is parked any more.
 
 > **Update (2026-07-30, sigil 3.12.2).** This ADR named "a hand-written asm
 > multiply (MULX/ADCX/ADOX) — needs the cyrius `asm`-block global-symbol

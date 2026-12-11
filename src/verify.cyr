@@ -377,10 +377,28 @@ fn sv_audit_clear(sv): i64 {
 # Key pin management
 # ================================================================
 
+# Internal: 1 if a pin with path prefix `prefix` can cover a path, else 0 (3.14.2, SWEEP-5). The
+# empty prefix covers every path; any other needs a normal form (_sv_pin_norm), since paths are
+# compared in theirs.
+fn _sv_pin_usable(prefix): bool {
+    if (prefix == 0) { return false; }
+    if (strlen(prefix) == 0) { return true; }
+    var xn[4096];
+    if (_sv_pin_norm(prefix, &xn, 4096) < 0) { return false; }
+    return true;
+}
+
 # Appends KeyPin `pin` to verifier `sv` under the verifier's lock; returns `sv`. Once any pin's
 # prefix covers an artifact's path, the key_pin check passes only for a signer that one of the
 # covering pins names; paths no pin covers accept any signer (see _sv_key_authorized).
+# ⚠ CHECK THE RETURN: 0 means NOTHING WAS PINNED (3.14.2). A prefix that could never match is
+# refused: one that is not absolute, has a ".." segment, is 4096 bytes or more, or is 0; so is a
+# 0 `pin` (key_pin_new out of memory). Through 3.14.1 such a pin was accepted and covered
+# nothing, so the paths it was meant to protect accepted any signer. The empty prefix "" pins
+# every path. Symlinked directories are not resolved: pin the real directory.
 fn sv_add_key_pin(sv, pin): i64 {
+    if (pin == 0) { return 0; }
+    if (_sv_pin_usable(kpin_prefix(pin)) == 0) { return 0; }
     _sv_lock(sv);
     vec_push(load64(sv + 40), pin);
     _sv_unlock(sv);
@@ -516,10 +534,10 @@ fn _sv_pin_norm(p, out, cap): i64 {
 # "//", "/./", a ".." detour, a relative spelling, or another letter case on Windows / macOS
 # reached a pinned file under no pin, and any signer passed). A path with no normal form is
 # refused while any pin is configured. A path no pin prefix covers accepts any signer; one that
-# a pin covers is authorized only for a signer that some covering pin names. A pin prefix with
-# no normal form is compared with the path byte for byte, as before 3.14.1. The compare is a
-# plain prefix, not path-component aware ("/opt/app" also covers "/opt/app-x"), which errs
-# toward pinning.
+# a pin covers is authorized only for a signer that some covering pin names. The empty prefix
+# covers every path; sv_add_key_pin installs no other pin without a normal form (3.14.2), and
+# one pushed into sv_key_pins' vec directly covers nothing. The compare is a plain prefix, not
+# path-component aware ("/opt/app" also covers "/opt/app-x"), which errs toward pinning.
 fn _sv_key_authorized(sv, path, signer_key_id): bool {
     var pins = load64(sv + 40);
     var npins = vec_len(pins);
@@ -527,7 +545,6 @@ fn _sv_key_authorized(sv, path, signer_key_id): bool {
     var pn[4096];
     var pnl = _sv_pin_norm(path, &pn, 4096);
     if (pnl < 0) { return false; }
-    var raw_len = strlen(path);
     var xn[4096];
     var has_matching_pin = 0;
     var i = 0;
@@ -541,11 +558,8 @@ fn _sv_key_authorized(sv, path, signer_key_id): bool {
                 if (pnl >= xl) {
                     if (memeq(&pn, &xn, xl) == 1) { covered = 1; }
                 }
-            } else {
-                var rl2 = strlen(prefix);
-                if (raw_len >= rl2) {
-                    if (memeq(path, prefix, rl2) == 1) { covered = 1; }
-                }
+            } elif (strlen(prefix) == 0) {
+                covered = 1;
             }
         }
         if (covered == 1) {
@@ -838,7 +852,7 @@ fn _sv_policy_fail(s, enforcement, strict_detail, permissive_detail, audit_detai
 
 # Alloc-free verify orchestrator (3.2.0). Runs the full check
 # chain (file_readable, trust_store, signature, revocation,
-# key_pin, allowed_type, sig_alg, policy) writing every intermediate
+# key_pin, allowed_type, issuer_chain, sig_alg, policy) writing every intermediate
 # struct into the caller-provided `scratch` block (verify_scratch_new;
 # see the VerifyScratch layout above). Returns a pointer to the populated
 # `verification_result` slot (scratch + _VSC_VR); same accessor
@@ -856,7 +870,14 @@ fn _sv_policy_fail(s, enforcement, strict_detail, permissive_detail, audit_detai
 # min_trust is not a TrustLevel fails every artifact under every mode
 # (VT-7, EDX-4); an unknown enforcement value is Strict (VT-10).
 #
-# Thread-safety: the body allocates nothing. The verifier-owned state it
+# With policy_set_require_issuer_chain on (3.14.2, VT-8), a signature that
+# verified must also come from a key version whose issuance chain verifies
+# up to a Root; otherwise the artifact drops to Unverified and fails under
+# Strict whatever min_trust is. With it off no "issuer_chain" check is
+# reported.
+#
+# Thread-safety: the body allocates nothing, except that the issuer-chain
+# check takes and frees one fl_alloc per link. The verifier-owned state it
 # reads (trust store, revocation list, key pins) is read under the
 # verifier's lock; the caller's keyring and policy are read without it
 # and must not change while any verify runs.
@@ -1096,6 +1117,21 @@ fn _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok): i64 {
         }
     }
 
+    # Check: issuance chain, when the policy requires one (3.14.2, VT-8) — that of the version
+    # that verified the signature, outside the lock (it verifies Ed25519 signatures). An artifact
+    # with no valid signature has no signer to vouch for: the rules above decide it.
+    if (policy_require_issuer_chain(policy) != 0) {
+        if (sig_kv != 0) {
+            if (_keyring_version_chain_ok(kr, sig_kv, clock_epoch_secs()) == 1) {
+                _vresult_add_check_scratch(scratch, "issuer_chain", 1, "Signer's issuance chain verifies");
+            } else {
+                _vresult_add_check_scratch(scratch, "issuer_chain", 0, "Signer's issuance chain does not verify");
+                restrict_denied = 1;
+                if (trust_level != TRUST_REVOKED) { trust_level = TRUST_UNVERIFIED; }
+            }
+        }
+    }
+
     # Check: algorithms (3.14.1, VT-7 / MLDSA-1). Artifact signatures are Ed25519 over the
     # SHA-256 hex digest, nothing else; a policy that requires Hybrid or ML-DSA-65, or another
     # hash, cannot be met, so the artifact fails under every enforcement mode. Until 3.14.1 the
@@ -1131,7 +1167,7 @@ fn _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok): i64 {
         _sv_policy_fail(scratch, enforcement, "Unsigned artifacts not allowed",
           "Unsigned (permissive)", "Unsigned (audit only)");
     } elif (restrict_denied == 1) {
-        _sv_policy_fail(scratch, enforcement, "Signer not authorized for this path or artifact type",
+        _sv_policy_fail(scratch, enforcement, "Signer not authorized (key pin, artifact type or issuer chain)",
           "Signer not authorized (permissive)", "Signer not authorized (audit only)");
     } else {
         _vresult_add_check_scratch(scratch, "policy", 1, "Meets minimum trust level");
@@ -1353,18 +1389,94 @@ fn sv_stats(sv): i64 {
 # Compliance report
 # ================================================================
 
+# Internal: for sv_compliance_report under a policy that requires issuer chains: every distinct
+# signer of a signed trust-store artifact with the verdict on its issuance chain, as an fl_alloc'd
+# array of { signer C-string, 1 or 0 } pairs the caller frees, their number in *n_out. The
+# signers are collected under the verifier's lock and their chains verified outside it (Ed25519
+# work never runs under the lock). Returns 0 if memory for the array cannot be allocated.
+fn _sv_signer_chains(sv, n_out): i64 {
+    store64(n_out, 0);
+    _sv_lock(sv);
+    var store = load64(sv + 32);
+    var entries = map_entries(store);
+    var cap = map_cap(store);
+    var out = fl_alloc(cap * 16 + 16);
+    if (out == 0) {
+        _sv_unlock(sv);
+        return 0;
+    }
+    var n = 0;
+    var j = 0;
+    while (j < cap) {
+        var ep = entries + j * 24;
+        if (load64(ep + 16) == 1) {
+            var a = load64(ep + 8);
+            var signer = artifact_signer_key_id(a);
+            if (artifact_signature(a) == 0) { signer = 0; }
+            if (signer != 0) {
+                var k = 0;
+                while (k < n) {
+                    if (streq(load64(out + k * 16), signer) == 1) { break; }
+                    k = k + 1;
+                }
+                if (k == n) {
+                    store64(out + n * 16, signer);
+                    store64(out + n * 16 + 8, 0);
+                    n = n + 1;
+                }
+            }
+        }
+        j = j + 1;
+    }
+    _sv_unlock(sv);
+    var kr = load64(sv);
+    var i = 0;
+    while (i < n) {
+        store64(out + i * 16 + 8, keyring_validate_chain(kr, load64(out + i * 16)));
+        i = i + 1;
+    }
+    store64(n_out, n);
+    return out;
+}
+
+# Internal: 1 if `artifact` is unsigned (allow_unsigned decides it), or its signer is in the
+# `n`-entry _sv_signer_chains array `chains` with a chain that verified; else 0. An artifact
+# registered after the array was built, by a signer not in it, gives 0: fail closed.
+fn _sv_chain_listed_ok(chains, n, artifact): bool {
+    if (artifact_signature(artifact) == 0) { return true; }
+    var signer = artifact_signer_key_id(artifact);
+    if (signer == 0) { return false; }
+    var k = 0;
+    while (k < n) {
+        if (streq(load64(chains + k * 16), signer) == 1) {
+            if (load64(chains + k * 16 + 8) == 1) { return true; }
+            return false;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
 # Classifies every trust-store artifact against the policy into a new ComplianceReport:
 # revoked (stored Revoked, or hash / signer key on the revocation list), below_minimum,
 # pin_violations (signer not authorized by a matching KeyPin), unsigned (no signature while
 # the policy disallows it), else compliant. Uses stored trust levels (no signature re-check);
 # 3.13.1: revocation-list entries now count as revoked. 3.14.1: a key up the signer's issuance
 # chain on the revocation list counts too, and while the policy is not policy_is_enforceable
-# every artifact that is not revoked is below_minimum.
+# every artifact that is not revoked is below_minimum. 3.14.2: so is a signed artifact whose
+# signer's issuance chain (its current version's) does not verify, while the policy requires one.
 # Returns the report, or 0 if memory for it cannot be allocated; its vecs hold the live
 # TrustedArtifact pointers.
 fn sv_compliance_report(sv): i64 {
     var cr = compliance_report_new();
     if (cr == 0) { return 0; }
+    var need_chain = policy_require_issuer_chain(load64(sv + 8));
+    var chains = 0;
+    var nchains = 0;
+    if (need_chain != 0) {
+        chains = _sv_signer_chains(sv, &nchains);
+        if (chains == 0) { return 0; }
+    }
     _sv_lock(sv);
     var store = load64(sv + 32);
     var policy = load64(sv + 8);
@@ -1384,6 +1496,9 @@ fn sv_compliance_report(sv): i64 {
 
         var meets = trust_level_ge(tl, min_trust);
         if (enforceable == 0) { meets = 0; }
+        if (need_chain != 0) {
+            if (_sv_chain_listed_ok(chains, nchains, artifact) == 0) { meets = 0; }
+        }
         if (_sv_artifact_revoked(sv, artifact) == 1) {
             vec_push(load64(cr + 40), artifact);
         } elif (meets == 0) {
@@ -1411,6 +1526,7 @@ fn sv_compliance_report(sv): i64 {
     }
     store64(cr + 8, compliant);
     _sv_unlock(sv);
+    fl_free(chains);
     return cr;
 }
 

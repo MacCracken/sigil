@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.2] - 2026-12-10
+
+The small security items the 3.14.1 audit left open, and three gates so they stay closed. Pin unchanged
+(6.7.18); no new stdlib requirement for any bundle.
+
+### Breaking
+
+- **`sv_add_key_pin` can refuse** [SWEEP-5]. It returns 0 and installs nothing for a pin that could never match:
+  a prefix that is not absolute, has a `..` segment, is 4,096 bytes or more or is null, or a null pin. Such a
+  pin used to be accepted and cover nothing, so the paths it was meant to protect accepted any signer.
+  *Migration:* check the return. `""` still pins every path.
+- **TEE quotes: the quoting enclave's identity is stricter and checked everywhere** [TEE-1].
+  `sgx_` / `tdx_quote_verify_with_pck` now require Intel's quoting enclave themselves (a caller had to
+  ask), and its identity includes MISCSELECT 0 and Intel's masked ATTRIBUTES, so a debug quoting enclave is
+  refused by every entry point. *Migration:* synthetic fixtures need ATTRIBUTES flags `0x11` or `0x15`.
+- `TrustPolicy` is 80 bytes (was 72). Nothing changes for a caller that uses `trust_policy_new`.
+
+### Security
+
+- **A debug quoting enclave passed as Intel's** [TEE-1]. Its memory, attestation key included, is readable
+  by the host. The expected values are Intel's published QE and TD-QE identities (Intel PCS v4, read
+  2026-12-10): MISCSELECT 0, ATTRIBUTES `0x11` under mask `FBFFFFFFFFFFFFFF`. The QE's TCB level (ISVSVN)
+  stays the caller's to judge.
+- **AES-GCM left H or the GHASH accumulator in dead stack** on hosts without PCLMULQDQ (every aarch64
+  host): 2-3 words a call, 6 with a non-96-bit IV. H forges tags for the key. The stack those calls used is
+  now overwritten; hosts with PCLMULQDQ leave nothing and pay nothing.
+- **Issuer signatures can be required** [VT-8]: see `policy_set_require_issuer_chain` below. Without it a key
+  in the keyring verifies artifacts whatever its `issuer_sig` says, as before.
+
+### Added
+
+- `policy_set_require_issuer_chain` / `policy_require_issuer_chain`, off by default. When on, the key version that
+  verified an artifact must have an issuance chain that verifies up to a Root, by `keyring_validate_chain`'s
+  rules. A failure reports an `issuer_chain` check, drops the artifact to Unverified and fails Strict
+  whatever `min_trust` is. Every verify entry point, the boot chain and the compliance report follow it.
+  Each link costs one Ed25519 verify per artifact (about 1 ms).
+- **A constant-time gate.** `scripts/ct-census.sh` disassembles the x86_64 and aarch64 builds and compares the
+  branches and divides of the 97 functions secrets reach with the reviewed counts in
+  `scripts/ct-census.txt`. In CI and `scripts/check.sh`. `scripts/ct-rsa-trace.sh` compares two RSA keys'
+  instruction traces under qemu, by hand ([note 006](docs/architecture/006-curve25519-and-rsa-secrets-are-branch-free.md)).
+- **`fuzz/fuzz_privkey.fcyr`**: 340,000 mutants of EC / Ed25519 DER keys and PEM files. No defect found.
+- **`scripts/check-agnos-build.sh`**, in CI: every test, fuzz harness and benchmark builds for agnos. Two
+  tests did not (`lazy_init_race`, `cbank_main_lane`); they share `tests/reap.cyr` now.
+- `verify_pins_and_chain.tcyr`, and new groups in `aead_dead_stack`, `sgx_verify_full` and
+  `tdx_verify_full`.
+
+### Performance
+
+AES-GCM on a host without PCLMULQDQ costs about 0.45 µs more a call for the wipe: 64 B 7.0 to 7.5 µs, 1 KB 68.6 to
+69.0 µs (software GHASH forced on the x86_64 development host). With PCLMULQDQ it is unchanged (1 KB 7.9 µs),
+and no other row of the suite moved by more than 3% against 3.14.1 (best of three interleaved rounds,
+`benches/history.csv`). The DCE smoke binary is 242,528 B (238,336 at 3.14.1).
+
+### Consumers
+
+Eleven consumers' test suites and 61 of cyrius's TLS and crypto tests give the same results on this bundle as
+on 3.14.1's. kavach's real Intel SGX and TDX quotes verify; its synthetic fixtures still need the update
+3.14.1 asked for, now with the ATTRIBUTES above.
+
+### Closed
+
+- ADR 0006, P-256 verify in 10 ms or less: met (2.4 ms at 3.14.1). The catch-up audit for 3.12.3-3.12.7: the
+  3.14.1 audit read every module. 3.12.7's assertion count stays recorded as not reproduced.
+
 ## [3.14.1] - 2026-12-10
 
 A whole-tree audit (P(-1)) and its repairs. 157 findings (7 HIGH, 32 MEDIUM, 81 LOW, 37 INFO), each

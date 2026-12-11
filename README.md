@@ -87,6 +87,12 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 > caller's keyring and policy must not change while a verify runs. Read the
 > audit log through `sv_audit_count` / `sv_audit_save` / `sv_audit_clear`
 > while verifies run, not through `sv_audit_log(sv)`.
+>
+> **Check what `sv_add_key_pin` returns (since 3.14.2).** 0 means nothing was
+> pinned: the prefix was relative, held `..` or could not match for another
+> reason. And the keyring is a flat set of trust anchors unless the policy says
+> otherwise: `policy_set_require_issuer_chain(p, 1)` makes every signer prove
+> its issuance chain up to a Root key.
 
 ## Modules
 
@@ -147,7 +153,8 @@ All cryptography implemented in Cyrius — no external crypto libraries:
   every other block decodes; size `out_chain` with `pem_count_cert_blocks`)
 - **`sgx.cyr`** — Intel SGX DCAP v3 quote parser +
   `sgx_quote_verify_with_pck` + `sgx_quote_verify_full`: the PCK chain to the
-  caller's Intel root **and** Intel's QE3 identity (3.14.1). TCB Info, the PCK
+  caller's Intel root **and** Intel's QE3 identity (3.14.1; both entry points,
+  and a debug QE refused, since 3.14.2). TCB Info, the PCK
   CRLs and the enclave policy stay the caller's
 - **`tdx.cyr`** — Intel TDX v4 TD-quote parser (Intel's type-6 certification
   data since 3.14.1) + verify orchestrators; dispatches on `att_key_type`
@@ -473,6 +480,9 @@ speedups (AES-GCM 9×, SHA-256 4×, Ed25519 verify 4.7×, P-256 verify 3.3×).
 **Several fixes change behaviour** — read
 [CHANGELOG `[3.14.1]`](CHANGELOG.md) "Breaking" before upgrading: images signed
 by sigil ≤ 3.14.0 must be re-signed.
+**v3.14.2 — what that audit left open**: a debug quoting enclave is refused, key
+pins that cannot match are refused, issuer chains can be required, and the
+constant-time code is gated in CI. See [CHANGELOG `[3.14.2]`](CHANGELOG.md).
 
 See [`docs/development/roadmap.md`](docs/development/roadmap.md) for the full
 forward-looking work + backlog, and [`CHANGELOG.md`](CHANGELOG.md) for

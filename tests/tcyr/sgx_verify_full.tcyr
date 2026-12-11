@@ -87,6 +87,11 @@ var NOW_POST_WINDOW = 1820000000;   # 2027-09 — after leaf notAfter
 var SGX_ROGUE_MRSIGNER_QE_SIG_HEX = "0ca4c85363a05f4b661211b8e49824764b515dfedf703b463b4f15dec2702b335fe0d2e8fceddb95e2683e030ac7397f911c641dd8506c1ce938bfb3cf1322b2";
 var SGX_ROGUE_PRODID_QE_SIG_HEX = "a040a77a12e4ab992756d1cdc90b39cef56dcb1559b99bd5e03a274ac40da10523c205abc2c96cde9cb535b8e8315f2bf6538213daaab66587d8cae0b11f9a8d";
 var SGX_ROGUE_VENDOR_SIG_HEX = "cc7d609f5b295c71a3967b3cd41bdb0a865b559d6e52c8b895be6f821536f4459df2cce8dfba4787310ed3db6c6b0efd50b245cfcd16cfe12eea8cf2fbae9baa";
+# 3.14.2: the PCK signature over the QE report with ATTRIBUTES byte 0 0x15 -> 0x17 (DEBUG), with
+# MISCSELECT 1, and with ATTRIBUTES byte 1 set to 1 (a reserved flag). Same keys.
+var SGX_ROGUE_DEBUG_QE_SIG_HEX = "e158615c134329025b8ff5ea6a80ed2ea65133018a54836ee0580c4632ac62e67cad1d6b802fc8e3fd02a9685bf6245287502fc2ccdfa45fac85560d94320de7";
+var SGX_ROGUE_MISC_QE_SIG_HEX = "84e519e6fa15944b945d0009258bfb49768bba1376cfede0c4515c3a108f811fcc1c0990467ced6935c25be78f8bd053642e6c67750b8bb13f40ba0ed6cc4e84";
+var SGX_ROGUE_ATTR_QE_SIG_HEX = "9d3c5e92b9e178dafbb3193612f0f3c7766734a41af1b33df6a003eeafa77ab656daa117fd5be019a889d84e9b26ca49486f4571887088bf21f548d1e6301bef";
 
 # A copy of `quote_buf` with `n` bytes at `off` set to `fill` and the 64-byte signature at
 # `sig_off` replaced by `sig_hex`, parsed. 0 if it does not parse.
@@ -128,8 +133,9 @@ fn run_qe_identity_tests(q, root_der, quote_buf): i64 {
     var qm = rogue_quote(quote_buf, qe_off + 128, 32, 0xEE, qe_sig_off,
       SGX_ROGUE_MRSIGNER_QE_SIG_HEX);
     assert(qm != 0, "rogue-MRSIGNER quote parses");
-    assert_eq(sgx_quote_verify_with_pck(qm, pck_pk), 1,
+    assert_eq(_sgx_quote_sigs_ok(qm, pck_pk), 1,
       "rogue MRSIGNER: PCK signature, AK binding and AK signature all valid");
+    assert_eq(sgx_quote_verify_with_pck(qm, pck_pk), 0, "  ...verify_with_pck refuses it (3.14.1: 1)");
     assert_eq(sgx_quote_qe_identity_is_intel(qm), 0, "rogue MRSIGNER: not Intel");
     assert_eq(sgx_quote_verify_full(qm, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
       "rogue MRSIGNER: verify_full refuses a non-Intel QE");
@@ -137,18 +143,51 @@ fn run_qe_identity_tests(q, root_der, quote_buf): i64 {
     var qp = rogue_quote(quote_buf, qe_off + 256, 1, 2, qe_sig_off, SGX_ROGUE_PRODID_QE_SIG_HEX);
     assert(qp != 0, "rogue-ISVPRODID quote parses");
     assert_eq(sgx_quote_qe_isv_prod_id(qp), 2, "rogue ISVPRODID reads 2");
-    assert_eq(sgx_quote_verify_with_pck(qp, pck_pk), 1, "rogue ISVPRODID: signatures valid");
+    assert_eq(_sgx_quote_sigs_ok(qp, pck_pk), 1, "rogue ISVPRODID: signatures valid");
+    assert_eq(sgx_quote_verify_with_pck(qp, pck_pk), 0, "  ...verify_with_pck refuses it");
     assert_eq(sgx_quote_verify_full(qp, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
       "Intel MRSIGNER with ISVPRODID 2 (the QvE) refused");
 
     var qv = rogue_quote(quote_buf, 12, 16, 0, sig_off, SGX_ROGUE_VENDOR_SIG_HEX);
     assert(qv != 0, "rogue-vendor quote parses");
-    assert_eq(sgx_quote_verify_with_pck(qv, pck_pk), 1, "rogue qe_vendor_id: signatures valid");
+    assert_eq(_sgx_quote_sigs_ok(qv, pck_pk), 1, "rogue qe_vendor_id: signatures valid");
+    assert_eq(sgx_quote_verify_with_pck(qv, pck_pk), 0, "  ...verify_with_pck refuses it");
     assert_eq(sgx_quote_verify_full(qv, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
       "qe_vendor_id other than Intel's refused");
     var ar = arena_new(16384);
     assert_eq(sgx_quote_verify_full_into(qm, root_der, ROOT_DER_LEN, NOW_IN_WINDOW, ar), 0,
       "_into: rogue MRSIGNER refused");
+
+    test_group("sgx_quote — the QE's MISCSELECT and ATTRIBUTES (3.14.2)");
+    var qd = rogue_quote(quote_buf, qe_off + 48, 1, 0x17, qe_sig_off, SGX_ROGUE_DEBUG_QE_SIG_HEX);
+    assert_eq(_sgx_quote_sigs_ok(qd, pck_pk), 1, "a DEBUG QE of Intel's: signatures valid");
+    assert_eq(sgx_quote_qe_identity_is_intel(qd), 0, "  ...not accepted as Intel's QE");
+    assert_eq(sgx_quote_verify_with_pck(qd, pck_pk), 0, "  ...verify_with_pck refuses it");
+    assert_eq(sgx_quote_verify_full(qd, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
+      "  ...and verify_full (3.14.1: 1)");
+    var qs = rogue_quote(quote_buf, qe_off + 16, 1, 1, qe_sig_off, SGX_ROGUE_MISC_QE_SIG_HEX);
+    assert_eq(_sgx_quote_sigs_ok(qs, pck_pk), 1, "MISCSELECT 1: signatures valid");
+    assert_eq(sgx_quote_verify_full(qs, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0, "  ...refused");
+    var qa = rogue_quote(quote_buf, qe_off + 49, 1, 1, qe_sig_off, SGX_ROGUE_ATTR_QE_SIG_HEX);
+    assert_eq(_sgx_quote_sigs_ok(qa, pck_pk), 1, "an unknown ATTRIBUTES flag: signatures valid");
+    assert_eq(sgx_quote_verify_full(qa, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0, "  ...refused");
+    # What Intel's mask leaves out stays out: MODE64BIT (bit 2) and XFRM (bytes 8-15). These
+    # check the fields only (an edited QE report has no PCK signature).
+    var b = alloc(QUOTE_LEN);
+    memcpy(b, quote_buf, QUOTE_LEN);
+    store8(b + qe_off + 48, 0x11);
+    store8(b + qe_off + 56, 0x07);
+    var qx = sgx_quote_alloc();
+    sgx_quote_parse(b, QUOTE_LEN, qx);
+    assert_eq(sgx_quote_qe_identity_is_intel(qx), 1, "MODE64BIT clear and another XFRM: still Intel's");
+    store8(b + qe_off + 48, 0x01);
+    assert_eq(sgx_quote_qe_identity_is_intel(qx), 0, "PROVISIONKEY clear: not Intel's");
+    store8(b + qe_off + 48, 0x15);
+    store8(b + qe_off + 55, 0x80);
+    assert_eq(sgx_quote_qe_identity_is_intel(qx), 0, "the top ATTRIBUTES flag set: not Intel's");
+    store8(b + qe_off + 55, 0);
+    store8(b + qe_off + 19, 0x80);
+    assert_eq(sgx_quote_qe_identity_is_intel(qx), 0, "the top MISCSELECT bit set: not Intel's");
     return 0;
 }
 

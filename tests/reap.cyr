@@ -1,0 +1,47 @@
+# tests/reap.cyr — wait for a forked test child with a deadline, on every target that forks (3.14.2)
+#
+# lazy_init_race.tcyr and cbank_main_lane.tcyr run each trial in a fresh process, so a first use
+# really is the first. Each carried its own copy of this loop over the Linux / macOS
+# waitpid(pid, &status, WNOHANG); agnos's sys_waitpid takes the pid alone, never blocks, and
+# returns the status itself, so neither file built there. Include after lib/syscalls.cyr and
+# lib/chrono.cyr. Windows has no fork: its callers run the trial in-process instead.
+
+const TEST_REAP_SIGNALLED = 1000;   # + the signal number
+const TEST_REAP_HUNG = 2000;
+
+# Waits up to `timeout_ms` for child `pid`. Returns its exit code (0..255), TEST_REAP_SIGNALLED +
+# the signal that ended it, or TEST_REAP_HUNG when it outlived the deadline (it is then killed
+# and reaped) or cannot be waited for.
+fn test_reap(pid, timeout_ms): i64 {
+    var deadline = clock_now_ms() + timeout_ms;
+    #ifdef CYRIUS_TARGET_AGNOS
+    while (clock_now_ms() <= deadline) {
+        var s = sys_waitpid(pid);                # -2 while it runs, -1 when it is not our child
+        if (s >= 0) {
+            if ((s & 0x100) != 0) { return TEST_REAP_SIGNALLED + (s & 0xFF); }
+            return s & 0xFF;
+        }
+        if (s == 0 - 1) { break; }
+        sleep_ms(5);
+    }
+    sys_kill(pid, SIGKILL);
+    sys_waitpid_block(pid);
+    return TEST_REAP_HUNG;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st = 0;
+    while (clock_now_ms() <= deadline) {
+        var r = sys_waitpid(pid, &st, WNOHANG);
+        if (r > 0) {
+            var status = st & 0xFFFF;
+            if ((status & 0x7F) != 0) { return TEST_REAP_SIGNALLED + (status & 0x7F); }
+            return (status >> 8) & 0xFF;
+        }
+        if (r < 0) { break; }
+        sleep_ms(5);
+    }
+    sys_kill(pid, SIGKILL);
+    sys_waitpid(pid, &st, 0);
+    return TEST_REAP_HUNG;
+    #endif
+}

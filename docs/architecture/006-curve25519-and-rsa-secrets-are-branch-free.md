@@ -25,18 +25,22 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
 
 ## How it is checked
 
-- **In the compiled code.** Build with `CYRIUS_SYMS=<file>`, disassemble, count conditional jumps
-  per function. At 3.14.1, x86_64 and aarch64 alike: 0 in every `fp_*`, `u512_mod_p`,
-  `u256_mul_full`, `_u256k_mul128` and `_pem_b64_ct_sextet`; the rest (`sc_reduce` 1,
-  `_sc_mul_trunc` 5, `_sc_csub` 2, `sc_muladd` 2, `_bn_mont_mul` 5, `_bn_ct_modsub` 2) are loop
-  bounds on public counts. Re-count after a toolchain bump: codegen is not contract.
-- **RSA, by trace.** Under qemu two keys and messages execute the same 54.9 M-instruction sequence
-  (the inversion of the blinded product excluded: its input is uniformly random).
+- **In the compiled code, by a gate (3.14.2).** `scripts/ct-census.sh` builds the library for x86_64
+  and aarch64, disassembles it, and compares the conditional branches and divides of every function
+  the secrets reach (97 of them, from 19 roots; the P-curve engine of
+  [note 004](004-secret-ec-scalars-run-on-ec-ct.md) and the AEAD, hash and compare cores included)
+  with the reviewed counts in `scripts/ct-census.txt`, where each non-zero one has its reason. A
+  new helper, an indirect call or a function no longer reached fails it too. It runs in CI and in
+  `scripts/check.sh`, in about four seconds. Codegen is not contract: a toolchain bump can change a
+  count, and the answer is to look at the code, not to edit the row first.
+- **RSA, by trace.** `scripts/ct-rsa-trace.sh`: under qemu two keys and messages execute the same
+  54.9 M-instruction sequence, for PKCS#1 v1.5 and for PSS (the inversion of the blinded product
+  excluded: its input is uniformly random). It takes minutes, so it is run by hand when
+  `src/bignum.cyr` or `src/rsa.cyr` changes.
 - **In the suite.** `c25519_ct.tcyr` and `bignum_ct.tcyr` check the arithmetic against the old
   code and oracles; `c25519_zeroise.tcyr`, `rsa_sign_hardening.tcyr`, `aead_dead_stack.tcyr`,
   `sha_kdf_residue.tcyr` and `mldsa_kat.tcyr` scan the dead stack. ⚠ A branch put back into the
-  field code changes no result, so only the census finds it; turning it into a gate is on the
-  roadmap.
+  field code changes no result, so only the census finds it.
 
 ## Things that are easy to get wrong
 

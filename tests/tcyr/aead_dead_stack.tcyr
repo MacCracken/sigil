@@ -14,6 +14,10 @@
 #   - AES-GCM on the software AES path (every aarch64 host, x86 without AES-NI): half of
 #     E_K(J0), the tag mask, after encrypt, and half of the last keystream block after decrypt
 #     (AEAD-3), from _aes_encrypt_block_sw's unwiped state.
+#   - AES-GCM on the software GHASH path (every aarch64 host, x86 without PCLMULQDQ; 3.14.2): H,
+#     which forges tags for the key, and the GHASH accumulators, in either byte order. The last
+#     accumulator is the tag XOR E_K(J0), and two of them over known data give H. Through 3.14.1
+#     2-3 of these words stayed behind per call, in _ghash_mul's and its helpers' frames.
 #
 # A register still holding one of these words is caught too: each group calls regdump_spill()
 # (tests/regdump.cyr) right after the API call, which stores the vector and scratch registers
@@ -106,6 +110,70 @@ fn _sw_add_ws(key, nonce, ctr): i64 {
     return 0;
 }
 
+# Adds the 16-byte block at p as four words: both halves, little- and big-endian.
+fn _sw_add_block(p): i64 {
+    _sw_add(load64(p)); _sw_add(load64(p + 8));
+    _sw_add(_be64(p)); _sw_add(_be64(p + 8));
+    return 0;
+}
+
+# y = (y XOR the n <= 16 bytes at p, zero-padded) * h, and the new y added to the secret words.
+fn _sw_ghash_step(y, h, p, n): i64 {
+    var t[16];
+    var i = 0;
+    while (i < n) { store8(y + i, (load8(y + i) ^ load8(p + i)) & 0xFF); i = i + 1; }
+    _sw_add_block(y);
+    _ghash_mul(&t, y, h);
+    memcpy(y, &t, 16);
+    _sw_add_block(y);
+    return 0;
+}
+
+# The secret words of groups 11-14: H and every GHASH accumulator, before and after each
+# multiply, of AES-256-GCM(g_key, IV, AAD = g_pt[0..20), P = g_pt[0..60)). iv_len 0 takes the
+# 12-byte g_iv; otherwise the IV is g_pt[0..iv_len), hashed into J0, which is not secret-free
+# either: its accumulators are added too.
+fn _sw_set_ghash(iv_len): i64 {
+    var h[16]; var y[16]; var z[16]; var lb[16]; var ct[64]; var tag[16];
+    var rk = fl_alloc(240);
+    aes256_key_expand(g_key, rk);
+    memset(&z, 0, 16);
+    aes256_encrypt_block(rk, &z, &h);
+    memset(rk, 0, 240);
+    fl_free(rk);
+    _nsw = 0;
+    _sw_add_block(&h);
+    var i = 0;
+    memset(&lb, 0, 16);
+    if (iv_len > 0) {
+        memset(&y, 0, 16);
+        while (i < iv_len) {
+            var n = iv_len - i;
+            if (n > 16) { n = 16; }
+            _sw_ghash_step(&y, &h, g_pt + i, n);
+            i = i + 16;
+        }
+        _be64_store(&lb + 8, iv_len * 8);
+        _sw_ghash_step(&y, &h, &lb, 16);
+        aes_gcm_encrypt_iv(g_key, g_pt, iv_len, g_pt, 20, g_pt, 60, &ct, &tag);
+    } else {
+        aes_gcm_encrypt(g_key, g_iv, g_pt, 20, g_pt, 60, &ct, &tag);
+    }
+    memset(&y, 0, 16);
+    _sw_ghash_step(&y, &h, g_pt, 16);
+    _sw_ghash_step(&y, &h, g_pt + 16, 4);
+    _sw_ghash_step(&y, &h, &ct, 16);
+    _sw_ghash_step(&y, &h, &ct + 16, 16);
+    _sw_ghash_step(&y, &h, &ct + 32, 16);
+    _sw_ghash_step(&y, &h, &ct + 48, 12);
+    _be64_store(&lb, 160);
+    _be64_store(&lb + 8, 480);
+    _sw_ghash_step(&y, &h, &lb, 16);
+    memset(&h, 0, 16);
+    memset(&y, 0, 16);
+    return 0;
+}
+
 var g_key = 0; var g_nonce = 0; var g_pt = 0; var g_ct = 0; var g_tag = 0; var g_out = 0;
 var g_otk = 0; var g_st = 0; var g_iv = 0;
 
@@ -147,6 +215,13 @@ fn _scan(op): i64 {
     if (op == 8) { poly1305_mac(g_otk, g_pt, 100, g_tag); }
     if (op == 9) { aes_gcm_encrypt(g_key, g_iv, 0, 0, g_pt, 64, g_ct, g_tag); }
     if (op == 10) { aes_gcm_decrypt(g_key, g_iv, 0, 0, g_ct, 64, g_tag, g_out); }
+    if (op == 11) { aes_gcm_encrypt(g_key, g_iv, g_pt, 20, g_pt, 60, g_ct, g_tag); }
+    if (op == 12) { aes_gcm_decrypt(g_key, g_iv, g_pt, 20, g_ct, 60, g_tag, g_out); }
+    if (op == 13) { aes_gcm_encrypt_iv(g_key, g_pt, 60, g_pt, 20, g_pt, 60, g_ct, g_tag); }
+    if (op == 14) {
+        rc = aes_gcm_decrypt_iv(g_key, g_pt, 60, g_pt, 20, g_ct, 60, g_tag, g_out);
+        if (rc != SIGIL_ERR_NONE) { return 1000; }
+    }
     base = &mark - DS_SCAN;
     i = 0;
     while (i < DS_SCAN) {
@@ -184,7 +259,7 @@ fn main(): i64 {
     aes_gcm_global_init();
     g_key = alloc(32); g_nonce = alloc(12); g_pt = alloc(128); g_ct = alloc(128);
     g_tag = alloc(16); g_out = alloc(128); g_otk = alloc(64); g_st = alloc(168); g_iv = alloc(16);
-    _sw = alloc(64 * 8);
+    _sw = alloc(128 * 8);
     var i = 0;
     while (i < 32) { store8(g_key + i, (i * 37 + 11) & 0xFF); i = i + 1; }
     i = 0;
@@ -278,7 +353,38 @@ fn main(): i64 {
     _report("aes_gcm_decrypt (software AES)", gd);
     assert_eq(ge, 0, "encrypt leaves no E_K(J0) / keystream word");
     assert_eq(gd, 0, "decrypt leaves no E_K(J0) / keystream word");
+
+    # ============================================================
+    # AES-GCM, software GHASH (3.14.2)
+    # ============================================================
+    # Both AES paths, since the GHASH residue does not depend on the block cipher.
+    test_group("AES-GCM (software GHASH): no H or accumulator word in dead stack");
+    var saved_clmul = _ghash_clmul_available();
+    _ghash_clmul_ok = 0;
+    _sw_set_ghash(0);
+    _wipe(3);
+    var he = _scan(11);
+    _wipe(3);
+    var hd = _scan(12);
+    _report("aes_gcm_encrypt (software GHASH)", he);
+    _report("aes_gcm_decrypt (software GHASH)", hd);
+    assert_eq(he, 0, "encrypt leaves no H / accumulator word");
+    assert_eq(hd, 0, "decrypt leaves no H / accumulator word");
     _aes_ni_cache = saved_ni;
+    _wipe(3);
+    he = _scan(11);
+    _wipe(3);
+    hd = _scan(12);
+    assert_eq(he + hd, 0, "nor with this host's AES path");
+    _sw_set_ghash(60);
+    _wipe(3);
+    he = _scan(13);
+    _wipe(3);
+    hd = _scan(14);
+    _report("aes_gcm_encrypt_iv (60-byte IV)", he);
+    _report("aes_gcm_decrypt_iv (60-byte IV)", hd);
+    assert_eq(he + hd, 0, "nor with a 60-byte IV, whose J0 is a GHASH too");
+    _ghash_clmul_ok = saved_clmul;
     memset(&s, 0, 16);
     memset(&ks, 0, 16);
     return assert_summary();

@@ -1,0 +1,75 @@
+# ct_rsa_trace.cyr — the program scripts/ct-rsa-trace.sh runs under qemu (3.14.2).
+#
+# Signs with two different RSA-1024 keys and different messages of one length between marker
+# calls: region A (key 1) against B (key 2) for PKCS#1 v1.5, C against D for PSS. The script
+# records every instruction each region executes; constant-time signing executes the same ones.
+# The keys are throwaway test keys made for this file. Not a test of results: the suite has those.
+#
+# Build and run it through the script, not by hand.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/x509.cyr"
+include "src/bignum.cyr"
+include "src/rsa.cyr"
+
+var K1_DER_HEX = "3082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a";
+var K2_DER_HEX = "3082025b02010002818100a739f875a45df5de216bc996261207151f3d5838d3161dbfc3206ca4f13d7b8d0df5cc43db14107bc81c979754c1235305e30d1f21e1e289f7c232bfe9649a297177d11407bb64fdb3375cd5abd8246d5c4bed909bb9254404b799ec1a8576dbbf636a859004a2f1796a6d871a9d99041059fb14f02e585b1ed2f4af5b30a26d02030100010281807b410f102685daa24e9fd38507aa61edff88876ddaa78265c4bc3157a1375fc92770f38d4ffc09ea322460d6f9712148201ea99d38abf4fd1bcfd6f7fc5e5a00e056687e6590398f9177fee7306131cf61dddfda7e33ebd92f77175dd3c9e8c0b152533393d4e2e80829998db85d31ca7db20aca39d79e6e5518a1db6f15db41024100dac8944bd8936ce46894d3b6ab4b1ce4d3ba696312c13296af4c1c6448fe7a11aa5a17cbd3b00a2e61bfbea7e602836328318168eadbd08fcf678c47726f8643024100c3ac3906850fe441ef705591bc3ed5eca88d19092af017eb0162a2a52f043ffa0602f080097341dcba20b5df06969f0ae7aaee8a806fd37c58a01d413cb2218f02402bacdd05e31f531ea9ce0411b452535b4ef528b2b17cc5f794d911d5e7487ddfe6ed03511a5a4b3e051f7d151172b0fdeb792e875e53316874140cc9fa8b4ef702407fce1fb9287446cce24de73637547b7a066592b2b03efe005b79476ec914e78cb11c7e65c2c66b80767a2310b746ee3ebb2ea47c06840408b6026ed94b81b5f50240705cfd98332445c89db240fca50a1a6b5546d344390a73bb8f72809bdfa15efe0b0232e672cdc6e6aeaf2022a6d922f82931664f4bfff637d50d721d3bb82ed8";
+
+# Region markers: the script finds them by name in the symbol map.
+fn _mark_a(): i64 { return 11; }
+fn _mark_b(): i64 { return 22; }
+fn _mark_c(): i64 { return 33; }
+fn _mark_d(): i64 { return 44; }
+
+fn main(): i64 {
+    alloc_init();
+    var k1 = alloc(RSAK_SIZE);
+    var k2 = alloc(RSAK_SIZE);
+    var bad = 0;
+    if (rsa_privkey_from_der(hex_decode(K1_DER_HEX, 1218), 609, k1) < 0) { bad = 1; }
+    if (rsa_privkey_from_der(hex_decode(K2_DER_HEX, 1214), 607, k2) < 0) { bad = 1; }
+    var sig = alloc(512);
+    var rc = 0;
+    rc = rc + rsa_pkcs1v15_sign_sha256(k1, "warm-up message!", 16, sig);    # the one-time inits
+    rc = rc + rsa_pss_sign_sha256(k2, "warm-up message!", 16, sig);
+    _mark_a();
+    rc = rc + rsa_pkcs1v15_sign_sha256(k1, "first  message A", 16, sig);
+    _mark_b();
+    rc = rc + rsa_pkcs1v15_sign_sha256(k2, "second message B", 16, sig);
+    _mark_c();
+    rc = rc + rsa_pss_sign_sha256(k1, "third  message C", 16, sig);
+    _mark_d();
+    rc = rc + rsa_pss_sign_sha256(k2, "fourth message D", 16, sig);
+    _mark_a();
+    if (rc != 6 * 128) { bad = 1; }                # every signature was made
+    return bad;
+}
+var r = main();
+sys_exit(r);

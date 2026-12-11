@@ -44,6 +44,17 @@ else
 fi
 echo ""
 
+# ── 0b. Constant-time census ──
+# The branches and divides of the compiled secret-handling code against the reviewed counts
+# (3.14.2). aarch64 needs aarch64-linux-gnu-objdump; a host without it fails here, as CI would.
+echo "── Constant-time census ──"
+if sh "$ROOT/scripts/ct-census.sh"; then
+    check "ct-census" 0
+else
+    check "ct-census" 1
+fi
+echo ""
+
 # ── 1. Test Suite ──
 echo "── Test Suite ──"
 for tfile in "$ROOT"/tests/tcyr/*.tcyr; do

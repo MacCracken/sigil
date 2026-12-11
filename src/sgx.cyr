@@ -23,9 +23,8 @@
 #              == SHA-256(AK_qx || AK_qy || qe_auth_data).
 #           3. AK signs the quote body (ecdsa_signature over
 #              header || enclave_report under AK).
-#         Returns 1 only if all three pass. It does NOT check which
-#         enclave the QE report belongs to: see
-#         `sgx_quote_qe_identity_is_intel`.
+#         Returns 1 only if all three pass and (3.14.2) the QE
+#         report is Intel's: `sgx_quote_qe_identity_is_intel`.
 #   fn sgx_quote_verify_full(_into)(quote, root_ca_der, ...): i64
 #       — PCK chain to the caller's root, Intel QE identity, then the
 #         three checks above. TCB Info, the PCK CRL and the enclave
@@ -117,6 +116,13 @@ const SGX_HEADER_OFF_QE_VENDOR_ID = 12;
 const SGX_INTEL_QE_MRSIGNER_HEX = "8c4f5775d796503e96137f77c68a829a0056ac8ded70140b081b094490c57bff";
 const SGX_INTEL_QE_ISVPRODID = 1;
 const SGX_INTEL_QE_VENDOR_ID_HEX = "939a7233f79c4ca9940a0db3957f0607";
+# The same collateral's MISCSELECT (0, all bits checked) and ATTRIBUTES. Its attributesMask is
+# FBFFFFFFFFFFFFFF 0000000000000000: every flag but MODE64BIT (bit 2) counts and XFRM does not,
+# so the flags must be exactly INIT | PROVISIONKEY. DEBUG (bit 1) set means the host can read the
+# QE's memory, its attestation key included (3.14.2; read from Intel PCS v4, 2026-12-10).
+const SGX_INTEL_QE_MISCSELECT = 0;
+const SGX_INTEL_QE_ATTR_FLAGS = 0x11;
+const SGX_INTEL_QE_ATTR_FLAGS_MASK = 0xFFFFFFFFFFFFFFFB;
 
 # ================================================================
 # SgxQuote struct — 256 bytes. All offsets are relative to the
@@ -288,27 +294,33 @@ fn sgx_quote_qe_isv_svn(q): i64 {
     return _sgx_load_u16(sgx_quote_qe_report_ptr(q), SGX_REPORT_OFF_ISV_SVN);
 }
 
-# Accessor: pointer to the 16-byte ATTRIBUTES of the QE report (+48); compare under the mask
-# from Intel's QE Identity collateral.
+# Accessor: pointer to the 16-byte ATTRIBUTES of the QE report (+48);
+# sgx_quote_qe_identity_is_intel checks its flags under Intel's mask.
 fn sgx_quote_qe_attributes_ptr(q): i64 {
     return sgx_quote_qe_report_ptr(q) + SGX_REPORT_OFF_ATTRS;
 }
 
-# Accessor: MISCSELECT of the QE report (u32 at QE report +16); compare under the mask from
-# Intel's QE Identity collateral.
+# Accessor: MISCSELECT of the QE report (u32 at QE report +16); 0 on Intel's QE3, which
+# sgx_quote_qe_identity_is_intel checks.
 fn sgx_quote_qe_misc_select(q): i64 {
     return _sgx_load_u32(sgx_quote_qe_report_ptr(q), SGX_REPORT_OFF_MISC_SELECT);
 }
 
 # 1 if a parsed quote's QE is Intel's QE3: header qe_vendor_id 939A7233F79C4CA9940A0DB3957F0607,
-# QE report MRSIGNER 8C4F5775D796503E96137F77C68A829A0056AC8DED70140B081B094490C57BFF and
-# ISVPRODID 1; else 0 (also for a struct `sgx_quote_parse` did not fill). Reads the fields
-# only: the QE report is authenticated by `sgx_quote_verify_with_pck`'s PCK check.
+# QE report MRSIGNER 8C4F5775D796503E96137F77C68A829A0056AC8DED70140B081B094490C57BFF,
+# ISVPRODID 1 and, since 3.14.2, MISCSELECT 0 and ATTRIBUTES flags INIT | PROVISIONKEY with
+# MODE64BIT either way, so a DEBUG QE is refused; else 0 (also for a struct `sgx_quote_parse`
+# did not fill). Reads the fields only: the QE report is authenticated by
+# `sgx_quote_verify_with_pck`'s PCK check. The QE's ISVSVN (its TCB level) is not judged.
 fn sgx_quote_qe_identity_is_intel(q): i64 {
     if (sgx_quote_buf(q) == 0) { return 0; }
     var ok = _sgx_eq_hex(sgx_quote_qe_vendor_id_ptr(q), SGX_INTEL_QE_VENDOR_ID_HEX, 16);
     ok = ok & _sgx_eq_hex(sgx_quote_qe_mr_signer_ptr(q), SGX_INTEL_QE_MRSIGNER_HEX, 32);
     if (sgx_quote_qe_isv_prod_id(q) != SGX_INTEL_QE_ISVPRODID) { ok = 0; }
+    if (sgx_quote_qe_misc_select(q) != SGX_INTEL_QE_MISCSELECT) { ok = 0; }
+    var at = sgx_quote_qe_attributes_ptr(q);
+    var flags = _sgx_load_u32(at, 0) | (_sgx_load_u32(at, 4) << 32);
+    if ((flags & SGX_INTEL_QE_ATTR_FLAGS_MASK) != SGX_INTEL_QE_ATTR_FLAGS) { ok = 0; }
     return ok;
 }
 
@@ -432,15 +444,23 @@ fn sgx_quote_parse(buf, buf_len, out): i64 {
 
 # Verify a successfully parsed quote against a caller-trusted PCK key (`pck_pk`: 64-byte BE
 # P-256 Qx||Qy): PCK sig over the QE report, QE report_data == SHA-256(AK || qe_auth_data)
-# followed by 32 zero bytes, then AK sig over header || enclave report (432 B). Returns 1
-# iff all three pass, else 0. It does not check the QE's identity — the PCK certifies any
-# enclave with PROVISIONKEY — so a caller of this function also requires
-# `sgx_quote_qe_identity_is_intel(quote) == 1` (`sgx_quote_verify_full` does). Thread-safe:
+# followed by 32 zero bytes, then AK sig over header || enclave report (432 B). The QE report
+# must also be Intel's (`sgx_quote_qe_identity_is_intel`; 3.14.2 — before, a caller had to ask
+# for that itself): the PCK certifies any enclave with PROVISIONKEY, so the three signatures
+# alone say nothing about who made the AK. Returns 1 iff all four pass, else 0. Thread-safe:
 # all scratch is per-call stack and the lazy SHA-256 / ECDSA tables are once-guarded.
 fn sgx_quote_verify_with_pck(quote, pck_pk): i64 {
     # A struct that sgx_quote_parse never filled has no buffer: every accessor below would
     # dereference an address near 0 (3.13.1).
     if (sgx_quote_buf(quote) == 0) { return 0; }
+    if (sgx_quote_qe_identity_is_intel(quote) != 1) { return 0; }
+    return _sgx_quote_sigs_ok(quote, pck_pk);
+}
+
+# Internal: the three signature checks of sgx_quote_verify_with_pck for a parsed `quote`, whatever
+# enclave its QE report names. Returns 1 iff all three pass, else 0. Never a verdict on a quote by
+# itself.
+fn _sgx_quote_sigs_ok(quote, pck_pk): i64 {
     # ----------------------------------------------------------------
     # Step 1 — PCK signs the QE report.
     # ----------------------------------------------------------------
@@ -507,7 +527,8 @@ fn sgx_quote_verify_with_pck(quote, pck_pk): i64 {
 # sgx_quote_verify_full — end-to-end verify (3.5).
 #
 # Composes:
-#   0. QE identity: the QE report must be Intel's QE3 (3.14.1, TEE-1)
+#   0. QE identity: the QE report must be Intel's QE3 (3.14.1, TEE-1;
+#      step 6 checks it again, this one refuses before any parsing)
 #   1. cert_data_type check (must be PCK PEM, type 5)
 #   2. pem_decode_certs on the embedded qe_cert_data
 #   3. x509_parse on each cert + on caller-provided root CA
@@ -520,8 +541,9 @@ fn sgx_quote_verify_with_pck(quote, pck_pk): i64 {
 #   • TCB Info: the TCB level of the PCK certificate (its SGX
 #     extensions' CPUSVN / PCESVN) — an OutOfDate or Revoked
 #     platform, including one whose keys leaked, verifies here.
-#   • QE Identity TCB: the QE report's ISVSVN, and its MISCSELECT /
-#     ATTRIBUTES under Intel's masks (`sgx_quote_qe_*` accessors).
+#   • QE Identity TCB: the QE report's ISVSVN
+#     (`sgx_quote_qe_isv_svn`). Its MISCSELECT and ATTRIBUTES are
+#     checked here since 3.14.2.
 #   • Revocation: the PCK CRL and the Root CA CRL.
 #   • Enclave policy: MRENCLAVE / MRSIGNER / ISVPRODID / ISVSVN /
 #     REPORTDATA of the ISV enclave, and refusing DEBUG

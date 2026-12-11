@@ -49,9 +49,8 @@
 #         AK→quote-body). PCK pubkey is 64 B raw Qx||Qy big-
 #         endian, externally validated by the caller's X.509
 #         chain walk. Dispatches internally on att_key_type to
-#         the P-256 or P-384 AK path. Does NOT check which enclave
-#         the QE report belongs to: see
-#         `tdx_quote_qe_identity_is_intel`.
+#         the P-256 or P-384 AK path. Since 3.14.2 the QE report
+#         must also be Intel's (`tdx_quote_qe_identity_is_intel`).
 #   fn tdx_quote_verify_full(quote, root_ca_der, root_ca_der_len,
 #                              now_unix): i64
 #       — end-to-end: parses the in-quote PEM PCK chain (must be
@@ -131,6 +130,13 @@ const TDX_QE_OFF_ISV_SVN = 258;
 const TDX_INTEL_QE_MRSIGNER_HEX = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5";
 const TDX_INTEL_QE_ISVPRODID = 2;
 const TDX_INTEL_QE_VENDOR_ID_HEX = "939a7233f79c4ca9940a0db3957f0607";
+# The same collateral's MISCSELECT (0, all bits checked) and ATTRIBUTES. Its attributesMask is
+# FBFFFFFFFFFFFFFF 0000000000000000: every flag but MODE64BIT (bit 2) counts and XFRM does not,
+# so the flags must be exactly INIT | PROVISIONKEY. DEBUG (bit 1) set means the host can read the
+# QE's memory, its attestation key included (3.14.2; read from Intel PCS v4, 2026-12-10).
+const TDX_INTEL_QE_MISCSELECT = 0;
+const TDX_INTEL_QE_ATTR_FLAGS = 0x11;
+const TDX_INTEL_QE_ATTR_FLAGS_MASK = 0xFFFFFFFFFFFFFFFB;
 
 # Field offsets inside TD_QUOTE_BODY (per Intel TDX 1.0 quote spec).
 const TDX_BODY_OFF_TEE_TCB_SVN = 0;
@@ -328,28 +334,34 @@ fn tdx_quote_qe_isv_svn(q): i64 {
     return _tdx_load_u16(tdx_quote_qe_report_ptr(q), TDX_QE_OFF_ISV_SVN);
 }
 
-# Accessor: pointer to the 16-byte ATTRIBUTES of the QE report (+48); compare under the mask
-# from Intel's TD-QE Identity collateral.
+# Accessor: pointer to the 16-byte ATTRIBUTES of the QE report (+48);
+# tdx_quote_qe_identity_is_intel checks its flags under Intel's mask.
 fn tdx_quote_qe_attributes_ptr(q): i64 {
     return tdx_quote_qe_report_ptr(q) + TDX_QE_OFF_ATTRIBUTES;
 }
 
-# Accessor: MISCSELECT of the QE report (u32 at QE report +16); compare under the mask from
-# Intel's TD-QE Identity collateral.
+# Accessor: MISCSELECT of the QE report (u32 at QE report +16); 0 on Intel's TD-QE, which
+# tdx_quote_qe_identity_is_intel checks.
 fn tdx_quote_qe_misc_select(q): i64 {
     return _tdx_load_u32(tdx_quote_qe_report_ptr(q), TDX_QE_OFF_MISC_SELECT);
 }
 
 # 1 if a parsed quote's QE is Intel's TD-QE: header qe_vendor_id
 # 939A7233F79C4CA9940A0DB3957F0607, QE report MRSIGNER
-# DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5 and ISVPRODID 2; else 0
-# (also for a struct `tdx_quote_parse` did not fill). Reads the fields only: the QE report is
-# authenticated by `tdx_quote_verify_with_pck`'s PCK check.
+# DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5, ISVPRODID 2 and, since
+# 3.14.2, MISCSELECT 0 and ATTRIBUTES flags INIT | PROVISIONKEY with MODE64BIT either way, so a
+# DEBUG QE is refused; else 0 (also for a struct `tdx_quote_parse` did not fill). Reads the
+# fields only: the QE report is authenticated by `tdx_quote_verify_with_pck`'s PCK check. The
+# QE's ISVSVN (its TCB level) is not judged.
 fn tdx_quote_qe_identity_is_intel(q): i64 {
     if (tdx_quote_buf(q) == 0) { return 0; }
     var ok = _tdx_eq_hex(tdx_quote_qe_vendor_id_ptr(q), TDX_INTEL_QE_VENDOR_ID_HEX, 16);
     ok = ok & _tdx_eq_hex(tdx_quote_qe_mr_signer_ptr(q), TDX_INTEL_QE_MRSIGNER_HEX, 32);
     if (tdx_quote_qe_isv_prod_id(q) != TDX_INTEL_QE_ISVPRODID) { ok = 0; }
+    if (tdx_quote_qe_misc_select(q) != TDX_INTEL_QE_MISCSELECT) { ok = 0; }
+    var at = tdx_quote_qe_attributes_ptr(q);
+    var flags = _tdx_load_u32(at, 0) | (_tdx_load_u32(at, 4) << 32);
+    if ((flags & TDX_INTEL_QE_ATTR_FLAGS_MASK) != TDX_INTEL_QE_ATTR_FLAGS) { ok = 0; }
     return ok;
 }
 
@@ -492,14 +504,22 @@ const TDX_QE_REPORT_OFF_REPORT_DATA = 320;
 # Verify a successfully parsed quote against a caller-trusted PCK key (`pck_pk`: 64-byte BE
 # P-256 Qx||Qy): PCK sig over the QE report, AK binding in QE report_data, AK sig over
 # header || TD body (632 B); the AK steps use SHA-384 / P-384 when att_key_type is 3.
-# Returns 1 iff all pass, else 0. It does not check the QE's identity — the PCK certifies any
-# enclave with PROVISIONKEY — so a caller of this function also requires
-# `tdx_quote_qe_identity_is_intel(quote) == 1` (`tdx_quote_verify_full` does). Thread-safe:
-# all scratch is per-call stack and the lazy SHA / ECDSA tables are once-guarded.
+# The QE report must also be Intel's (`tdx_quote_qe_identity_is_intel`; 3.14.2 — before, a
+# caller had to ask for that itself): the PCK certifies any enclave with PROVISIONKEY, so the
+# signatures alone say nothing about who made the AK. Returns 1 iff all pass, else 0.
+# Thread-safe: all scratch is per-call stack and the lazy SHA / ECDSA tables are once-guarded.
 fn tdx_quote_verify_with_pck(quote, pck_pk): i64 {
     # A struct that tdx_quote_parse never filled has no buffer: every accessor below would
     # dereference an address near 0 (3.13.1).
     if (tdx_quote_buf(quote) == 0) { return 0; }
+    if (tdx_quote_qe_identity_is_intel(quote) != 1) { return 0; }
+    return _tdx_quote_sigs_ok(quote, pck_pk);
+}
+
+# Internal: the three signature checks of tdx_quote_verify_with_pck for a parsed `quote`, whatever
+# enclave its QE report names. Returns 1 iff all three pass, else 0. Never a verdict on a quote by
+# itself.
+fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
     var att_key_type = tdx_quote_att_key_type(quote);
 
     # Step 1 — PCK signs the QE report (384 B SGX enclave report shape).
@@ -594,8 +614,8 @@ fn tdx_quote_verify_with_pck(quote, pck_pk): i64 {
 # collateral, fetched from Intel PCS): TCB Info for the PCK
 # certificate's TCB level and the TD body's TEE_TCB_SVN (an
 # OutOfDate or Revoked platform verifies here); the TD-QE's ISVSVN
-# TCB level and its MISCSELECT / ATTRIBUTES under Intel's masks
-# (`tdx_quote_qe_*` accessors); the PCK CRL and Root CA CRL; the TD
+# TCB level (`tdx_quote_qe_isv_svn`; its MISCSELECT and ATTRIBUTES
+# are checked here since 3.14.2); the PCK CRL and Root CA CRL; the TD
 # policy (MRTD, RTMRs, MRCONFIGID / MROWNER, TDATTRIBUTES.DEBUG).
 #
 # The internal verify automatically dispatches on att_key_type

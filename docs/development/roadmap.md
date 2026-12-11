@@ -22,42 +22,21 @@ brackets are findings of the [3.14.1 audit](../audit/2026-12-10-3.14.1-deep-audi
 
 **Security — decide first**
 
-- [ ] **The name-constraint limit against real certificates** [X509-NC-1 residual]. `X509_NC_CHECK_MAX` is
-      2^16 (the maintainer's choice at 3.14.1; ~9 ms a check). It fits every live public TLS CA found, the
-      heaviest at 126 units, but refuses expired chains that were valid: Dell (275,831 units of work),
-      Bavaria (up to 212,812) and Deutsche Post DHL (110,975). A private CA with hundreds of domains or
-      directoryNames would be refused today. (a) keep 2^16; (b) 2^18: all of those but one Dell
-      leaf, an estimated ~34 ms a check; (c) 2^19: all of them, ~69 ms.
-      *Recommended: (a) until cyrius bounds the whole path search (section 3), then (c).*
-- [ ] **A clock that reads 0 skips certificate validity** [X509-TIME-1]. `now_unix == 0` means "skip"
-      by contract, and a failed clock also returns 0. (a) cyrius's `_tn_now_unix` fails the handshake on
-      a clock ≤ 0; (b) sigil refuses 0 and adds an explicit opt-out, every caller moving in the same
-      release. *Recommended: (a).*
-- [ ] **Issuer signatures on the verify path** [VT-8]. Revocation follows the issuance chain, but a
-      publisher key with a missing or forged `issuer_sig` still verifies artifacts. (a) an opt-in policy
-      flag requiring a valid chain; (b) always, which breaks keyrings that name an unsigned issuer;
-      (c) document the keyring as a flat set of trust anchors. *Recommended: (a).*
-- [ ] **Key pins with no normal form, and symlinks** [SWEEP-5]. A pin prefix that is relative or holds
-      `..` covers nothing. (a) `sv_add_key_pin` refuses it; (b) it covers everything. Symlinked directories are not
-      resolved (the stdlib has no realpath), so pins must name real directories. *Recommended: (a).*
 - [ ] **RSA key floor** [X509-RSAKEY-1]. Certificates need a modulus of at least 128 bytes, so 1,017-1,024
       bits pass. Raise to 2,048 bits?
 - [ ] **CA certificates as Authenticode signers** [AUTH-4]. Chain mode accepts a cA=TRUE signer, as EDK2
       does. Refuse it unless it is the anchor?
-- [ ] **Software GHASH leaves key residue.** On aarch64, and on x86 without PCLMULQDQ, 2-3 words of H or of the
-      final accumulator stay in dead stack after AES-GCM. Found while repairing 3.14.1; older than it.
-      (a) wipe them; (b) accept. *Recommended: (a), a small change.*
-- [ ] **TEE policy** [TEE-1]: check the masked MISCSELECT / ATTRIBUTES of Intel's QE identity (refuses a
-      debug QE); require the QE identity in `*_verify_with_pck` too; keep or refuse TDX attestation key type 3
-      (no real quote has ever exercised it).
+- [ ] **TDX attestation key type 3** [TEE-1]. sigil accepts a P-384 attestation key, and no real quote has ever
+      exercised it. Keep, or refuse?
 
 **API**
 
 - [ ] **ML-DSA's single-coefficient helpers** [MLDSA-9]. `mldsa_power2round` / `mldsa_decompose` return
       their second value through module globals, so they are not thread-safe. No caller in sigil.
       (a) remove them; (b) add out-pointer forms and deprecate; (c) leave them documented.
-- [ ] **Public names that collide with other repos'.** `is_syscall_err`, `result_print_err`,
-      `wrap_syscall` (also agnodrm's) and `_hex_nibble` (also agnostik's). Renaming is a public change.
+- [ ] **Public names that collide with other repos'.** `is_syscall_err`, `result_print_err` and
+      `wrap_syscall` are agnodrm's too; its own issue (2026-11-15) plans the rename there. `_hex_nibble` is
+      also agnostik's. Renaming here is a public change.
 - [ ] **Policy setters** [EDX-4]. `policy_set_min_trust` / `_enforcement` store an unknown value, and
       verification fails closed on it. Should the setters refuse instead?
 - [ ] **Unused public functions**: `ge_scalarmult` (its one caller moved), `der_ctx`, `der_int_bytes`,
@@ -79,24 +58,16 @@ brackets are findings of the [3.14.1 audit](../audit/2026-12-10-3.14.1-deep-audi
 
 **Housekeeping**
 
-- [ ] **Close ADR 0006 (P-256 verify ≤ 10 ms)?** Met at 3.12.2 (9.7 ms); 2.4 ms at 3.14.1.
-      *Recommended: close.*
-- [ ] **Close the two 3.12.8 record-keeping items?** The catch-up audit for 3.12.3-3.12.7 (the 3.14.1
-      audit read every module in the tree) and the 3.12.7 assertion count that did not reproduce
-      (1,730 against 1,665). *Recommended: close both.*
-- [ ] **A CI gate that every test compiles for agnos.** Two do not: `lazy_init_race` and
-      `cbank_main_lane` (a three-argument `waitpid`). All compile for Windows.
 - [ ] **sakshi in sigil's own builds.** `[deps].stdlib` brings its 69 KB of static data into every build
       here, and no `src/` file uses it. Drop it? Bundle consumers never get it.
-- [ ] **CLAUDE.md** quirk #7 says `fl_alloc`'s large path does not check its `mmap`; it does at
-      6.7.18. The Goal section could name note 006.
-      SECURITY.md lists co-located cache timing as out of scope, while constant time on secrets is a hard rule here.
+- [ ] **SECURITY.md** lists co-located cache timing as out of scope, while constant time on secrets is a hard
+      rule here. Which should it say?
 
 ## 2. Verification on other hosts
 
 Nothing here is known to be broken; it has not been run where it matters.
 
-- [ ] **cass (Windows), required by CLAUDE.md for 3.14.1:** `sh scripts/cass-rooted-paths.sh`, because
+- [ ] **cass (Windows), required by CLAUDE.md for 3.14.1's changes:** `sh scripts/cass-rooted-paths.sh`, because
       `tpm_core`, `ima_core`, `secureboot_core`, `dmverity` and `luks` changed.
 - [ ] **cass, since the 6.6.6 pin:** `alog_save()` twice must grow the file; a smaller trust store saved over a
       larger one leaves no tail; `file_read_whole` works on a read-only volume. Also a native run of the
@@ -118,14 +89,22 @@ Nothing here is known to be broken; it has not been run where it matters.
       repeats the name-constraint check for every candidate CA, and `_tn_nc_below_ok` repeats it again for
       the certificates already on the path, all before the peer is authenticated. sigil caps one check; only
       the builder can cap the sum, which has not been measured. rustls's webpki does this (one budget for
-      comparisons, one for signatures). Not checking the leaf twice is a smaller first step.
-- [ ] **TLS path builder: a clock ≤ 0 fails the handshake**, if section 1's clock item goes to (a); and
-      compare Disallowed-store certificates by `x509_cert_tbs`, since a second valid encoding of an
-      ECDSA signature always exists.
+      comparisons, one for signatures). Not checking the leaf twice is a smaller first step. Filed at 3.14.2:
+      cyrius `2026-12-10-sigil-tls-path-builder-has-no-total-work-limit.md`.
+      `X509_NC_CHECK_MAX` is settled at 2^16 for 3.14.1. Only once this budget exists is a higher value worth
+      a look, in a later release: 2^16 refuses some real but expired chains (Dell, Bavaria, Deutsche Post
+      DHL), and 2^19 fits every one found.
+- [ ] **TLS: a clock that reads 0 fails the handshake** [X509-TIME-1]. 0 means "skip the dates" to sigil by
+      contract, and `_tn_now_unix` also returns it for a clock it cannot read. Filed at 3.14.2: cyrius
+      `2026-12-10-sigil-tls-a-clock-that-reads-zero-skips-certificate-validity.md`. If cyrius declines,
+      sigil's alternative is to refuse 0 and add an explicit opt-out, every caller in one release.
+- [ ] **TLS: distrusted certificates compared by `x509_cert_tbs`**, since an ECDSA signature always has a second
+      valid form. Filed at 3.14.2: cyrius `2026-12-10-sigil-tls-deny-certs-compare-the-whole-certificate.md`.
 - [ ] **`thread_local_alloc` as an atomic fetch-add** [AEAD-8]. Sigil's and patra's lazy slot claims can
-      still race unless `crypto_tls_main_init()` runs first on the main thread.
-- [ ] **Keccak** [MLDSA-8]: unroll rho-pi and keep the round constants static in `lib/keccak.cyr`. It is most of
-      ML-DSA's time.
+      still race unless `crypto_tls_main_init()` runs first on the main thread. sandhi filed it (2026-12-08).
+- [ ] **Keccak** [MLDSA-8]: rho-pi written out is 1.65x faster (8.1 to 4.9 µs a permutation), and it is most of
+      ML-DSA's time. Filed with the patch at 3.14.2: cyrius
+      `2026-12-10-sigil-keccak-rho-pi-divides-on-every-step.md`.
 - [ ] **Windows file-type query** [VT-6]. With no `sys_fstat` on PE, a named pipe at a hashed path can
       still block there.
 - [ ] **Wrappers:** `pipe2(O_CLOEXEC)`, `close_range`, `setrlimit`, a per-target `O_NOCTTY`, realpath, and an
@@ -143,7 +122,8 @@ Nothing here is known to be broken; it has not been run where it matters.
 
 - [ ] **cyrius** re-vendors `lib/sigil.cyr`. `cyrsign-efi` output changes, so boot artifacts need
       re-signing. `tls_crypto_lanes_reclaimed.tcyr` has been red since 3.14.0 and should be retired.
-- [ ] **kavach** regenerates its synthetic SGX / TDX fixtures with Intel's quoting-enclave identity and drops
+- [ ] **kavach** regenerates its synthetic SGX / TDX fixtures with Intel's quoting-enclave identity (since
+      3.14.2 its ATTRIBUTES too: flags `0x11` or `0x15`) and drops
       the type-6 workaround (`_attest_tdx_parse`); its real-quote tests already pass.
 - [ ] **abaco** (`test_ccy_tls.tcyr`) and **bote** (`bote_jwt.tcyr`) stop reading sigil's private init flags.
 - [ ] **Volumes opened by 3.14.0's `luks_open`** keep a loop device that 3.14.1's `luks_close` does not
@@ -153,10 +133,7 @@ Nothing here is known to be broken; it has not been run where it matters.
 
 **Assurance**
 
-- [ ] **Constant time as a gate.** A branch put back into the field code changes no test result; only the
-      compiled-code census finds it ([note 006](../architecture/006-curve25519-and-rsa-secrets-are-branch-free.md)).
-      Put the census, and the qemu trace comparison for RSA, into `scripts/` or CI.
-- [ ] **`fuzz/fuzz_privkey.fcyr`** for the private-key parsers; in-tree generators for the TEE and X.509 fixtures.
+- [ ] **In-tree generators** for the TEE and X.509 fixtures.
 - [ ] **A swtpm-backed CI test**: the subprocess helpers need a way to pass one environment variable.
 - [ ] **CI greps** for an allocation inside a once-claim, and for `privkey.cyr` calling the table decoder.
 
@@ -175,6 +152,15 @@ Nothing here is known to be broken; it has not been run where it matters.
 - [ ] `sv_stats`, `sv_compliance_report`, the trust-store snapshot, diff and save build a key vec per call;
       `IntegrityReport` has no free (304 B per run) [POLSYS-13]; Authenticode signing leaves 7.4 KB of DER nodes
       per signature [AUTH-7].
+
+**Asked for by consumers** (found at 3.14.2; none was tracked here)
+
+- [ ] **TDX quote v5** (kavach). `tdx_quote_parse` takes v4 only, so quotes from newer Intel software (TD 1.5)
+      cannot be verified.
+- [ ] **A public CMS / PKCS#7 SignedData verify** (libro, for RFC 3161 timestamps). The pieces exist, private to
+      `src/authenticode.cyr`.
+- [ ] **X448 and P-521 key exchange** (cyrius's native TLS, its capability item 6), constant-time. P-521
+      certificates, below, share the field code. Large: a minor release of its own.
 
 **Features and checks**
 
