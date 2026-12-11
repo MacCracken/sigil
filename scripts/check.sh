@@ -3,10 +3,11 @@
 set -e
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# The self-hosting compiler is `cycc` (was `cc5` → renamed at cyrius
-# v6.0.0; the older `cc3`/`cc5` names no longer exist — the v6.0.x
-# compat symlinks were dropped at v6.1.0). Override with CC=... if needed.
-CC="${CC:-cycc}"
+# Everything here is built with `cyrius build`, from the project root, as CI and `cyrius test` do:
+# it puts cyrius.cyml's [deps].stdlib in scope. Until 3.14.5 each file was piped straight into
+# `cycc`, which does not read the manifest, so 55 files stopped compiling here alone when the
+# sources began to need lib/slice.cyr.
+cd "$ROOT"
 
 pass=0
 fail=0
@@ -62,7 +63,7 @@ for tfile in "$ROOT"/tests/tcyr/*.tcyr; do
     name=$(basename "$tfile" .tcyr)
     tmpbin="$WORK/t"
     printf "  %-20s " "$name"
-    if cat "$tfile" | "$CC" > "$tmpbin" 2>/dev/null && chmod +x "$tmpbin"; then
+    if cyrius build "$tfile" "$tmpbin" >/dev/null 2>&1; then
         result=$(timeout 120 "$tmpbin" 2>&1 | strings | grep -E "passed.*failed" | tail -1)
         if echo "$result" | grep -q " 0 failed"; then
             echo "$result"
@@ -85,7 +86,7 @@ for bfile in "$ROOT"/tests/bcyr/*.bcyr; do
     [ -f "$bfile" ] || continue
     name=$(basename "$bfile" .bcyr)
     tmpbin="$WORK/b"
-    if cat "$bfile" | "$CC" > "$tmpbin" 2>/dev/null && chmod +x "$tmpbin"; then
+    if cyrius build "$bfile" "$tmpbin" >/dev/null 2>&1; then
         brc=0
         timeout 300 "$tmpbin" 2>&1 || brc=$?
         check "bench_$name" "$brc"
@@ -112,7 +113,7 @@ for ffile in "$ROOT"/fuzz/*.fcyr; do
     name=$(basename "$ffile" .fcyr)
     tmpbin="$WORK/f"
     printf "  %-25s " "$name"
-    if cat "$ffile" | "$CC" > "$tmpbin" 2>/dev/null && chmod +x "$tmpbin"; then
+    if cyrius build "$ffile" "$tmpbin" >/dev/null 2>&1; then
         rc=0
         timeout 5 "$tmpbin" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then

@@ -74,6 +74,9 @@ changes for a program that never resets the heap; pin unchanged (6.7.18); no bun
 - `hash_alloc_failclosed` damages the SHA-NI table and checks that the self-test turns SHA-NI off, which the refused table
   used to exercise.
 - The suite passes on aarch64 under qemu as well. On cx, Ed25519 and P-256 were run by hand, before and after a reset.
+- `scripts/check.sh` builds through `cyrius build`, as CI does. It piped each file straight into the compiler, which does not
+  read the project's library list, so 55 of its files failed to compile there and nowhere else (in 3.14.4 too). The
+  `CC` override went with the pipe.
 
 ### Not in this release
 
