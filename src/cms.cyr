@@ -1,0 +1,990 @@
+# cms.cyr — CMS / PKCS#7 SignedData verification (RFC 5652)
+#
+# What it answers: "did the holder of this certificate sign this content, and does the
+# certificate chain to a root the caller trusts?" for a DER ContentInfo holding SignedData — an
+# RFC 3161 timestamp token, a detached .p7s, a signed-data message.
+#
+#   var m = cms_alloc();
+#   if (cms_parse(der, der_len, m) != 1) { refuse }
+#   cms_verify(m, 0, 0, 0, 0, root_der, root_len, now, CMS_PURPOSE_TIMESTAMPING, &why)
+#
+# Surface:
+#   cms_alloc / cms_parse                 structure only: parsing proves nothing
+#   cms_content_type_ptr / _len           the eContentType OID's content octets
+#   cms_content_ptr / _len                the signed content (ptr 0 when detached)
+#   cms_ess_kind                          which signing-certificate attribute the signer carries
+#   cms_verify                            signer + certificate path + purpose
+#   cms_verify_signer                     signer only, against a certificate the caller trusts
+#
+# THE CALLER'S JOB: what the content means. For a timestamp token that is TSTInfo: its
+# messageImprint must be the hash that was stamped, its nonce the request's. cms_verify says who
+# signed those bytes, never that they are about anything in particular. Revocation is not checked.
+#
+# Scope (anything else is refused):
+#   - DER, one SignerInfo. A message with several signers has no single answer to "did it
+#     verify"; timestamp tokens (RFC 3161 §2.4.2) and Authenticode both require exactly one.
+#   - digests SHA-256 / SHA-384 / SHA-512; signatures RSA PKCS#1 v1.5 (rsaEncryption or the
+#     combined OIDs), RSASSA-PSS with SHA-256 / SHA-384, ECDSA P-256 / P-384 with SHA-256 /
+#     SHA-384, Ed25519 with SHA-512 (RFC 8419). The signature's hash must be digestAlgorithm's.
+#     SHA-1 is never accepted.
+#   - the signer named by issuerAndSerialNumber (v1) or subjectKeyIdentifier (v3).
+#
+# What a verify checks beyond the signature:
+#   - signedAttrs: contentType and messageDigest present once each and matching the message; a
+#     message whose content type is not id-data must have signedAttrs (RFC 5652 §5.3); one
+#     without them whose content is itself a SET of signed attributes is refused, since a
+#     signature made over attributes would verify as one over that content.
+#   - CMSAlgorithmProtection (RFC 6211), when present, names the algorithms used.
+#   - SigningCertificateV2 (RFC 5035), when present, holds the hash of the signer's certificate.
+#     The older SigningCertificate holds a SHA-1 hash, which sigil cannot compute, so it is
+#     parsed and reported (cms_ess_kind) but NOT compared.
+#
+# Input is attacker-controlled throughout: every element is walked inside its parent, every walk
+# and list is bounded, and the path search is bounded too (CMS_MAX_*). Nothing is allocated; each
+# call works in its own stack frame, so calls may run concurrently on one parsed message.
+# The bytes of a message are not an identifier: unsigned parts can be changed without breaking it.
+
+# ================================================================
+# Limits and codes
+# ================================================================
+const CMS_SIZE = 256;                    # bytes of a parsed message (cms_alloc)
+const CMS_MAX_SIGNED_ATTRS = 8192;       # bytes of signedAttrs, tag and length included
+const CMS_MAX_ATTRS = 64;                # attributes in it
+const CMS_MAX_CERTS = 16;                # certificates read from the message, and from the caller
+const CMS_MAX_PATH = 6;                  # intermediates in one path
+const _CMS_MAX_STEPS = 1024;             # candidate certificates looked at by one path search
+const _CMS_MAX_TRIES = 8;                # complete paths verified by one path search
+
+# What the signer must be for (cms_verify's `purpose`).
+const CMS_PURPOSE_ANY = 0;               # no extendedKeyUsage requirement
+const CMS_PURPOSE_TIMESTAMPING = 1;      # an RFC 3161 timestamp token, see cms_verify
+
+# cms_ess_kind's answers.
+const CMS_ESS_NONE = 0;
+const CMS_ESS_V1_UNCHECKED = 1;          # SigningCertificate only: a SHA-1 hash, not compared
+const CMS_ESS_V2 = 2;                    # SigningCertificateV2: compared by every verify
+
+# Why a verify said no, through `out_reason` (CMS_VOK when it said yes).
+const CMS_VOK = 0;
+const CMS_VERR_INPUT = 1;                # not a parsed message, or content given / missing wrongly
+const CMS_VERR_SIGNER_CERT = 2;          # no certificate matches the SignerInfo, or it is unusable
+const CMS_VERR_CONTENT = 3;              # the content is not what was signed
+const CMS_VERR_ATTRS = 4;                # the signed attributes do not match the signer or message
+const CMS_VERR_SIGNATURE = 5;            # the signature does not verify
+const CMS_VERR_PURPOSE = 6;              # the certificate or message is not for `purpose`
+const CMS_VERR_TRUST = 7;                # no valid path to the root
+
+# ================================================================
+# The parsed message (CMS_SIZE bytes): offsets into the caller's DER, which must outlive it
+# ================================================================
+#    +0 der            +8 der_len
+#   +16 ctype_off     +24 ctype_len        eContentType OID, content octets
+#   +32 content_off   +40 content_len      eContent octets; offset -1 when detached
+#   +48 certs_off     +56 certs_len        inside certificates [0]; 0 / 0 when absent
+#   +64 sid_kind                           1 issuerAndSerialNumber, 3 subjectKeyIdentifier
+#   +72 sid_a_off     +80 sid_a_len        issuer Name TLV, or the key identifier's octets
+#   +88 sid_b_off     +96 sid_b_len        serialNumber content octets (kind 1)
+#  +104 attrs_off    +112 attrs_len        signedAttrs [0] TLV; 0 / 0 when absent
+#  +120 dig_len                            32 / 48 / 64: SHA-256 / SHA-384 / SHA-512
+#  +128 sig_algo                           X509_SIG_*
+#  +136 sig_off      +144 sig_len
+#  +152 md_off                             messageDigest octets (dig_len of them)
+#  +160 ess                                bit 0 SigningCertificate, bit 1 SigningCertificateV2
+#  +168 essh_off     +176 essh_len         V2's certificate hash (its length names the hash)
+
+# Allocates a zeroed CMS_SIZE-byte message struct (fl_alloc; free it with fl_free). Returns the
+# pointer, or 0 if memory for it cannot be allocated.
+fn cms_alloc(): i64 {
+    var m = fl_alloc(CMS_SIZE);
+    if (m == 0) { return 0; }
+    memset(m, 0, CMS_SIZE);
+    return m;
+}
+
+# Returns a pointer to the content octets of the message's eContentType OID (no tag or length),
+# cms_content_type_len of them. For a timestamp token they are id-ct-TSTInfo,
+# 2A 86 48 86 F7 0D 01 09 10 01 04. 0 for a struct cms_parse did not fill.
+fn cms_content_type_ptr(m): i64 {
+    if (load64(m) == 0) { return 0; }
+    return load64(m) + load64(m + 16);
+}
+# Returns the length of the eContentType OID's content octets.
+fn cms_content_type_len(m): i64 { return load64(m + 24); }
+
+# Returns a pointer to the content the message carries (the eContent OCTET STRING's octets), or 0
+# when it is detached. Do not act on it before cms_verify has answered 1.
+fn cms_content_ptr(m): i64 {
+    if (load64(m) == 0) { return 0; }
+    if (load64(m + 32) < 0) { return 0; }
+    return load64(m) + load64(m + 32);
+}
+# Returns the length of the content the message carries (0 when it is detached).
+fn cms_content_len(m): i64 { return load64(m + 40); }
+
+# Returns how the signer's certificate is named inside the signature: CMS_ESS_V2 when a
+# SigningCertificateV2 attribute is there (every verify compares its hash with the certificate),
+# CMS_ESS_V1_UNCHECKED when only the older SigningCertificate is (a SHA-1 hash, not compared),
+# else CMS_ESS_NONE. A caller that must have the binding requires CMS_ESS_V2.
+fn cms_ess_kind(m): i64 {
+    var e = load64(m + 160);
+    if ((e & 2) != 0) { return CMS_ESS_V2; }
+    if ((e & 1) != 0) { return CMS_ESS_V1_UNCHECKED; }
+    return CMS_ESS_NONE;
+}
+
+# ================================================================
+# OIDs (content octets), decoded once
+# ================================================================
+var _cms_oid_inited = 0;                 # 0 / 1 building / 2 published (_sigil_once_*)
+var _cms_oid_signed_data[16];            # 1.2.840.113549.1.7.2
+var _cms_oid_data[16];                   # 1.2.840.113549.1.7.1
+var _cms_oid_tst_info[16];               # 1.2.840.113549.1.9.16.1.4
+var _cms_oid_at_ctype[16];               # 1.2.840.113549.1.9.3
+var _cms_oid_at_md[16];                  # 1.2.840.113549.1.9.4
+var _cms_oid_at_ess1[16];                # 1.2.840.113549.1.9.16.2.12
+var _cms_oid_at_ess2[16];                # 1.2.840.113549.1.9.16.2.47
+var _cms_oid_at_algprot[16];             # 1.2.840.113549.1.9.52
+var _cms_oid_sha512[16];                 # 2.16.840.1.101.3.4.2.3
+var _cms_oid_kp_tsa[16];                 # 1.3.6.1.5.5.7.3.8
+var _cms_oid_ski[16];                    # 2.5.29.14
+
+fn _cms_oids_init(): i64 {
+    _x509_oids_init();                   # SHA-256 / SHA-384, rsaEncryption, extendedKeyUsage
+    if (atomic_load(&_cms_oid_inited) == 2) { return _sigil_once_acquired(); }
+    if (_sigil_once_claim(&_cms_oid_inited) == 0) { return 0; }
+    hex_decode_into("2a864886f70d010702", 18, &_cms_oid_signed_data);
+    hex_decode_into("2a864886f70d010701", 18, &_cms_oid_data);
+    hex_decode_into("2a864886f70d0109100104", 22, &_cms_oid_tst_info);
+    hex_decode_into("2a864886f70d010903", 18, &_cms_oid_at_ctype);
+    hex_decode_into("2a864886f70d010904", 18, &_cms_oid_at_md);
+    hex_decode_into("2a864886f70d010910020c", 22, &_cms_oid_at_ess1);
+    hex_decode_into("2a864886f70d010910022f", 22, &_cms_oid_at_ess2);
+    hex_decode_into("2a864886f70d010934", 18, &_cms_oid_at_algprot);
+    hex_decode_into("608648016503040203", 18, &_cms_oid_sha512);
+    hex_decode_into("2b06010505070308", 16, &_cms_oid_kp_tsa);
+    hex_decode_into("551d0e", 6, &_cms_oid_ski);
+    _sigil_once_publish(&_cms_oid_inited);
+    return 0;
+}
+
+# ================================================================
+# Parsing
+# ================================================================
+
+# The digest a DigestAlgorithmIdentifier at der[pos .. end) names: 32 / 48 / 64 for SHA-256 /
+# SHA-384 / SHA-512, its parameters absent or NULL (RFC 5754 §2 has a reader take both); -1 for
+# any other algorithm or a malformed one. The position after it goes through out_next.
+fn _cms_digest_alg(der, end, pos, out_next): i64 {
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, end, pos, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    var oc = 0;
+    var on = 0;
+    var ol = der_walk(der, sn, sc, DER_TAG_OBJECT_ID, &oc, &on);
+    if (ol < 0) { return 0 - 1; }
+    if (on != sn) {
+        var nc = 0;
+        var nn = 0;
+        if (der_walk(der, sn, on, DER_TAG_NULL, &nc, &nn) != 0) { return 0 - 1; }
+        if (nn != sn) { return 0 - 1; }
+    }
+    store64(out_next, sn);
+    if (_oid_eq(der, oc, ol, _x509_oid_sha256, 9) == 1) { return 32; }
+    if (_oid_eq(der, oc, ol, _x509_oid_sha384, 9) == 1) { return 48; }
+    if (_oid_eq(der, oc, ol, &_cms_oid_sha512, 9) == 1) { return 64; }
+    return 0 - 1;
+}
+
+# The signature algorithm of a SignerInfo at der[pos .. end), as an X509_SIG_* value, or -1.
+# rsaEncryption (RFC 3370 §3.2, what most signers write) takes its hash from digestAlgorithm
+# (`dig`: 32 / 48 / 64); every other algorithm names its own, which must be the same one —
+# Ed25519's is SHA-512 (RFC 8419 §3.1). The position after it goes through out_next.
+fn _cms_sig_alg(der, end, pos, dig, out_next): i64 {
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, end, pos, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    store64(out_next, sn);
+    var oc = 0;
+    var on = 0;
+    var ol = der_walk(der, sn, sc, DER_TAG_OBJECT_ID, &oc, &on);
+    if (ol < 0) { return 0 - 1; }
+    if (_oid_eq(der, oc, ol, _oid_rsa_encryption, 9) == 1) {
+        if (on != sn) {
+            var nc = 0;
+            var nn = 0;
+            if (der_walk(der, sn, on, DER_TAG_NULL, &nc, &nn) != 0) { return 0 - 1; }
+            if (nn != sn) { return 0 - 1; }
+        }
+        if (dig == 32) { return X509_SIG_RSA_SHA256; }
+        if (dig == 48) { return X509_SIG_RSA_SHA384; }
+        return X509_SIG_RSA_SHA512;
+    }
+    var algo = 0;
+    if (_xp_parse_sig_algid(der, end, pos, &algo) != sn) { return 0 - 1; }
+    var want = 0;                        # SHA-1, or anything added to x509 later: no digest fits
+    if (algo == X509_SIG_RSA_SHA256) { want = 32; }
+    if (algo == X509_SIG_RSA_SHA384) { want = 48; }
+    if (algo == X509_SIG_RSA_SHA512) { want = 64; }
+    if (algo == X509_SIG_ECDSA_SHA256) { want = 32; }
+    if (algo == X509_SIG_ECDSA_SHA384) { want = 48; }
+    if (algo == X509_SIG_RSA_PSS_SHA256) { want = 32; }
+    if (algo == X509_SIG_RSA_PSS_SHA384) { want = 48; }
+    if (algo == X509_SIG_ED25519) { want = 64; }
+    if (want != dig) { return 0 - 1; }
+    return algo;
+}
+
+# The single value of an Attribute's SET OF at der[pos .. end): writes its TLV span through out_v /
+# out_vn. Returns 0, or -1 unless the SET ends the Attribute and holds exactly one value.
+fn _cms_attr_value(der, end, pos, out_v, out_vn): i64 {
+    var vc = 0;
+    var vn = 0;
+    if (der_walk(der, end, pos, DER_TAG_SET, &vc, &vn) < 1) { return 0 - 1; }
+    if (vn != end) { return 0 - 1; }
+    var ic = 0;
+    var inx = 0;
+    if (der_walk(der, vn, vc, load8(der + vc) & 0xFF, &ic, &inx) < 0) { return 0 - 1; }
+    if (inx != vn) { return 0 - 1; }
+    store64(out_v, vc);
+    store64(out_vn, vn);
+    return 0;
+}
+
+# SigningCertificate (`v2` 0) or SigningCertificateV2 (1), RFC 5035 §3 / §5: the value TLV at
+# der[v .. vn). Reads the first certificate identifier, the signer's own. Records in `d` which
+# attribute was there and, for V2, where the certificate's hash is. Returns 0, or -1.
+fn _cms_ess(der, v, vn, v2, d): i64 {
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, vn, v, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    var lc = 0;
+    var ln = 0;
+    if (der_walk(der, sn, sc, DER_TAG_SEQUENCE, &lc, &ln) < 1) { return 0 - 1; }   # SEQUENCE OF
+    var ic = 0;
+    var inx = 0;
+    if (der_walk(der, ln, lc, DER_TAG_SEQUENCE, &ic, &inx) < 1) { return 0 - 1; }
+    var pos = ic;
+    var want = 20;                       # V1: a SHA-1 hash
+    if (v2 == 1) {
+        want = 32;                       # hashAlgorithm DEFAULT sha-256
+        if ((load8(der + pos) & 0xFF) == DER_TAG_SEQUENCE) {
+            want = _cms_digest_alg(der, inx, pos, &pos);
+            if (want < 0) { return 0 - 1; }
+        }
+    }
+    var hc = 0;
+    var hn = 0;
+    if (der_walk(der, inx, pos, DER_TAG_OCTET_STRING, &hc, &hn) != want) { return 0 - 1; }
+    if (v2 == 0) {
+        store64(d + 160, load64(d + 160) | 1);
+        return 0;
+    }
+    store64(d + 160, load64(d + 160) | 2);
+    store64(d + 168, hc);
+    store64(d + 176, want);
+    return 0;
+}
+
+# Walks signedAttrs' attributes der[pos .. end). contentType must equal the message's eContentType
+# and messageDigest be dig_len octets, each present once; the signing-certificate attributes go
+# through _cms_ess; CMSAlgorithmProtection's value span is returned through out_ap / out_apn (0
+# when absent). Each of these may appear once (RFC 5652 §11, RFC 5035 §5.4, RFC 6211 §2) with
+# one value. Others are signed but not understood, and ignored. Returns 0, or -1.
+fn _cms_attrs(der, pos, end, d, out_ap, out_apn): i64 {
+    var seen = 0;
+    var n = 0;
+    while (pos < end) {
+        if (n >= CMS_MAX_ATTRS) { return 0 - 1; }
+        n = n + 1;
+        var ac = 0;
+        var an = 0;
+        if (der_walk(der, end, pos, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0 - 1; }
+        var oc = 0;
+        var on = 0;
+        var ol = der_walk(der, an, ac, DER_TAG_OBJECT_ID, &oc, &on);
+        if (ol < 0) { return 0 - 1; }
+        var which = 0;
+        if (_oid_eq(der, oc, ol, &_cms_oid_at_ctype, 9) == 1) { which = 1; }
+        if (_oid_eq(der, oc, ol, &_cms_oid_at_md, 9) == 1) { which = 2; }
+        if (_oid_eq(der, oc, ol, &_cms_oid_at_ess1, 11) == 1) { which = 4; }
+        if (_oid_eq(der, oc, ol, &_cms_oid_at_ess2, 11) == 1) { which = 8; }
+        if (_oid_eq(der, oc, ol, &_cms_oid_at_algprot, 9) == 1) { which = 16; }
+        if (which != 0) {
+            if ((seen & which) != 0) { return 0 - 1; }
+            seen = seen | which;
+            var v = 0;
+            var vn = 0;
+            if (_cms_attr_value(der, an, on, &v, &vn) != 0) { return 0 - 1; }
+            var c = 0;
+            var cn = 0;
+            if (which == 1) {
+                var cl = der_walk(der, vn, v, DER_TAG_OBJECT_ID, &c, &cn);
+                if (_oid_eq(der, c, cl, der + load64(d + 16), load64(d + 24)) == 0) { return 0 - 1; }
+            }
+            if (which == 2) {
+                if (der_walk(der, vn, v, DER_TAG_OCTET_STRING, &c, &cn) != load64(d + 120)) { return 0 - 1; }
+                store64(d + 152, c);
+            }
+            if (which == 4) { if (_cms_ess(der, v, vn, 0, d) != 0) { return 0 - 1; } }
+            if (which == 8) { if (_cms_ess(der, v, vn, 1, d) != 0) { return 0 - 1; } }
+            if (which == 16) {
+                store64(out_ap, v);
+                store64(out_apn, vn);
+            }
+        }
+        pos = an;
+    }
+    if ((seen & 3) != 3) { return 0 - 1; }       # contentType and messageDigest are mandatory
+    return 0;
+}
+
+# CMSAlgorithmProtection (RFC 6211 §2), the value TLV der[v .. vn):
+#   SEQUENCE { digestAlgorithm, [1] IMPLICIT signatureAlgorithm }
+# Returns 0 when it names digest `dig` and the AlgorithmIdentifier der[sa .. san), else -1. (The
+# alternative [2] macAlgorithm is for AuthenticatedData and is refused.)
+fn _cms_alg_protection(der, v, vn, dig, sa, san): i64 {
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, vn, v, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    var next = 0;
+    if (_cms_digest_alg(der, sn, sc, &next) != dig) { return 0 - 1; }
+    var pc = 0;
+    var pn = 0;
+    var pl = der_walk(der, sn, next, 0xA1, &pc, &pn);
+    if (pl < 1) { return 0 - 1; }
+    if (pn != sn) { return 0 - 1; }
+    var wc = 0;
+    var wn = 0;
+    if (der_walk(der, san, sa, DER_TAG_SEQUENCE, &wc, &wn) != pl) { return 0 - 1; }
+    if (memeq(der + pc, der + wc, pl) == 0) { return 0 - 1; }
+    return 0;
+}
+
+# The one SignerInfo of signerInfos, der[pos .. end), into `d`. Returns 0, or -1.
+fn _cms_signer_info(der, pos, end, d): i64 {
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, end, pos, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    if (sn != end) { return 0 - 1; }             # exactly one signer
+    var c = 0;
+    var cur = 0;
+    if (der_walk(der, sn, sc, DER_TAG_INTEGER, &c, &cur) != 1) { return 0 - 1; }
+    var version = load8(der + c) & 0xFF;
+
+    # SignerIdentifier: its form decides the version (RFC 5652 §5.3).
+    if (version == 1) {
+        var ic = 0;
+        var inx = 0;
+        if (der_walk(der, sn, cur, DER_TAG_SEQUENCE, &ic, &inx) < 0) { return 0 - 1; }
+        var nc = 0;
+        var nn = 0;
+        if (der_walk(der, inx, ic, DER_TAG_SEQUENCE, &nc, &nn) < 0) { return 0 - 1; }
+        var rc = 0;
+        var rn = 0;
+        var rl = der_walk(der, inx, nn, DER_TAG_INTEGER, &rc, &rn);
+        if (rl < 1) { return 0 - 1; }
+        if (rn != inx) { return 0 - 1; }
+        store64(d + 72, ic);
+        store64(d + 80, nn - ic);
+        store64(d + 88, rc);
+        store64(d + 96, rl);
+        cur = inx;
+    } elif (version == 3) {
+        var kc = 0;
+        var kn = 0;
+        var kl = der_walk(der, sn, cur, 0x80, &kc, &kn);   # [0] IMPLICIT OCTET STRING
+        if (kl < 1) { return 0 - 1; }
+        store64(d + 72, kc);
+        store64(d + 80, kl);
+        cur = kn;
+    } else {
+        return 0 - 1;
+    }
+    store64(d + 64, version);
+
+    var dig = _cms_digest_alg(der, sn, cur, &cur);
+    if (dig < 0) { return 0 - 1; }
+    store64(d + 120, dig);
+
+    var ap = 0;
+    var apn = 0;
+    if (cur < sn) {
+        if ((load8(der + cur) & 0xFF) == 0xA0) {
+            var tc = 0;
+            var tn = 0;
+            if (der_walk(der, sn, cur, 0xA0, &tc, &tn) < 0) { return 0 - 1; }
+            if (tn - cur > CMS_MAX_SIGNED_ATTRS) { return 0 - 1; }
+            store64(d + 104, cur);
+            store64(d + 112, tn - cur);
+            if (_cms_attrs(der, tc, tn, d, &ap, &apn) != 0) { return 0 - 1; }
+            cur = tn;
+        }
+    }
+    if (load64(d + 112) == 0) {
+        # RFC 5652 §5.3: only id-data may go without signed attributes.
+        if (_oid_eq(der, load64(d + 16), load64(d + 24), &_cms_oid_data, 9) == 0) { return 0 - 1; }
+    }
+
+    var sa = cur;
+    var algo = _cms_sig_alg(der, sn, cur, dig, &cur);
+    if (algo < 0) { return 0 - 1; }
+    store64(d + 128, algo);
+    if (ap != 0) {
+        if (_cms_alg_protection(der, ap, apn, dig, sa, cur) != 0) { return 0 - 1; }
+    }
+
+    var gc = 0;
+    var gl = der_walk(der, sn, cur, DER_TAG_OCTET_STRING, &gc, &cur);
+    if (gl < 1) { return 0 - 1; }
+    store64(d + 136, gc);
+    store64(d + 144, gl);
+
+    if (cur < sn) {                              # unsignedAttrs [1]: outside the signature
+        var uc = 0;
+        if (der_walk(der, sn, cur, 0xA1, &uc, &cur) < 0) { return 0 - 1; }
+    }
+    if (cur != sn) { return 0 - 1; }
+    return 0;
+}
+
+# cms_parse's walk into the zeroed CMS_SIZE-byte `d`. Returns 0, or -1.
+#   ContentInfo ::= SEQUENCE { id-signedData, [0] EXPLICIT SignedData }
+#   SignedData  ::= SEQUENCE { version, digestAlgorithms SET, encapContentInfo,
+#                              certificates [0] OPTIONAL, crls [1] OPTIONAL, signerInfos SET }
+fn _cms_parse_in(der, der_len, d): i64 {
+    var cc = 0;
+    var cn = 0;
+    if (der_walk(der, der_len, 0, DER_TAG_SEQUENCE, &cc, &cn) < 0) { return 0 - 1; }
+    if (cn != der_len) { return 0 - 1; }
+    var oc = 0;
+    var on = 0;
+    var ol = der_walk(der, cn, cc, DER_TAG_OBJECT_ID, &oc, &on);
+    if (ol < 0) { return 0 - 1; }
+    if (_oid_eq(der, oc, ol, &_cms_oid_signed_data, 9) == 0) { return 0 - 1; }
+    var xc = 0;
+    var xn = 0;
+    if (der_walk(der, cn, on, 0xA0, &xc, &xn) < 0) { return 0 - 1; }
+    if (xn != cn) { return 0 - 1; }
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(der, xn, xc, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0 - 1; }
+    if (sn != xn) { return 0 - 1; }
+
+    # version: 1, 3, 4 or 5 (RFC 5652 §5.1). It follows from what the message holds and decides
+    # nothing here.
+    var vc = 0;
+    var cur = 0;
+    if (der_walk(der, sn, sc, DER_TAG_INTEGER, &vc, &cur) != 1) { return 0 - 1; }
+    var version = load8(der + vc) & 0xFF;
+    if (version < 1) { return 0 - 1; }
+    if (version > 5) { return 0 - 1; }
+    var dc = 0;                                  # digestAlgorithms: a hint for one-pass readers
+    if (der_walk(der, sn, cur, DER_TAG_SET, &dc, &cur) < 0) { return 0 - 1; }
+
+    # encapContentInfo ::= SEQUENCE { eContentType, [0] EXPLICIT OCTET STRING OPTIONAL }
+    var ec = 0;
+    var en = 0;
+    if (der_walk(der, sn, cur, DER_TAG_SEQUENCE, &ec, &en) < 0) { return 0 - 1; }
+    var tc = 0;
+    var tn = 0;
+    var tl = der_walk(der, en, ec, DER_TAG_OBJECT_ID, &tc, &tn);
+    if (tl < 1) { return 0 - 1; }
+    store64(d + 16, tc);
+    store64(d + 24, tl);
+    store64(d + 32, 0 - 1);
+    if (tn != en) {
+        var wc = 0;
+        var wn = 0;
+        if (der_walk(der, en, tn, 0xA0, &wc, &wn) < 0) { return 0 - 1; }
+        if (wn != en) { return 0 - 1; }
+        var pc = 0;
+        var pn = 0;
+        var pl = der_walk(der, wn, wc, DER_TAG_OCTET_STRING, &pc, &pn);
+        if (pl < 0) { return 0 - 1; }
+        if (pn != wn) { return 0 - 1; }
+        store64(d + 32, pc);
+        store64(d + 40, pl);
+    }
+    cur = en;
+
+    if (cur < sn) {
+        if ((load8(der + cur) & 0xFF) == 0xA0) {
+            var kc = 0;
+            var kl = der_walk(der, sn, cur, 0xA0, &kc, &cur);
+            if (kl < 0) { return 0 - 1; }
+            store64(d + 48, kc);
+            store64(d + 56, kl);
+        }
+    }
+    if (cur < sn) {
+        if ((load8(der + cur) & 0xFF) == 0xA1) {
+            var lc = 0;
+            if (der_walk(der, sn, cur, 0xA1, &lc, &cur) < 0) { return 0 - 1; }
+        }
+    }
+    var ic = 0;
+    var inx = 0;
+    if (der_walk(der, sn, cur, DER_TAG_SET, &ic, &inx) < 0) { return 0 - 1; }
+    if (inx != sn) { return 0 - 1; }
+    if (_cms_signer_info(der, ic, inx, d) != 0) { return 0 - 1; }
+    store64(d, der);
+    store64(d + 8, der_len);
+    return 0;
+}
+
+# Parses the DER ContentInfo at `der` (`der_len` bytes, exactly: nothing may follow it) holding
+# SignedData with one signer into the CMS_SIZE-byte struct `out` (cms_alloc). Returns 1, or 0 —
+# with `out` left all zero, which every other function here refuses — when it is malformed or
+# outside the scope in this file's header. Nothing is copied: `der` must outlive `out`. Parsing
+# proves nothing about who made the message; that is cms_verify's answer.
+fn cms_parse(der, der_len, out): i64 {
+    memset(out, 0, CMS_SIZE);
+    if (der == 0) { return 0; }
+    if (der_len < 1) { return 0; }
+    _cms_oids_init();
+    var d[256];                                  # CMS_SIZE
+    memset(&d, 0, CMS_SIZE);
+    if (_cms_parse_in(der, der_len, &d) != 0) { return 0; }
+    memcpy(out, &d, CMS_SIZE);
+    return 1;
+}
+
+# ================================================================
+# The signer
+# ================================================================
+
+# Finds the extension whose OID content is oid[0 .. oid_len) in the certificate DER der[0 .. len),
+# which x509_parse has accepted. Writes its extnValue content span and whether it is critical.
+# Returns 1 if it is there once, 0 if it is absent, -1 if it is repeated or does not parse.
+fn _cms_cert_ext(der, len, oid, oid_len, out_v, out_vn, out_crit): i64 {
+    var cc = 0;
+    var cn = 0;
+    if (der_walk(der, len, 0, DER_TAG_SEQUENCE, &cc, &cn) < 0) { return 0 - 1; }
+    var tc = 0;
+    var tn = 0;
+    if (der_walk(der, cn, cc, DER_TAG_SEQUENCE, &tc, &tn) < 0) { return 0 - 1; }
+    var xc = 0 - 1;                              # extensions [3], the last field of the TBS
+    var xn = 0;
+    var cur = tc;
+    var n = 0;
+    while (cur < tn) {
+        if (n > 12) { return 0 - 1; }
+        n = n + 1;
+        var tag = load8(der + cur) & 0xFF;
+        if (der_walk(der, tn, cur, tag, &xc, &xn) < 0) { return 0 - 1; }
+        cur = xn;
+        if (tag != 0xA3) { xc = 0 - 1; }
+    }
+    if (xc < 0) { return 0; }
+    var lc = 0;
+    var ln = 0;
+    if (der_walk(der, xn, xc, DER_TAG_SEQUENCE, &lc, &ln) < 0) { return 0 - 1; }
+    var found = 0;
+    cur = lc;
+    n = 0;
+    while (cur < ln) {
+        if (n > 64) { return 0 - 1; }
+        n = n + 1;
+        var ec = 0;
+        var en = 0;
+        if (der_walk(der, ln, cur, DER_TAG_SEQUENCE, &ec, &en) < 0) { return 0 - 1; }
+        var oc = 0;
+        var on = 0;
+        var ol = der_walk(der, en, ec, DER_TAG_OBJECT_ID, &oc, &on);
+        if (ol < 0) { return 0 - 1; }
+        if (_oid_eq(der, oc, ol, oid, oid_len) == 1) {
+            if (found == 1) { return 0 - 1; }
+            found = 1;
+            store64(out_crit, 0);
+            var vp = on;
+            var bc = 0;
+            var bn = 0;
+            if (der_walk(der, en, vp, DER_TAG_BOOLEAN, &bc, &bn) == 1) {
+                if ((load8(der + bc) & 0xFF) != 0) { store64(out_crit, 1); }
+                vp = bn;
+            }
+            var vc = 0;
+            var vn = 0;
+            if (der_walk(der, en, vp, DER_TAG_OCTET_STRING, &vc, &vn) < 0) { return 0 - 1; }
+            if (vn != en) { return 0 - 1; }
+            store64(out_v, vc);
+            store64(out_vn, vn);
+        }
+        cur = en;
+    }
+    return found;
+}
+
+# 1 if the parsed certificate `c` is the one message `m`'s SignerInfo names, else 0.
+fn _cms_sid_matches(m, c): i64 {
+    var der = load64(m);
+    var cd = load64(c);
+    if (load64(m + 64) == 1) {
+        if (load64(c + 56) != load64(m + 80)) { return 0; }
+        if (load64(c + 40) != load64(m + 96)) { return 0; }
+        if (memeq(cd + load64(c + 48), der + load64(m + 72), load64(m + 80)) == 0) { return 0; }
+        return memeq(cd + load64(c + 32), der + load64(m + 88), load64(m + 96));
+    }
+    var v = 0;
+    var vn = 0;
+    var crit = 0;
+    if (_cms_cert_ext(cd, load64(c + 8), &_cms_oid_ski, 3, &v, &vn, &crit) != 1) { return 0; }
+    var kc = 0;
+    var kn = 0;
+    if (der_walk(cd, vn, v, DER_TAG_OCTET_STRING, &kc, &kn) != load64(m + 80)) { return 0; }
+    return memeq(cd + kc, der + load64(m + 72), load64(m + 80));
+}
+
+# The `dig`-byte (32 / 48 / 64) SHA-2 digest of data[0 .. len) into `out` (64 bytes). Returns 0.
+fn _cms_hash(dig, data, len, out): i64 {
+    if (dig == 32) { sha256(data, len, out); return 0; }
+    if (dig == 48) { sha384(data, len, out); return 0; }
+    sha512(data, len, out);
+    return 0;
+}
+
+# 1 if content[0 .. len) is the DER of a SET holding a messageDigest attribute: what a signer
+# with signed attributes signs (see _cms_signer_ok).
+fn _cms_looks_like_attrs(content, len): i64 {
+    if (len < 2) { return 0; }
+    var c = 0;
+    var n = 0;
+    if (der_walk(content, len, 0, DER_TAG_SET, &c, &n) < 0) { return 0; }
+    if (n != len) { return 0; }
+    var k = 0;
+    while (c < n) {
+        if (k >= CMS_MAX_ATTRS) { return 1; }
+        k = k + 1;
+        var ac = 0;
+        var an = 0;
+        if (der_walk(content, n, c, DER_TAG_SEQUENCE, &ac, &an) < 0) { return 0; }
+        var oc = 0;
+        var on = 0;
+        var ol = der_walk(content, an, ac, DER_TAG_OBJECT_ID, &oc, &on);
+        if (ol < 0) { return 0; }
+        if (_oid_eq(content, oc, ol, &_cms_oid_at_md, 9) == 1) { return 1; }
+        c = an;
+    }
+    return 0;
+}
+
+# The signer half of a verify: message `m`, whose content is content[0 .. clen), was signed by the
+# key in the parsed certificate `c`. Returns 1, or 0 with the reason in *why.
+fn _cms_signer_ok(m, content, clen, c, why): i64 {
+    var der = load64(m);
+    # A certificate that says what its key is for must allow signing (RFC 5280 §4.2.1.3):
+    # digitalSignature or nonRepudiation.
+    store64(why, CMS_VERR_SIGNER_CERT);
+    var ku = x509_cert_key_usage(c);
+    if ((ku & 0x100) != 0) {
+        if ((ku & 0xC0) == 0) { return 0; }
+    }
+    # SigningCertificateV2: the signer meant this certificate, not another with the same key.
+    var h[64];
+    if ((load64(m + 160) & 2) != 0) {
+        store64(why, CMS_VERR_ATTRS);
+        var el = load64(m + 176);
+        _cms_hash(el, load64(c), load64(c + 8), &h);
+        if (ct_eq_bytes(&h, der + load64(m + 168), el) != 1) { return 0; }
+    }
+
+    # What was signed: the DER of the attribute SET — the [0] IMPLICIT bytes with the SET tag
+    # (RFC 5652 §5.4) — when there is one, and then the content through its messageDigest;
+    # otherwise the content itself.
+    var msg = content;
+    var mlen = clen;
+    var at[8192];                                # CMS_MAX_SIGNED_ATTRS
+    store64(why, CMS_VERR_CONTENT);
+    if (load64(m + 112) != 0) {
+        var dl = load64(m + 120);
+        _cms_hash(dl, content, clen, &h);
+        if (ct_eq_bytes(&h, der + load64(m + 152), dl) != 1) { return 0; }
+        mlen = load64(m + 112);
+        if (mlen > CMS_MAX_SIGNED_ATTRS) { return 0; }       # cms_parse refused it already
+        memcpy(&at, der + load64(m + 104), mlen);
+        store8(&at, DER_TAG_SET);
+        msg = &at;
+    } else {
+        # A signature over attributes, re-presented without them and with their DER as the
+        # content, would verify: the signer never signed that "content". Refuse the shape.
+        if (_cms_looks_like_attrs(content, clen) == 1) { return 0; }
+    }
+
+    store64(why, CMS_VERR_SIGNATURE);
+    var algo = load64(m + 128);
+    var sig = der + load64(m + 136);
+    var sl = load64(m + 144);
+    var raw[96];
+    var is_ec = 0;
+    if (algo == X509_SIG_ECDSA_SHA256) { is_ec = 1; }
+    if (algo == X509_SIG_ECDSA_SHA384) { is_ec = 1; }
+    if (is_ec == 1) {
+        # Ecdsa-Sig-Value ::= SEQUENCE { r, s } to raw r || s at the key's width.
+        var w = 0;
+        if (x509_cert_curve(c) == X509_CURVE_P256) { w = 32; }
+        if (x509_cert_curve(c) == X509_CURVE_P384) { w = 48; }
+        if (w == 0) { return 0; }
+        var rc = 0;
+        var rn = 0;
+        if (der_walk(sig, sl, 0, DER_TAG_SEQUENCE, &rc, &rn) < 0) { return 0; }
+        if (rn != sl) { return 0; }
+        var sp = _ecdsa_der_int_strict(sig, rc, rn, &raw, w);
+        if (sp < 0) { return 0; }
+        if (_ecdsa_der_int_strict(sig, sp, rn, &raw + w, w) != rn) { return 0; }
+        sig = &raw;
+        sl = 2 * w;
+    }
+    if (_x509_sig_ok(algo, msg, mlen, sig, sl, c) != 1) { return 0; }
+    store64(why, CMS_VOK);
+    return 1;
+}
+
+# Resolves which content a verify is about: the message's own when it carries one (and then the
+# caller must not pass another: an answer about the embedded bytes must not read as one about
+# the caller's), else the caller's. Writes its span; returns 1, or 0 when that is not so.
+fn _cms_content(m, content, clen, out_p, out_l): i64 {
+    if (load64(m) == 0) { return 0; }
+    if (load64(m + 32) >= 0) {
+        if ((content != 0) || (clen != 0)) { return 0; }
+        store64(out_p, cms_content_ptr(m));
+        store64(out_l, cms_content_len(m));
+        return 1;
+    }
+    if (content == 0) { return 0; }
+    if (clen < 0) { return 0; }
+    store64(out_p, content);
+    store64(out_l, clen);
+    return 1;
+}
+
+# Verifies that the parsed message `m` was signed with the key of the certificate cert_der[0 ..
+# cert_len), which the caller already trusts for this: no path, validity date or purpose is
+# checked. The certificate must be the one the SignerInfo names. A message that carries its
+# content takes `content` 0 and `content_len` 0; a detached one takes the content. Returns 1, or
+# 0 with a CMS_VERR_* reason through `out_reason` (which may be 0).
+fn cms_verify_signer(m, content, content_len, cert_der, cert_len, out_reason): i64 {
+    var why = CMS_VERR_INPUT;
+    var r = _cms_verify_signer_in(m, content, content_len, cert_der, cert_len, &why);
+    if (out_reason != 0) { store64(out_reason, why); }
+    return r;
+}
+
+fn _cms_verify_signer_in(m, content, content_len, cert_der, cert_len, why): i64 {
+    var p = 0;
+    var n = 0;
+    if (_cms_content(m, content, content_len, &p, &n) == 0) { return 0; }
+    store64(why, CMS_VERR_SIGNER_CERT);
+    if (cert_der == 0) { return 0; }
+    var hdr[64];
+    var buf[2064];
+    var arena = _ac_arena_on(&hdr, &buf, 2064);
+    if (arena == 0) { return 0; }
+    var c = x509_cert_alloc_into(arena);
+    if (c == 0) { return 0; }
+    if (x509_parse_into(cert_der, cert_len, c, arena) != 1) { return 0; }
+    if (_cms_sid_matches(m, c) != 1) { return 0; }
+    return _cms_signer_ok(m, p, n, c, why);
+}
+
+# ================================================================
+# The certificate path and the purpose
+# ================================================================
+
+# 1 if the signer's certificate `c` and message `m` are fit for an RFC 3161 timestamp token:
+#   - the content is id-ct-TSTInfo (§2.4.2), so no other signed message by the same key passes;
+#   - a signing-certificate attribute names the certificate (§2.4.2, RFC 5816);
+#   - extendedKeyUsage is critical and holds id-kp-timeStamping alone (§2.3).
+fn _cms_timestamping_ok(m, c): i64 {
+    if (_oid_eq(load64(m), load64(m + 16), load64(m + 24), &_cms_oid_tst_info, 11) == 0) { return 0; }
+    if (load64(m + 160) == 0) { return 0; }
+    var cd = load64(c);
+    var v = 0;
+    var vn = 0;
+    var crit = 0;
+    if (_cms_cert_ext(cd, load64(c + 8), _oid_ext_key_usage, 3, &v, &vn, &crit) != 1) { return 0; }
+    if (crit != 1) { return 0; }
+    var sc = 0;
+    var sn = 0;
+    if (der_walk(cd, vn, v, DER_TAG_SEQUENCE, &sc, &sn) < 0) { return 0; }
+    if (sn != vn) { return 0; }
+    var oc = 0;
+    var on = 0;
+    var ol = der_walk(cd, sn, sc, DER_TAG_OBJECT_ID, &oc, &on);
+    if (ol < 0) { return 0; }
+    if (on != sn) { return 0; }                  # nothing beside timeStamping
+    if (_oid_eq(cd, oc, ol, &_cms_oid_kp_tsa, 8) == 1) { return 1; }
+    return 0;
+}
+
+# Looks for a path from `leaf` to `root` through the `n` parsed certificates certs[0 .. n), which
+# come in any order and may hold strangers, duplicates and cross-signed twins. Names alone decide
+# the candidates (depth first); each complete path is judged by x509_verify_chain, which checks
+# every signature, date, CA bit, path length and name constraint. At most _CMS_MAX_TRIES paths are
+# judged and _CMS_MAX_STEPS candidates looked at. Returns 1 if a path verifies, else 0.
+fn _cms_path_ok(leaf, certs, n, root, now_unix): i64 {
+    var path: i64[CMS_MAX_PATH];                 # path[0] issued the leaf, path[k] issued path[k - 1]
+    var next: i64[CMS_MAX_PATH + 1];             # the next candidate to try at each depth
+    var inters: i64[CMS_MAX_PATH];
+    var depth = 0;                               # intermediates on the path
+    var steps = 0;
+    var tries = 0;
+    var cur = leaf;
+    next[0] = 0;
+    var fresh = 1;                               # `cur` was just put on the path
+    while (1 == 1) {
+        if (fresh == 1) {
+            fresh = 0;
+            if (_x509_issuer_matches(cur, root) == 1) {
+                var k = 0;
+                while (k < depth) { inters[k] = path[depth - 1 - k]; k = k + 1; }   # root end first
+                if (x509_verify_chain(leaf, &inters, depth, root, now_unix) == 1) { return 1; }
+                tries = tries + 1;
+                if (tries >= _CMS_MAX_TRIES) { return 0; }
+            }
+        }
+        var i = next[depth];
+        var pick = 0 - 1;
+        if (depth < CMS_MAX_PATH) {
+            while (i < n) {
+                steps = steps + 1;
+                if (steps > _CMS_MAX_STEPS) { return 0; }
+                var p = load64(certs + i * 8);
+                var ok = 0;
+                if (x509_cert_is_ca(p) == 1) { ok = _x509_issuer_matches(cur, p); }
+                var j = 0;
+                while (j < depth) {
+                    if (path[j] == p) { ok = 0; }
+                    j = j + 1;
+                }
+                i = i + 1;
+                if (ok == 1) { pick = p; break; }
+            }
+        }
+        next[depth] = i;
+        if (pick >= 0) {
+            path[depth] = pick;
+            depth = depth + 1;
+            next[depth] = 0;
+            cur = pick;
+            fresh = 1;
+        } else {
+            if (depth == 0) { return 0; }
+            depth = depth - 1;
+            cur = leaf;
+            if (depth > 0) { cur = path[depth - 1]; }
+        }
+    }
+    return 0;
+}
+
+# Parses the certificate der[0 .. len) from `arena` and appends it to certs[*n]. One that does not
+# parse is skipped: a message may carry certificates sigil cannot read, and none is trusted for
+# being there. Returns 0.
+fn _cms_add_cert(der, len, certs, n, arena): i64 {
+    var c = x509_cert_alloc_into(arena);
+    if (c == 0) { return 0; }
+    if (x509_parse_into(der, len, c, arena) != 1) { return 0; }
+    store64(certs + load64(n) * 8, c);
+    store64(n, load64(n) + 1);
+    return 0;
+}
+
+# Arena bytes for CMS_MAX_CERTS certificates from the message, as many from the caller, and the
+# root: a 304-byte struct and at most 640 bytes of key and signature blocks each, 31,152 bytes.
+const _CMS_ARENA_BYTES = 32768;
+
+# Verifies the parsed message `m`: the signer's key signed it, the signer's certificate chains to
+# the trusted root root_der[0 .. root_len), every certificate on the path is valid at `now_unix`
+# (Unix seconds; 0 skips the dates), and the signer fits `purpose`.
+#
+# Content: a message that carries it takes `content` 0 and `content_len` 0, and afterwards
+# cms_content_ptr is what was signed; a detached message takes the content here.
+#
+# Certificates: the signer's and the intermediates come from the message and from `extra`,
+# `extra_n` records of { der pointer, length } (16 bytes each, pem_decode_certs_into's format; 0 / 0
+# for none) — needed when the message carries none. Their order does not matter, neither source
+# is trusted, at most CMS_MAX_CERTS of each are read, and a path has at most CMS_MAX_PATH
+# intermediates. The root is the caller's decision and must be a CA certificate.
+#
+# Purpose: CMS_PURPOSE_ANY, or CMS_PURPOSE_TIMESTAMPING, which also requires an RFC 3161 token
+# (content type id-ct-TSTInfo, a signing-certificate attribute) signed by a certificate whose
+# extendedKeyUsage is critical and timeStamping alone. For a token whose certificate has expired
+# since, pass its genTime as `now_unix`; that trusts the authority's own clock, which is what a
+# timestamp is.
+#
+# Returns 1, or 0 with a CMS_VERR_* reason through `out_reason` (which may be 0). Revocation is not
+# checked. Uses about 54 KB of stack.
+fn cms_verify(m, content, content_len, extra, extra_n, root_der, root_len, now_unix, purpose, out_reason): i64 {
+    var why = CMS_VERR_INPUT;
+    var r = _cms_verify_in(m, content, content_len, extra, extra_n, root_der, root_len, now_unix,
+      purpose, &why);
+    if (out_reason != 0) { store64(out_reason, why); }
+    return r;
+}
+
+fn _cms_verify_in(m, content, content_len, extra, extra_n, root_der, root_len, now_unix, purpose, why): i64 {
+    var p = 0;
+    var n = 0;
+    if (_cms_content(m, content, content_len, &p, &n) == 0) { return 0; }
+    if (purpose != CMS_PURPOSE_ANY) {
+        if (purpose != CMS_PURPOSE_TIMESTAMPING) { return 0; }
+    }
+    var hdr[64];
+    var buf[32784];                              # _CMS_ARENA_BYTES + 16 for alignment
+    var arena = _ac_arena_on(&hdr, &buf, _CMS_ARENA_BYTES + 16);
+    if (arena == 0) { return 0; }
+
+    # The root first, so nothing in the message can use up the arena before it.
+    store64(why, CMS_VERR_TRUST);
+    if (root_der == 0) { return 0; }
+    var root = x509_cert_alloc_into(arena);
+    if (root == 0) { return 0; }
+    if (x509_parse_into(root_der, root_len, root, arena) != 1) { return 0; }
+
+    var certs: i64[32];                          # 2 * CMS_MAX_CERTS
+    var cn = 0;
+    var der = load64(m);
+    var cur = load64(m + 48);
+    var end = cur + load64(m + 56);
+    var k = 0;
+    while (cur < end) {
+        if (k >= CMS_MAX_CERTS) { break; }
+        k = k + 1;
+        var cc = 0;
+        var nx = 0;
+        var tag = load8(der + cur) & 0xFF;
+        if (der_walk(der, end, cur, tag, &cc, &nx) < 0) { break; }
+        # CertificateChoices: a Certificate is a SEQUENCE; the others have context tags.
+        if (tag == DER_TAG_SEQUENCE) { _cms_add_cert(der + cur, nx - cur, &certs, &cn, arena); }
+        cur = nx;
+    }
+    if (extra != 0) {
+        k = 0;
+        while (k < extra_n) {
+            if (k >= CMS_MAX_CERTS) { break; }
+            _cms_add_cert(load64(extra + k * 16), load64(extra + k * 16 + 8), &certs, &cn, arena);
+            k = k + 1;
+        }
+    }
+
+    store64(why, CMS_VERR_SIGNER_CERT);
+    var leaf = 0;
+    k = 0;
+    while (k < cn) {
+        if (leaf == 0) {
+            if (_cms_sid_matches(m, certs[k]) == 1) { leaf = certs[k]; }
+        }
+        k = k + 1;
+    }
+    if (leaf == 0) { return 0; }
+
+    if (_cms_signer_ok(m, p, n, leaf, why) != 1) { return 0; }
+    if (purpose == CMS_PURPOSE_TIMESTAMPING) {
+        store64(why, CMS_VERR_PURPOSE);
+        if (_cms_timestamping_ok(m, leaf) != 1) { return 0; }
+    }
+    store64(why, CMS_VERR_TRUST);
+    if (_cms_path_ok(leaf, &certs, cn, root, now_unix) != 1) { return 0; }
+    store64(why, CMS_VOK);
+    return 1;
+}

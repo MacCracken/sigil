@@ -125,6 +125,12 @@ Nothing here is known to be broken; it has not been run where it matters.
 - [ ] **kavach** regenerates its synthetic SGX / TDX fixtures with Intel's quoting-enclave identity (since
       3.14.2 its ATTRIBUTES too: flags `0x11` or `0x15`) and drops
       the type-6 workaround (`_attest_tdx_parse`); its real-quote tests already pass.
+- [ ] **libro** verifies its RFC 3161 tokens with `cms_verify` (CMS_PURPOSE_TIMESTAMPING), and still has to match the
+      token's TSTInfo to the stamped hash. It adds `sha384`, `bignum`, `ecdsa_p384`, `ec_ct`,
+      `ecdsa_p256`, `x509`, `rsa` and `cms` from `src/`, in that order, beside `dist/sigil-mldsa.cyr`; two
+      sigil bundles do not combine.
+- [ ] **kavach** adds the two real v5 quotes to its tests, and grades `TEE_TCB_SVN2` beside `TEE_TCB_SVN` for a TDX
+      1.5 body (Intel's "TD relaunch advised").
 - [ ] **abaco** (`test_ccy_tls.tcyr`) and **bote** (`bote_jwt.tcyr`) stop reading sigil's private init flags.
 - [ ] **Volumes opened by 3.14.0's `luks_open`** keep a loop device that 3.14.1's `luks_close` does not
       detach; detach it by hand once.
@@ -155,10 +161,6 @@ Nothing here is known to be broken; it has not been run where it matters.
 
 **Asked for by consumers** (found at 3.14.2; none was tracked here)
 
-- [ ] **TDX quote v5** (kavach). `tdx_quote_parse` takes v4 only, so quotes from newer Intel software (TD 1.5)
-      cannot be verified.
-- [ ] **A public CMS / PKCS#7 SignedData verify** (libro, for RFC 3161 timestamps). The pieces exist, private to
-      `src/authenticode.cyr`.
 - [ ] **X448 and P-521 key exchange** (cyrius's native TLS, its capability item 6), constant-time. P-521
       certificates, below, share the field code. Large: a minor release of its own.
 
@@ -171,6 +173,9 @@ Nothing here is known to be broken; it has not been run where it matters.
 - [ ] **X.509:** PSS with SHA-512 and RSASSA-PSS keys; enforce the PSS salt length; refuse any repeated
       extension, not only the five sigil reads; codeSigning as an EKU bit; **ECDSA P-521** (one root in a
       stock store needs it).
+- [ ] **CMS:** compare the older SigningCertificate attribute. Its hash is SHA-1; the stdlib has one, but using it
+      would add a stdlib requirement to the bundles. Also several signers, ECDSA with SHA-512, and
+      revocation, if a consumer needs them.
 - [ ] **TEE:** evaluate Intel TCB Info and CRLs in sigil; accept a zero-padded configfs-tsm quote; SEV-SNP report v3+,
       VLEK and a minimum TCB; SGX CPUSVN / MISCSELECT accessors.
 - [ ] **Private keys:** refuse an empty scalar at parse (signing already does); check an embedded public key against the

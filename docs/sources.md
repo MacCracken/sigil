@@ -408,6 +408,17 @@ their specs inline; this file is the cross-module overview.
   `-----END CERTIFICATE-----` block format sigil decodes.
   - https://www.rfc-editor.org/rfc/rfc7468.txt
 
+### CMS SignedData — `src/cms.cyr`
+
+- **RFC 5652** — Cryptographic Message Syntax: §5 SignedData, §5.3 SignerInfo (when signed
+  attributes are mandatory), §5.4 (what is signed), §11 (contentType, messageDigest).
+  - https://www.rfc-editor.org/rfc/rfc5652.txt
+- **RFC 3161** (§2.3 the TSA's certificate, §2.4.2 the token) and **RFC 5816** (its ESSCertIDv2 update).
+- **RFC 5035** — SigningCertificate and SigningCertificateV2; **RFC 6211** — CMSAlgorithmProtection;
+  **RFC 5754** / **RFC 3370** — SHA-2 and RSA algorithm identifiers in CMS; **RFC 8419** — Ed25519.
+- **F. Strenzke, "The CMS signedAttributes attack"** (IETF LAMPS, 2023) — a signature over attributes
+  presented as one over content; `_cms_looks_like_attrs` refuses the shape.
+
 ### Intel SGX DCAP v3 quote — `src/sgx.cyr`
 
 - **Intel SGX TEE Quote Reference Specification (DCAP v3)** —
@@ -419,11 +430,15 @@ their specs inline; this file is the cross-module overview.
   PCK chain shape, QE report binding hash, AK signature
   structure.
 
-### Intel TDX v4 TD-quote — `src/tdx.cyr`
+### Intel TDX v4 / v5 TD-quote — `src/tdx.cyr`
 
 - **Intel Trust Domain Extensions (TDX) Module Specification
-  v1.0 and v1.5** — TDX 1.0 corresponds to att_key_type=2
-  (P-256), TDX 1.5+ corresponds to att_key_type=3 (P-384).
+  v1.0 and v1.5.** The attestation key type is independent of the TDX version: the real
+  TDX 1.5 quotes in `tests/tcyr/tdx_v5.tcyr` use att_key_type 2 (P-256).
+- **Intel Quote Verification Library** (github.com/intel/confidential-computing.tee.dcap.qvl,
+  `QuoteConstants.h`, `QuoteStructures.h`, `Quote.cpp`, `TDRelaunchCheck.cpp`, read 2026-12-11) —
+  quote v5: the body types and sizes, the fields of the 1.5 and extended 1.5 bodies, what the
+  signature covers, and how the two TCB levels are graded.
 - **Intel TDX Quoting Library Specification** — the TD_QUOTE_BODY
   layout (584 bytes, MRTD / MRSEAM / RTMR0..3 / report_data).
 - **Intel PCS QE Identity v4** (api.trustedservices.intel.com, `sgx|tdx/certification/v4/qe/identity`, read

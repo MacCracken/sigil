@@ -50,6 +50,9 @@ lib.cyr (entry point)
   │                       — strict (chains) + lenient (trust bundles, 3.13.7)
   ├── privkey.cyr       EC + Ed25519 private-key parsers (PEM + DER)
   ├── rsa.cyr           RSA PKCS#1 v1.5 verify + sign + keys (RFC 8017)
+  ├── cms.cyr           CMS SignedData verify (RFC 5652): timestamp tokens, detached signatures
+  │                       — cms_verify (signer + path + purpose), cms_verify_signer
+  │                       — shares x509's signature check (_x509_sig_ok) and chain walk
   ├── sgx.cyr           Intel SGX DCAP v3 quote parse + verify
   │                       — sgx_quote_verify_with_pck (per-piece)
   │                       — sgx_quote_verify_full (PCK chain + Intel QE identity; TCB Info /
@@ -57,7 +60,7 @@ lib.cyr (entry point)
   ├── sev_snp.cyr       AMD SEV-SNP attestation report verify
   │                       — snp_report_verify (per-piece)
   │                       — snp_report_verify_full (KDS chain + snp_report_matches_vcek)
-  ├── tdx.cyr           Intel TDX v4 TD-quote verify
+  ├── tdx.cyr           Intel TDX v4 / v5 TD-quote verify (TDX 1.0, 1.5, extended 1.5 bodies)
   │                       — dispatches on att_key_type (P-256 or P-384)
   │                       — tdx_quote_verify_with_pck (per-piece)
   │                       — tdx_quote_verify_full (PCK chain + Intel TD-QE identity; TCB Info /

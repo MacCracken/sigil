@@ -156,8 +156,8 @@ All cryptography implemented in Cyrius — no external crypto libraries:
   caller's Intel root **and** Intel's QE3 identity (3.14.1; both entry points,
   and a debug QE refused, since 3.14.2). TCB Info, the PCK
   CRLs and the enclave policy stay the caller's
-- **`tdx.cyr`** — Intel TDX v4 TD-quote parser (Intel's type-6 certification
-  data since 3.14.1) + verify orchestrators; dispatches on `att_key_type`
+- **`tdx.cyr`** — Intel TDX v4 and v5 TD-quote parser (Intel's type-6 certification
+  data since 3.14.1; v5's TDX 1.0, 1.5 and extended 1.5 bodies) + verify orchestrators; dispatches on `att_key_type`
   (P-256 or P-384); `tdx_quote_verify_full` requires Intel's TD-QE identity.
   A quote must be trimmed to `636 + signature_data_len` (configfs-tsm pads it)
 - **`sev_snp.cyr`** — AMD SEV-SNP attestation report parser (version 2) +
@@ -168,6 +168,12 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 
 ### UEFI Secure Boot (3.10 + 3.11 cycles)
 
+- **`cms.cyr`** — CMS / PKCS#7 SignedData verification (RFC 5652): `cms_parse`, then
+  `cms_verify` (signer, certificate path to your root, purpose) or `cms_verify_signer` (a
+  certificate you already trust). `CMS_PURPOSE_TIMESTAMPING` holds an RFC 3161 timestamp token
+  to its rules. It says who signed the bytes, not what they mean: check the token's
+  TSTInfo (the hash, the nonce) yourself. One signer; SHA-1 is refused; revocation is not
+  checked. `dist/sigil-cms.cyr` is the small bundle for it alone
 - **`authenticode.cyr`** — native UEFI Authenticode PE signing (the sovereign
   `sbsign`): a bottom-up definite-length DER encoder, PKCS#7 / CMS
   `SignedData`, the `SpcIndirectDataContent`, the Authenticode PE hash, and
@@ -353,7 +359,7 @@ itself shipped in 6.0.52).
 
 ### Per-primitive distlib profiles
 
-If you only need one primitive, take one of the thirteen `[lib.<type>]`
+If you only need one primitive, take one of the fourteen `[lib.<type>]`
 profiles instead of the full bundle — each is a compile-verified
 self-contained closure, so a consumer stays inside its initialised-globals
 budget:
@@ -361,11 +367,16 @@ budget:
 ```sh
 cyrius distlib sha          # dist/sigil-sha.cyr — and likewise:
 # argon2  hmac  hkdf  aes  chacha  ed25519  ecdsa  mldsa  x509
-# authenticode  secureboot  tpm
+# cms  authenticode  secureboot  tpm
 ```
 
 The include rules above still apply: a profile bundles only sigil's own
 modules, never the opt-in stdlib ones.
+
+Take **one** bundle per build: they share modules, so a second one redefines
+the first one's functions and the build fails. A consumer that has one and
+needs a little more adds the missing `src/*.cyr` files to its `modules` list
+(after the bundle, in `[lib]` order, `ec_ct` before `ecdsa_p256`).
 
 ## Tests
 
@@ -483,6 +494,9 @@ by sigil ≤ 3.14.0 must be re-signed.
 **v3.14.2 — what that audit left open**: a debug quoting enclave is refused, key
 pins that cannot match are refused, issuer chains can be required, and the
 constant-time code is gated in CI. See [CHANGELOG `[3.14.2]`](CHANGELOG.md).
+**v3.14.3 — CMS signature verification** (`src/cms.cyr`: RFC 3161 timestamp
+tokens, detached signatures) **and TDX quote v5.** See
+[CHANGELOG `[3.14.3]`](CHANGELOG.md).
 
 See [`docs/development/roadmap.md`](docs/development/roadmap.md) for the full
 forward-looking work + backlog, and [`CHANGELOG.md`](CHANGELOG.md) for

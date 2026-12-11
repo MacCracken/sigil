@@ -29,7 +29,8 @@ Sigil is the **single crypto / trust boundary** for AGNOS. It owns:
 - AES-256-GCM (FIPS 197 + NIST SP 800-38D) AEAD
 - ML-DSA-65 (FIPS 204) post-quantum signing (default-on since 3.7.6; `-D SIGIL_PQC` is now a back-compat no-op)
 - X.509 + PEM parsing for TEE attestation
-- TEE attestation orchestrators for Intel SGX DCAP v3, Intel TDX v4, AMD SEV-SNP
+- CMS / PKCS#7 SignedData verification (RFC 5652, `src/cms.cyr`): RFC 3161 timestamp tokens, detached signatures. What the signed content means (a token's TSTInfo) is the caller's
+- TEE attestation orchestrators for Intel SGX DCAP v3, Intel TDX v4 / v5, AMD SEV-SNP
 - Trust chain: boot chain → agent binaries → configs → packages
 - Revocation list management
 - Trust levels, policies, and enforcement modes
@@ -185,9 +186,9 @@ Most cc3-era workarounds documented in earlier sigil versions are now resolved u
 - **Tag filter**: release workflow triggers on semver-only tags. Non-numeric tags do not ship.
 - **Version-verify gate**: release asserts `VERSION == cyrius.cyml version == git tag` before building.
 - **State sync**: release post-hook bumps `docs/development/state.md`. If the hook doesn't, fix the hook — don't hand-maintain state.
-- **⚠ REGENERATE `dist/` LAST, AFTER `cyrius fmt` AND AFTER THE VERSION BUMP — AND REGENERATE ALL FOURTEEN.** Two ways to get a red CI here, both hit on the 3.12.11 cut:
+- **⚠ REGENERATE `dist/` LAST, AFTER `cyrius fmt` AND AFTER THE VERSION BUMP — AND REGENERATE ALL FIFTEEN.** Two ways to get a red CI here, both hit on the 3.12.11 cut:
   1. **fmt after generating.** The bundles are produced from `src/` verbatim, so running `cyrius fmt` on a source file afterwards leaves every bundle containing that module stale by exactly the reformatted lines. CI regenerates and diffs, so it fails on a change that is invisible in `src/`. Order is: edit -> `cyrius fmt` -> bump `VERSION` -> regenerate.
-  2. **Every bundle carries a `# Version:` header, so a VERSION bump alone makes ALL THIRTEEN profiles stale**, not just the ones whose modules you touched. `cyrius distlib` regenerates only the monolith; each profile needs `cyrius distlib <prof>` of its own. Loop them individually — passing several names to one invocation does NOT regenerate them all.
+  2. **Every bundle carries a `# Version:` header, so a VERSION bump alone makes ALL FOURTEEN profiles stale**, not just the ones whose modules you touched. `cyrius distlib` regenerates only the monolith; each profile needs `cyrius distlib <prof>` of its own. Loop them individually — passing several names to one invocation does NOT regenerate them all.
 - **⚠ A new public fn in a bundled module needs a doc comment IMMEDIATELY above its `fn`.** `cyrius doc --check dist/sigil.cyr` requires 0 undocumented, and the association breaks if anything sits between the comment and the `fn` — an `enum`, a blank line, or a comment that documents a neighbouring wrapper instead. Both 3.12.11 additions tripped this.
 
 ## Docs

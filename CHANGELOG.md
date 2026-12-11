@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.3] - 2026-12-10
+
+Two things consumers asked for: CMS signature verification (libro's timestamps) and TDX quote v5. No existing
+behaviour changes; pin unchanged (6.7.18).
+
+### Added
+
+- **CMS / PKCS#7 SignedData verification** (`src/cms.cyr`, RFC 5652). `cms_parse` reads a message;
+  `cms_verify` checks the signer, the certificate path to the caller's root, the dates and the purpose;
+  `cms_verify_signer` checks it against a certificate the caller already trusts. Accessors
+  `cms_content_ptr` / `_len`, `cms_content_type_ptr` / `_len`, `cms_ess_kind`.
+  - Digests SHA-256 / 384 / 512; RSA PKCS#1 v1.5 and PSS, ECDSA P-256 / P-384, Ed25519. SHA-1 is refused. One
+    signer per message; content embedded or detached; certificates in the message or from the caller, in
+    any order.
+  - `CMS_PURPOSE_TIMESTAMPING` holds an RFC 3161 token to its rules: content type TSTInfo, a
+    signing-certificate attribute, a certificate that is critically for timeStamping alone.
+  - ⚠ It says who signed the bytes, not what they mean: a caller checks the token's TSTInfo (the hash, the
+    nonce) itself. Revocation is not checked. A token with only the older SigningCertificate attribute
+    (Sectigo's) verifies, but that attribute holds a SHA-1 hash sigil does not compare; `cms_ess_kind`
+    tells.
+  - Tokens from ten public timestamp authorities were tried: nine verify and Apple's, which is
+    SHA-1, is refused. Four of the nine are in the suite.
+  - Stricter than `openssl cms -verify` on 24 of the test messages, among them signed attributes passed off as
+    plain content (the CMS signedAttributes attack) and a message re-encoded with trailing bytes.
+  - Measured: 7.4 ms to verify a token with three RSA-4096 signatures, and 54 KB of stack. Nothing is allocated. The
+    path search is bounded: a message with fifteen CAs that issued each other is refused in 3 ms.
+- **TDX quote v5** (`src/tdx.cyr`). `tdx_quote_parse` and every verify entry point take v5 quotes with a TDX 1.0, TDX
+  1.5 or extended 1.5 body. New accessors: `tdx_quote_body_type`, `tdx_quote_tee_tcb_svn2_ptr`,
+  `tdx_quote_mrservicetd_ptr` and ten for the extended body; each answers 0 when the body lacks the field.
+  - Two real quotes verify to Intel's root, one per new body. A TDX 1.5 TD has two TCB levels, at launch and now:
+    a policy should grade both.
+- **`dist/sigil-cms.cyr`**, the fifteenth bundle: a consumer of it alone builds to 261 KB.
+- `cms.tcyr`, `cms_real_tokens.tcyr`, `tdx_v5.tcyr` and `fuzz/fuzz_cms.fcyr`; v5 seeds in `fuzz_tee`.
+
+### Changed
+
+- x509's signature check is a function of its own, `_x509_sig_ok`, shared by certificate links and CMS signers.
+  `_ac_arena_on` moved from `authenticode.cyr` to `x509.cyr`. Neither changes an answer.
+- The DCE smoke binary is 244,120 B (242,528 at 3.14.2).
+- No row of the benchmark suite moved by more than 3% against 3.14.2 (best of three interleaved rounds,
+  `benches/history.csv`).
+
+### Consumers
+
+- **libro** can verify a token's signature. Beside `dist/sigil-mldsa.cyr` it adds source modules, not the bundle (two
+  sigil bundles do not combine): `sha384`, `bignum`, `ecdsa_p384`, `ec_ct`, `ecdsa_p256`, `x509`, `rsa`,
+  `cms`, in that order; about 200 KB.
+- **kavach** gets v5 through the entry points it already calls.
+
 ## [3.14.2] - 2026-12-10
 
 The small security items the 3.14.1 audit left open, and three gates so they stay closed. Pin unchanged

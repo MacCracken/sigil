@@ -1,4 +1,4 @@
-# tdx.cyr — Intel TDX v4 TD-quote parser + verify orchestrator.
+# tdx.cyr — Intel TDX v4 / v5 TD-quote parser + verify orchestrator.
 #
 # Sigil 3.2.5 — bite 5 of the TEE attestation arc (origin:
 # `docs/development/3.2-tee-arc.md`).
@@ -6,11 +6,15 @@
 # The quoting enclave that signs a TD-quote (Intel's TD-QE) runs on
 # Intel SGX hardware on the same host, so the AK / PCK / QE-report
 # checks are the SGX ones (see `src/sgx.cyr`). What differs:
-#   • Header byte 0..1: version = 4 (vs SGX's 3)
+#   • Header byte 0..1: version = 4 or 5 (vs SGX's 3)
 #   • Header byte 4..7: tee_type = 0x00000081 (TDX) (vs SGX's
 #     all-zero reserved word)
 #   • Quote body: a 584-byte TD_QUOTE_BODY (vs SGX's 384-byte
-#     EnclaveReport) carrying MRTD / MRSEAM / RTMR0..3 etc.
+#     EnclaveReport) carrying MRTD / MRSEAM / RTMR0..3 etc. A v5
+#     quote puts a 6-byte {type, size} descriptor before it and may
+#     hold a longer body: TDX 1.5 (648 B, adds TEE_TCB_SVN2 and
+#     MRSERVICETD) or extended TDX 1.5 (885 B). Nothing else differs
+#     between v4 and v5.
 #   • Signature section: after the signature and the AK, a v4 quote
 #     carries a Certification Data header {u16 type = 6, u32 size}
 #     — QE Report Certification Data — which wraps the QE report,
@@ -26,8 +30,9 @@
 # 3.14.1, requires Intel's TD-QE identity in the QE report.
 #
 # Both att_key_type variants are supported as of 3.5:
-#   • att_key_type = 2 (ECDSA P-256 / SHA-256) — TDX 1.0 default.
-#   • att_key_type = 3 (ECDSA P-384 / SHA-384) — TDX 1.5+.
+#   • att_key_type = 2 (ECDSA P-256 / SHA-256) — what every real
+#     quote seen here uses, TDX 1.5 included.
+#   • att_key_type = 3 (ECDSA P-384 / SHA-384).
 # In both cases the PCK chain itself is P-256 (Intel's PCK is
 # always P-256 across SGX and TDX); only the AK (which signs the
 # quote body) shifts curves. The AK→QE binding hash in
@@ -83,7 +88,19 @@
 
 const TDX_QUOTE_HEADER_SIZE = 48;
 const TDX_QUOTE_BODY_SIZE = 584;   # TD_QUOTE_BODY
-const TDX_QUOTE_SIGNED_PREFIX_SIZE = 632;   # header + body
+const TDX_QUOTE_SIGNED_PREFIX_SIZE = 632;   # header + body of a v4 quote
+
+# Quote v5: a 6-byte descriptor { body type (u16 LE), body size (u32 LE) } sits between the header
+# and the body, and the AK signs all three. Types and sizes: Intel's Quote Verification Library
+# (confidential-computing.tee.dcap.qvl, QuoteConstants.h / QuoteStructures.h, read 2026-12-11);
+# each larger body is the smaller one with fields added at its end.
+const TDX_QUOTE_VERSION_V5 = 5;
+const TDX_QUOTE_BODY_DESC_SIZE = 6;
+const TDX_BODY_TYPE_TD10 = 2;            # TDX 1.0, 584 B: the body every v4 quote has
+const TDX_BODY_TYPE_TD15 = 3;            # TDX 1.5, 648 B
+const TDX_BODY_TYPE_TD15_EX = 4;         # TDX 1.5 extended, 885 B
+const TDX_QUOTE_BODY_SIZE_TD15 = 648;
+const TDX_QUOTE_BODY_SIZE_TD15_EX = 885;
 
 # Per-attestation-key widths. att_key_type=2 → P-256 (64 B); =3 → P-384 (96 B).
 const TDX_AK_SIZE_P256 = 64;
@@ -154,6 +171,20 @@ const TDX_BODY_OFF_RTMR1 = 376;
 const TDX_BODY_OFF_RTMR2 = 424;
 const TDX_BODY_OFF_RTMR3 = 472;
 const TDX_BODY_OFF_REPORT_DATA = 520;
+# Added by the TDX 1.5 body.
+const TDX_BODY_OFF_TEE_TCB_SVN2 = 584;
+const TDX_BODY_OFF_MRSERVICETD = 600;
+# Added by the extended TDX 1.5 body.
+const TDX_BODY_OFF_VMID = 648;
+const TDX_BODY_OFF_TD_ID = 649;
+const TDX_BODY_OFF_DEV_INFO = 681;
+const TDX_BODY_OFF_INIT_SERVTD_HASH = 729;
+const TDX_BODY_OFF_INIT_SERVTD_ATTRS = 777;
+const TDX_BODY_OFF_INIT_CPU_SVN = 785;
+const TDX_BODY_OFF_INIT_TEE_TCB_SVN = 801;
+const TDX_BODY_OFF_INIT_FMSPC = 817;
+const TDX_BODY_OFF_CUR_SERVTD_HASH = 829;
+const TDX_BODY_OFF_CUR_SERVTD_ATTRS = 877;
 
 # ================================================================
 # TdxQuote struct — 256 bytes
@@ -164,7 +195,7 @@ const TDX_BODY_OFF_REPORT_DATA = 520;
 #   24  att_key_type
 #   32  tee_type
 #   40  header_off (always 0)
-#   48  td_body_off (always 48)
+#   48  td_body_off              — 48, or 54 in a v5 quote (after its descriptor)
 #   56  signature_data_len
 #   64  ecdsa_sig_off            — raw r||s: 64 B (att_key_type 2) or 96 B (3)
 #   72  ak_off                   — Qx||Qy: 64 B (att_key_type 2) or 96 B (3)
@@ -177,7 +208,9 @@ const TDX_BODY_OFF_REPORT_DATA = 520;
 #                                  (5 = PCK chain); the outer one is always 6
 #  120  qe_cert_data_off
 #  128  qe_cert_data_len
-#  136..255  reserved
+#  136  body_type                — TDX_BODY_TYPE_*; TD10 for every v4 quote
+#  144  signed_len               — header .. body: what the AK signs
+#  152..255  reserved
 # ================================================================
 
 # Allocate a zeroed 256-byte TdxQuote struct to pass as `out` to `tdx_quote_parse`.
@@ -235,14 +268,15 @@ fn _tdx_eq_hex(p, hex, n): i64 {
 fn tdx_quote_buf(q): i64                { return load64(q + 0); }
 # Accessor: the quote length in bytes, as given to `tdx_quote_parse`.
 fn tdx_quote_buf_len(q): i64            { return load64(q + 8); }
-# Accessor: header `version` (u16 at quote +0); 4 after a successful parse.
+# Accessor: header `version` (u16 at quote +0); 4 or 5 after a successful parse.
 fn tdx_quote_version(q): i64            { return load64(q + 16); }
 # Accessor: header `att_key_type` (u16 at quote +2): 2 = ECDSA P-256, 3 = ECDSA P-384.
 fn tdx_quote_att_key_type(q): i64       { return load64(q + 24); }
 # Accessor: header `tee_type` (u32 at quote +4); 0x81 (TDX) after a successful parse.
 fn tdx_quote_tee_type(q): i64           { return load64(q + 32); }
 
-# Accessor: pointer to the 584-byte TD_QUOTE_BODY at quote +48, inside the caller's buffer.
+# Accessor: pointer to the TD body inside the caller's buffer: at quote +48, or +54 in a v5 quote.
+# Its first 584 bytes have one layout in every body type (see `tdx_quote_body_type`).
 fn tdx_quote_td_body_ptr(q): i64        { return load64(q + 0) + load64(q + 48); }
 
 # Accessor: pointer to the 48-byte MRSEAM (TDX module measurement) at TD body +16.
@@ -277,11 +311,65 @@ fn tdx_quote_td_attributes_ptr(q): i64  { return tdx_quote_td_body_ptr(q) + TDX_
 # Accessor: pointer to the 8-byte XFAM (extended-features-available mask) at TD body +128.
 fn tdx_quote_xfam_ptr(q): i64           { return tdx_quote_td_body_ptr(q) + TDX_BODY_OFF_XFAM; }
 
+# Accessor: which TD body the quote holds, TDX_BODY_TYPE_TD10 (every v4 quote), _TD15 or _TD15_EX;
+# 0 for a struct `tdx_quote_parse` did not fill.
+fn tdx_quote_body_type(q): i64          { return load64(q + 136); }
+
+# Pointer to the field at body offset `off` of a quote whose body is type `min_type` or a later
+# one, else 0: a field the body does not have is never read as bytes of what follows it.
+fn _tdx_body_field(q, min_type, off): i64 {
+    if (load64(q + 136) < min_type) { return 0; }
+    return tdx_quote_td_body_ptr(q) + off;
+}
+# Accessor: pointer to the 16-byte TEE_TCB_SVN2, or 0 for a TDX 1.0 body. It is the TDX module's
+# TCB level now; TEE_TCB_SVN is the level the TD was launched at, and the two differ after the
+# module was updated under a running TD. A TCB policy grades both: Intel's library answers "TD
+# relaunch advised" when only the launch level is out of date.
+fn tdx_quote_tee_tcb_svn2_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15, TDX_BODY_OFF_TEE_TCB_SVN2); }
+# Accessor: pointer to the 48-byte MRSERVICETD, the hash of the service TDs (a migration TD, say)
+# bound to this one, or 0 for a TDX 1.0 body. Non-zero bytes mean another TD can act on this one,
+# which a relying party's policy has to allow on purpose.
+fn tdx_quote_mrservicetd_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15, TDX_BODY_OFF_MRSERVICETD); }
+
+# The extended TDX 1.5 body's fields. Each accessor returns a pointer into the caller's buffer, or 0
+# for any other body.
+# Accessor: pointer to VMID (1 byte): 0 for an unpartitioned TD or its L1 VMM, else the TD VM's index.
+fn tdx_quote_vmid_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_VMID); }
+# Accessor: pointer to the 32-byte TD_ID, this TD instance's unique identifier.
+fn tdx_quote_td_id_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_TD_ID); }
+# Accessor: pointer to the 48-byte DEV_INFO, a hash of the information about the TD's devices.
+fn tdx_quote_dev_info_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_DEV_INFO); }
+# Accessor: pointer to the 48-byte hash of the service TDs bound when the TD was created.
+fn tdx_quote_init_servtd_hash_ptr(q): i64 {
+    return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_INIT_SERVTD_HASH);
+}
+# Accessor: pointer to the 8-byte attributes of the service TD bound when the TD was created.
+fn tdx_quote_init_servtd_attributes_ptr(q): i64 {
+    return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_INIT_SERVTD_ATTRS);
+}
+# Accessor: pointer to the 16-byte CPUSVN of the platform the TD was created on.
+fn tdx_quote_init_cpu_svn_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_INIT_CPU_SVN); }
+# Accessor: pointer to the 16-byte TEE_TCB_SVN of the platform the TD was created on.
+fn tdx_quote_init_tee_tcb_svn_ptr(q): i64 {
+    return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_INIT_TEE_TCB_SVN);
+}
+# Accessor: pointer to the 12-byte FMSPC field of the platform the TD was created on.
+fn tdx_quote_init_fmspc_ptr(q): i64 { return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_INIT_FMSPC); }
+# Accessor: pointer to the 48-byte hash of the service TDs bound now.
+fn tdx_quote_cur_servtd_hash_ptr(q): i64 {
+    return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_CUR_SERVTD_HASH);
+}
+# Accessor: pointer to the 8-byte attributes of the service TD bound now.
+fn tdx_quote_cur_servtd_attributes_ptr(q): i64 {
+    return _tdx_body_field(q, TDX_BODY_TYPE_TD15_EX, TDX_BODY_OFF_CUR_SERVTD_ATTRS);
+}
+
 # Accessor: pointer to the attestation key (AK), raw big-endian Qx||Qy: 64 B for P-256,
 # 96 B for P-384 (see `tdx_quote_ak_size`).
 fn tdx_quote_ak_ptr(q): i64             { return load64(q + 0) + load64(q + 72); }
-# Accessor: pointer to the AK's signature (raw big-endian r||s) over header || TD body
-# (632 B): 64 B for P-256, 96 B for P-384 (see `tdx_quote_ecdsa_sig_size`).
+# Accessor: pointer to the AK's signature (raw big-endian r||s) over the header, the v5 body
+# descriptor if any, and the TD body: 64 B for P-256, 96 B for P-384 (see
+# `tdx_quote_ecdsa_sig_size`).
 fn tdx_quote_ecdsa_sig_ptr(q): i64      { return load64(q + 0) + load64(q + 64); }
 
 # Per-att_key_type widths. The signature section's `ecdsa_sig` and
@@ -369,12 +457,13 @@ fn tdx_quote_qe_identity_is_intel(q): i64 {
 # tdx_quote_parse — single-pass linear walk.
 # ================================================================
 
-# Parse a TDX v4 quote (`buf_len` bytes at `buf`, exactly the quote: no padding after its
-# signature section) into the 256-byte TdxQuote at `out`. The signature section must be Intel's
-# v4 layout: sig || AK || Certification Data type 6 wrapping the QE report, its signature, the
-# auth data and the inner certification data. Returns 1 on success; 0 if malformed or
-# unsupported (version != 4, tee_type != 0x81, att_key_type not 2/3, outer type != 6, or bad
-# lengths). Byte fields are not copied: accessors point into `buf`, which must outlive `out`.
+# Parse a TDX v4 or v5 quote (`buf_len` bytes at `buf`, exactly the quote: no padding after its
+# signature section) into the 256-byte TdxQuote at `out`. A v5 quote names its TD body (TDX 1.0,
+# 1.5 or extended 1.5) and the size must be that body's. The signature section must be Intel's v4
+# layout, which v5 keeps: sig || AK || Certification Data type 6 wrapping the QE report, its
+# signature, the auth data and the inner certification data. Returns 1 on success; 0 if malformed
+# or unsupported (another version, tee_type != 0x81, an SGX or unknown body, att_key_type not 2/3,
+# outer type != 6, or bad lengths). Byte fields are not copied: accessors point into `buf`, which must outlive `out`.
 # On 0, `out` is left all zero, which every verify entry point refuses.
 fn tdx_quote_parse(buf, buf_len, out): i64 {
     memset(out, 0, 256);
@@ -385,7 +474,9 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
     var att_key_type = _tdx_load_u16(buf, 2);
     var tee_type     = _tdx_load_u32(buf, 4);
 
-    if (version != TDX_QUOTE_VERSION_V4) { return 0; }
+    if (version != TDX_QUOTE_VERSION_V4) {
+        if (version != TDX_QUOTE_VERSION_V5) { return 0; }
+    }
     if (att_key_type != TDX_ATT_KEY_TYPE_ECDSA_P256) {
         if (att_key_type != TDX_ATT_KEY_TYPE_ECDSA_P384) { return 0; }
     }
@@ -402,8 +493,24 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
     # Nothing is stored into `out` until every check has passed (bottom of the function), so
     # a refused quote leaves no buffer pointer for a verify call to use (3.14.1, TEE-3).
 
+    # Where the TD body is and how long: fixed in v4, described in v5. TDX_MIN_QUOTE_SIZE, longer
+    # than a v4 header and body, puts the descriptor inside the buffer.
+    var body_type = TDX_BODY_TYPE_TD10;
+    var body_off = TDX_QUOTE_HEADER_SIZE;
+    var body_size = TDX_QUOTE_BODY_SIZE;
+    if (version == TDX_QUOTE_VERSION_V5) {
+        body_type = _tdx_load_u16(buf, TDX_QUOTE_HEADER_SIZE);
+        body_off = TDX_QUOTE_HEADER_SIZE + TDX_QUOTE_BODY_DESC_SIZE;
+        body_size = 0;
+        if (body_type == TDX_BODY_TYPE_TD10) { body_size = TDX_QUOTE_BODY_SIZE; }
+        if (body_type == TDX_BODY_TYPE_TD15) { body_size = TDX_QUOTE_BODY_SIZE_TD15; }
+        if (body_type == TDX_BODY_TYPE_TD15_EX) { body_size = TDX_QUOTE_BODY_SIZE_TD15_EX; }
+        if (body_size == 0) { return 0; }
+        if (_tdx_load_u32(buf, TDX_QUOTE_HEADER_SIZE + 2) != body_size) { return 0; }
+    }
+
     # signature_data_len
-    var sig_len_off = TDX_QUOTE_HEADER_SIZE + TDX_QUOTE_BODY_SIZE;
+    var sig_len_off = body_off + body_size;
     if (sig_len_off + 4 > buf_len) { return 0; }
     var sig_data_len = _tdx_load_u32(buf, sig_len_off);
     var sig_data_off = sig_len_off + 4;
@@ -468,7 +575,7 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
     store64(out + 24, att_key_type);
     store64(out + 32, tee_type);
     store64(out + 40, 0);
-    store64(out + 48, TDX_QUOTE_HEADER_SIZE);
+    store64(out + 48, body_off);
     store64(out + 56, sig_data_len);
     store64(out + 64, ecdsa_sig_off);
     store64(out + 72, ak_off);
@@ -479,6 +586,8 @@ fn tdx_quote_parse(buf, buf_len, out): i64 {
     store64(out + 112, cert_type);
     store64(out + 120, cur + 6);
     store64(out + 128, cert_len);
+    store64(out + 136, body_type);
+    store64(out + 144, body_off + body_size);
 
     return 1;
 }
@@ -495,15 +604,15 @@ const TDX_QE_REPORT_OFF_REPORT_DATA = 320;
 # Concurrency (audit H2): this path keeps NO module-level mutable state.
 # The binding hash is streamed (SHA-256 or SHA-384 over AK then
 # qe_auth_data) into per-call stack locals, and the AK signature is
-# checked directly over the contiguous 632-byte signed prefix in the
-# caller's quote buffer. The pre-fix shared `_tdxv_*` scratch let a
+# checked directly over the contiguous signed prefix (header to the end
+# of the TD body) in the caller's quote buffer. The pre-fix shared `_tdxv_*` scratch let a
 # concurrent verify replace one call's binding hash between hashing and
 # compare, so a forged AK riding a replayed genuine QE report could be
 # accepted.
 
 # Verify a successfully parsed quote against a caller-trusted PCK key (`pck_pk`: 64-byte BE
 # P-256 Qx||Qy): PCK sig over the QE report, AK binding in QE report_data, AK sig over
-# header || TD body (632 B); the AK steps use SHA-384 / P-384 when att_key_type is 3.
+# the header, the v5 body descriptor and the TD body; the AK steps use SHA-384 / P-384 when att_key_type is 3.
 # The QE report must also be Intel's (`tdx_quote_qe_identity_is_intel`; 3.14.2 — before, a
 # caller had to ask for that itself): the PCK certifies any enclave with PROVISIONKEY, so the
 # signatures alone say nothing about who made the AK. Returns 1 iff all pass, else 0.
@@ -576,22 +685,22 @@ fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
     }
     if (diff != 0) { return 0; }
 
-    # Step 3 — AK signs the quote body (header || TD report body, 632 B).
-    # tdx_quote_parse fixes the header at +0 and the TD body at +48 of
-    # the caller's buffer, so the signed prefix is contiguous there;
+    # Step 3 — AK signs the quote body: header || TD body (632 B) in v4,
+    # header || body descriptor || TD body in v5. tdx_quote_parse recorded
+    # where that ends; it is contiguous from +0 of the caller's buffer, so
     # verify it in place (no shared copy). ecdsa_p256_verify for
     # type=2, ecdsa_p384_verify for type=3.
     var buf = tdx_quote_buf(quote);
     var ecdsa_sig = tdx_quote_ecdsa_sig_ptr(quote);
     if (att_key_type == TDX_ATT_KEY_TYPE_ECDSA_P384) {
         if (ecdsa_p384_verify(ak, buf,
-            TDX_QUOTE_SIGNED_PREFIX_SIZE,
+            load64(quote + 144),
             ecdsa_sig) != 1) {
             return 0;
         }
     } else {
         if (ecdsa_p256_verify(ak, buf,
-            TDX_QUOTE_SIGNED_PREFIX_SIZE,
+            load64(quote + 144),
             ecdsa_sig) != 1) {
             return 0;
         }
@@ -645,7 +754,7 @@ fn tdx_quote_verify_full(quote, root_ca_der, root_ca_der_len, now_unix): i64 {
     return tdx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, 0);
 }
 
-# Verify a parsed TDX v4 quote end to end: the in-quote PCK chain (inner certification data
+# Verify a parsed TDX v4 or v5 quote end to end: the in-quote PCK chain (inner certification data
 # type 5, PEM) must chain to the caller's Intel SGX Root CA (`root_ca_der`), the QE report must
 # be Intel's TD-QE (`tdx_quote_qe_identity_is_intel`: qe_vendor_id, MRSIGNER, ISVPRODID 2), and
 # the three `tdx_quote_verify_with_pck` checks must pass under the PCK leaf's key. Returns 1 iff
