@@ -139,8 +139,11 @@ From `CLAUDE.md`:
   Keep crypto working buffers function-local and wipe secret ones
   explicitly before every return. (Until 3.14.0 they were banked
   per `cbank()` lane — retired, [ADR 0010](docs/adr/0010-retire-the-crypto-lanes.md).)
-- `fl_alloc` + `fl_free` for per-call scratch; bump `alloc()`
-  for init-once tables. Never `free()` a bump-allocated block.
+- Anything kept for the life of the process stays off the bump
+  heap, because `alloc_reset()` gives that memory away. Use a
+  static `u8[N]` array, or `_sigil_table_alloc` for tens of KB or
+  more. `fl_alloc` + `fl_free` for per-call scratch. Never
+  `free()` an `alloc()` block.
 
 ## Documentation Discipline
 

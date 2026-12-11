@@ -1,0 +1,298 @@
+# alloc_reset.tcyr — sigil's primitives give the same answers after alloc_reset() (3.14.5).
+#
+# THE DEFECT (issue 2026-12-10-bayan-tables-on-the-bump-heap-do-not-survive-alloc-reset). A table
+# sigil builds once and keeps for the life of the process must not live on the bump heap:
+# alloc_reset() zeroes that memory and hands it out again, while the table's "published" flag is a
+# global and survives, so the table is never rebuilt. Through 3.14.4 the SHA-NI, BLAKE2b, Ed25519,
+# P-256, P-384 and PEM tables were there: after a reset SHA-256 on SHA-NI, HMAC-SHA-256 and BLAKE2b
+# returned a wrong digest with no error, Ed25519 key generation returned an all-zero public key,
+# the verifies refused genuine signatures, the ECDSA signs failed or crashed, and the PEM decoder
+# refused good certificates.
+#
+# Each primitive runs three times against known answers: on first use (which builds its tables),
+# after a reset that left the memory zeroed, and after a reset whose memory the program has taken
+# back and filled with 0x55. The refill covers every byte handed out before the reset (checked),
+# so no table can sit above it, and it is checked again at the end: sigil must not write into
+# memory it no longer owns.
+#
+# On 3.14.4 the second and third passes fail in every primitive named above, ECDH included.
+#
+# Not covered, because it is still broken: the handle-less Poly1305 stream on the main thread, whose
+# thread-local block cyrius's thread_local_init keeps on the bump heap (roadmap section 3).
+#
+# Nothing here keeps a pointer into the bump heap across a reset: every buffer is static.
+
+include "src/lib.cyr"
+
+var AR_PEM = "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVOgAwIBAgIUWnws27Sf42XyjJ1B4hGV21snkQowCgYIKoZIzj0EAwIw\nKzEpMCcGA1UEAwwgU2lnaWwgUC0yNTYgQ29sZC1TdGFydCBUZXN0IENlcnQwIBcN\nMjYxMDAxMTcwMDM1WhgPMjEyNjA5MDcxNzAwMzVaMCsxKTAnBgNVBAMMIFNpZ2ls\nIFAtMjU2IENvbGQtU3RhcnQgVGVzdCBDZXJ0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAE91uSq2UI17BNONqiq0O+HB+hWycS6mJFSr35/qOwJXl4fWcSnBAoLUyG\nzdwf5ylECRY1AHGjQEN+t41s521+6aNTMFEwHQYDVR0OBBYEFLsSybwhPeIqZDHh\nBC0D9JlM6i+oMB8GA1UdIwQYMBaAFLsSybwhPeIqZDHhBC0D9JlM6i+oMA8GA1Ud\nEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgY3eI1OePhkwZ7+k/TBrXOGaS\nETS/u64E+mFD/nWO1OQCIC8+tybmMBRWHaAbbawsztoelGyPRp8r2v/AlVCJ9SKN\n-----END CERTIFICATE-----\n";
+
+const AR_PIECE = 4096;
+const AR_PIECES = 2048;              # 8 MB: what it took to reach the SHA-NI table in the report
+const AR_FILL = 0x55;
+
+var _ar_piece: i64[2048];            # the refill's blocks
+var _ar_o: u8[256];                  # outputs
+var _ar_want: u8[256];
+var _ar_pk: u8[2048];                # ML-DSA-65 public key of the first pass
+var _ar_pk1: u8[2048];
+var _ar_sk: u8[4096];
+var _ar_msig: u8[3312];
+var _ar_pool: u8[2048];
+var _ar_der1: u8[1024];              # the certificate as the first pass decoded it
+var _ar_der1_len = 0;
+var _ar_scratch = 0;                 # _sigil_lazy_scratch's slot
+
+fn _ar_hexval(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+
+# dst = the bytes of the lowercase hex string `s`; returns how many. (hex_decode allocates.)
+fn _ar_unhex(dst, s): i64 {
+    var n = strlen(s) / 2;
+    var i = 0;
+    while (i < n) {
+        store8(dst + i, (_ar_hexval(load8(s + 2 * i) & 0xFF) << 4) | _ar_hexval(load8(s + 2 * i + 1) & 0xFF));
+        i = i + 1;
+    }
+    return n;
+}
+
+# 1 if the bytes at p are exactly the hex string `s`.
+fn _ar_is(p, s): i64 {
+    var n = _ar_unhex(&_ar_want, s);
+    return memeq(p, &_ar_want, n);
+}
+
+fn _ar_sha256_rows(path): i64 {
+    sha256("abc", 3, &_ar_o);
+    assert_eq(_ar_is(&_ar_o, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), 1, path);
+    hmac_sha256("key", 3, "abc", 3, &_ar_o);
+    assert_eq(_ar_is(&_ar_o, "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab"), 1,
+      "hmac_sha256 on that path");
+    return 0;
+}
+
+fn _ar_hashes(): i64 {
+    _ar_sha256_rows("sha256, the path this CPU takes");
+    var natural = _sha_ni_cache;
+    _sha_ni_cache = 0;
+    _ar_sha256_rows("sha256, software path");
+    _sha_ni_cache = natural;
+    sha384("abc", 3, &_ar_o);
+    assert_eq(_ar_is(&_ar_o, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"), 1, "sha384");
+    sha512("abc", 3, &_ar_o);
+    assert_eq(_ar_is(&_ar_o, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"), 1, "sha512");
+    assert_eq(blake2b("abc", 3, &_ar_o, 32), 0, "blake2b returns 0");
+    assert_eq(_ar_is(&_ar_o, "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"), 1, "blake2b-256");
+    return 0;
+}
+
+fn _ar_gcm_rows(path): i64 {
+    var z[32];
+    var tag[16];
+    memset(&z, 0, 32);
+    assert_eq(aes_gcm_encrypt(&z, &z, 0, 0, &z, 16, &_ar_o, &tag), 0, path);
+    assert_eq(_ar_is(&_ar_o, "cea7403d4d606b6e074ec5d3baf39d18"), 1, "GCM test case 14 ciphertext");
+    assert_eq(_ar_is(&tag, "d0d1c8a799996bf0265b98b5d48ab919"), 1, "and tag");
+    assert_eq(aes_gcm_decrypt(&z, &z, 0, 0, &_ar_o, 16, &tag, &_ar_o), 0, "decrypts");
+    assert_eq(memeq(&_ar_o, &z, 16), 1, "to the plaintext");
+    return 0;
+}
+
+fn _ar_aead(): i64 {
+    _ar_gcm_rows("aes_gcm_encrypt, the path this CPU takes");
+    var ni = _aes_ni_cache;
+    var cl = _ghash_clmul_ok;
+    _aes_ni_cache = 0;
+    _ghash_clmul_ok = 0;
+    _ar_gcm_rows("aes_gcm_encrypt, software path");
+    _aes_ni_cache = ni;
+    _ghash_clmul_ok = cl;
+    return 0;
+}
+
+fn _ar_25519(): i64 {
+    var seed[32];
+    var sk[64];
+    var pk[32];
+    var sig[64];
+    # RFC 8032 §7.1 TEST 2 (message 0x72)
+    _ar_unhex(&seed, "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    memset(&pk, 0xAA, 32);
+    assert_eq(ed25519_keypair(&seed, &sk, &pk), 0, "ed25519_keypair returns 0");
+    assert_eq(_ar_is(&pk, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"), 1, "with the right public key");
+    assert_eq(ed25519_sign(&sk, "r", 1, &sig), 0, "ed25519_sign returns 0");
+    assert_eq(_ar_is(&sig, "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"), 1, "with the RFC's signature");
+    # The verify's own inputs, not the outputs above, so a sign failure cannot hide it.
+    _ar_unhex(&pk, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    _ar_unhex(&sig, "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+    assert_eq(ed25519_verify(&pk, "r", 1, &sig), 1, "ed25519_verify accepts it");
+    store8(&sig + 40, load8(&sig + 40) ^ 1);
+    assert_eq(ed25519_verify(&pk, "r", 1, &sig), 0, "and refuses it damaged");
+    memset(&sig, 0, 64);
+    assert_eq(ed25519_verify(&pk, "r", 1, &sig), 0, "and refuses an all-zero one");
+    # TEST 1 (empty message): decoding this key needs sqrt(-1), TEST 2's does not.
+    _ar_unhex(&pk, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    _ar_unhex(&sig, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    assert_eq(ed25519_verify(&pk, 0, 0, &sig), 1, "ed25519_verify on a key that needs sqrt(-1)");
+    var B[128];
+    _ar_unhex(&pk, "5866666666666666666666666666666666666666666666666666666666666666");
+    assert_eq(ge_from_bytes(&B, &pk), 0, "ge_from_bytes decodes the base point");
+    assert_eq(memeq(&B, _ed_B, 128), 1, "to the one sigil keeps");
+    # RFC 7748 §6.1 (Alice)
+    _ar_unhex(&seed, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    assert_eq(x25519_base(&seed, &_ar_o), 0, "x25519_base returns 0");
+    assert_eq(_ar_is(&_ar_o, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"), 1, "with Alice's public key");
+    return 0;
+}
+
+# ECDSA against RFC 6979 A.2.5 / A.2.6 ("sample"), and ECDH d·Q on the same key.
+fn _ar_ec_verify(w): i64 {
+    var pk[96];
+    var sig[96];
+    if (w == 32) {
+        _ar_unhex(&pk, "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+        _ar_unhex(&sig, "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+        assert_eq(ecdsa_p256_verify(&pk, "sample", 6, &sig), 1, "ecdsa_p256_verify accepts a good signature");
+        store8(&sig + 40, load8(&sig + 40) ^ 1);
+        assert_eq(ecdsa_p256_verify(&pk, "sample", 6, &sig), 0, "and refuses it damaged");
+        memset(&sig, 0, 64);
+        assert_eq(ecdsa_p256_verify(&pk, "sample", 6, &sig), 0, "and refuses an all-zero one");
+        return 0;
+    }
+    _ar_unhex(&pk, "ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720");
+    _ar_unhex(&sig, "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8");
+    assert_eq(ecdsa_p384_verify(&pk, "sample", 6, &sig), 1, "ecdsa_p384_verify accepts a good signature");
+    store8(&sig + 60, load8(&sig + 60) ^ 1);
+    assert_eq(ecdsa_p384_verify(&pk, "sample", 6, &sig), 0, "and refuses it damaged");
+    memset(&sig, 0, 96);
+    assert_eq(ecdsa_p384_verify(&pk, "sample", 6, &sig), 0, "and refuses an all-zero one");
+    return 0;
+}
+
+fn _ar_ec_secret(w): i64 {
+    var d[48];
+    var peer[97];
+    var sig[96];
+    store8(&peer, 4);
+    if (w == 32) {
+        _ar_unhex(&d, "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+        _ar_unhex(&peer + 1, "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+        assert_eq(ecdh_p256_shared(&d, &peer, 65, &_ar_o), 0, "ecdh_p256_shared returns 0");
+        assert_eq(_ar_is(&_ar_o, "2388ee990c93c4bb757203225b7786d69950d2f0de43cdf23dc71f5efaa169c8"), 1, "with d·Q's x");
+        assert_eq(ecdsa_p256_sign(&d, "sample", 6, &sig), 0, "ecdsa_p256_sign returns 0");
+        assert_eq(_ar_is(&sig, "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"), 1, "with the RFC's signature");
+        return 0;
+    }
+    _ar_unhex(&d, "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5");
+    _ar_unhex(&peer + 1, "ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720");
+    assert_eq(ecdh_p384_shared(&d, &peer, 97, &_ar_o), 0, "ecdh_p384_shared returns 0");
+    assert_eq(_ar_is(&_ar_o, "905b8f97a03235c5cb1752a7984727c2e978287ee1afbaafa89e5ca1d4c601702c1c5f5ed8f12ec243da8281f12932a8"), 1, "with d·Q's x");
+    assert_eq(ecdsa_p384_sign(&d, "sample", 6, &sig), 0, "ecdsa_p384_sign returns 0");
+    assert_eq(_ar_is(&sig, "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8"), 1, "with the RFC's signature");
+    return 0;
+}
+
+# The PEM decoder, then the parser on what it decoded. `first` keeps the certificate.
+fn _ar_pem_x509(first): i64 {
+    var plen = strlen(AR_PEM);
+    var chain[16];
+    assert_eq(pem_count_cert_blocks(AR_PEM, plen), 1, "pem_count_cert_blocks: 1");
+    var n = pem_decode_certs_into(AR_PEM, plen, &chain, 1, &_ar_pool, 2048);
+    assert_eq(n, 1, "pem_decode_certs_into: 1");
+    if (n != 1) { return 0; }
+    var der = load64(&chain);
+    var dlen = load64(&chain + 8);
+    if (first == 1) {
+        _ar_der1_len = dlen;
+        memcpy(&_ar_der1, der, dlen);
+    }
+    assert_eq(dlen, _ar_der1_len, "a certificate of the right length");
+    assert_eq(memeq(der, &_ar_der1, _ar_der1_len), 1, "and contents");
+    var c = x509_cert_alloc();
+    assert_eq(x509_parse(der, dlen, c), 1, "x509_parse accepts it");
+    assert_eq(x509_cert_curve(c), X509_CURVE_P256, "on P-256");
+    return 0;
+}
+
+# The helper for a process-lifetime scratch pointer: what it hands out must stay ours across a
+# reset, so writing it must not show in the refill.
+fn _ar_lazy_scratch(): i64 {
+    if (_ar_scratch == 0) { _sigil_lazy_scratch(&_ar_scratch, 64); }
+    assert_eq(_ar_scratch != 0, 1, "_sigil_lazy_scratch gives a block");
+    memset(_ar_scratch, 0xC3, 64);
+    return 0;
+}
+
+fn _ar_mldsa(first): i64 {
+    var seed[32];
+    memset(&seed, 7, 32);
+    assert_eq(mldsa65_keypair_from_seed(&seed, &_ar_pk, &_ar_sk), 0, "mldsa65_keypair_from_seed returns 0");
+    if (first == 1) { memcpy(&_ar_pk1, &_ar_pk, 1952); }
+    assert_eq(memeq(&_ar_pk, &_ar_pk1, 1952), 1, "with the first pass's public key");
+    assert_eq(mldsa65_sign(&_ar_msig, "abc", 3, &_ar_sk), 0, "mldsa65_sign returns 0");
+    assert_eq(mldsa65_verify(&_ar_msig, "abc", 3, &_ar_pk1), 0, "mldsa65_verify accepts it");
+    store8(&_ar_msig + 100, load8(&_ar_msig + 100) ^ 1);
+    assert_eq(mldsa65_verify(&_ar_msig, "abc", 3, &_ar_pk1) != 0, 1, "and refuses it damaged");
+    return 0;
+}
+
+# Every primitive once. The secret-scalar EC calls come last: they are the ones that crashed.
+fn _ar_pass(label, first): i64 {
+    test_group(label);
+    _ar_hashes();
+    _ar_aead();
+    _ar_25519();
+    _ar_mldsa(first);
+    _ar_pem_x509(first);
+    _ar_lazy_scratch();
+    _ar_ec_verify(32);
+    _ar_ec_verify(48);
+    _ar_ec_secret(32);
+    _ar_ec_secret(48);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _ar_pass("first use", 1);
+    var used = alloc_used();
+
+    alloc_reset();
+    _ar_pass("after alloc_reset(), the memory zeroed", 0);
+    if (alloc_used() > used) { used = alloc_used(); }
+
+    alloc_reset();
+    var i = 0;
+    while (i < AR_PIECES) {
+        var p = alloc(AR_PIECE);
+        store64(&_ar_piece + i * 8, p);
+        if (p != 0) { memset(p, AR_FILL, AR_PIECE); }
+        i = i + 1;
+    }
+    _ar_pass("after alloc_reset(), the memory taken back and filled with 0x55", 0);
+
+    test_group("the refill");
+    assert_eq(used < AR_PIECE * AR_PIECES, 1, "covered everything handed out before the reset");
+    var bad = 0;
+    i = 0;
+    while (i < AR_PIECES) {
+        var q = load64(&_ar_piece + i * 8);
+        if (q == 0) {
+            bad = bad + 1;
+        } else {
+            var j = 0;
+            while (j < AR_PIECE) {
+                if (load64(q + j) != 0x5555555555555555) { bad = bad + 1; }
+                j = j + 8;
+            }
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "is untouched: sigil wrote nothing into it");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

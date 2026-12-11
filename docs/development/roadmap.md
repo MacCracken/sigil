@@ -100,6 +100,15 @@ Nothing here is known to be broken; it has not been run where it matters.
       sigil's alternative is to refuse 0 and add an explicit opt-out, every caller in one release.
 - [ ] **TLS: distrusted certificates compared by `x509_cert_tbs`**, since an ECDSA signature always has a second
       valid form. Filed at 3.14.2: cyrius `2026-12-10-sigil-tls-deny-certs-compare-the-whole-certificate.md`.
+- [ ] **The main thread's thread-local block is on the bump heap** (found at 3.14.5, in 3.14.4 too).
+      `thread_local_init` takes it from `alloc()`, so `alloc_reset()` gives it away while the thread still uses
+      it, and every library's thread-local slots on that thread go with it. In sigil only the handle-less
+      `poly1305_init` / `_update` / `_finalize` reads it. Called on the main thread after a reset, it writes a pointer
+      into the program's own memory, with no error; if the program has put a non-zero word there, it takes that
+      as its stream and writes key-derived state to that address. The AEADs do not use it, and `poly1305_init_into`
+      avoids it. The same defect as 3.14.5's, in cyrius's `lib/thread_local.cyr`; not filed yet.
+- [ ] **Static data is stored in the binary.** An array of zeros costs its full size in the file, which is why
+      3.14.5 gave the curve tables (336 KB) mappings of their own. If cyrius leaves it out, they can be static.
 - [ ] **`thread_local_alloc` as an atomic fetch-add** [AEAD-8]. Sigil's and patra's lazy slot claims can
       still race unless `crypto_tls_main_init()` runs first on the main thread. sandhi filed it (2026-12-08).
 - [ ] **Keccak** [MLDSA-8]: rho-pi written out is 1.65x faster (8.1 to 4.9 µs a permutation), and it is most of
@@ -202,7 +211,6 @@ Re-checked at 3.14.1 and accepted by the maintainer.
 - **The fixed-base comb is indexed by public scalars only**; scatter-store matters only if a secret ever reaches it.
 - **x86 kernels before 5.9** (no FSGSBASE): `crypto_tls_main_init` replaces a thread block the program installed.
 - **`fork()` during a first-use build** leaves the child waiting for a table that is never published.
-- **EC public helpers** ignore a refused init allocation if one is the first call in the process [EC256-6].
 - **`benches/history.csv` has no 3.10 / 3.11 rows**; they were never recorded.
 
 ## 7. Towards v4.0, and possible future surfaces

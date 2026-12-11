@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.5] - 2026-12-10
+
+sigil keeps working after `alloc_reset()`. One defect, found by bayan and repaired everywhere it occurred. No answer
+changes for a program that never resets the heap; pin unchanged (6.7.18); no bundle has a new stdlib requirement.
+
+### Security
+
+- **After `alloc_reset()`, sigil computed with tables that were no longer its own** (HIGH; 3.14.4 and
+  earlier; [bayan's issue](docs/development/issues/archive/2026-12-10-bayan-tables-on-the-bump-heap-do-not-survive-alloc-reset.md)).
+  Tables built once and kept for the life of the process came from `alloc()`. `alloc_reset()` zeroes that memory and hands
+  it out again; the table's "built" flag is a global and survived, so the table was never rebuilt. From the first use
+  after a reset:
+  - SHA-256 on a CPU with SHA-NI, HMAC-SHA-256, BLAKE2b (and Argon2 on it) returned wrong bytes, with no error;
+  - `ed25519_keypair` returned 0 with a wrong public key, all zero straight after the reset;
+  - the Ed25519, P-256 and P-384 verifies refused good signatures, ECDSA signing and ECDH returned -1 (or crashed, once
+    the program had reused the memory), and the PEM decoder refused good certificates.
+
+  SHA-256 in software, SHA-384 / 512, AES-GCM, ML-DSA and X.509 parsing stayed right, because 3.14.1 had made their tables
+  static, and so did X25519, which has none.
+  - *Who is affected:* programs that call `alloc_reset()`, or `reset_via(default_alloc())`, after their first use of
+    sigil. *Until you upgrade:* reset an arena of your own (`arena_new`, `arena_reset`) instead.
+  - The twelve allocations the issue lists are repaired, and five more that a helper function hid: the Ed25519 constants
+    p, d, sqrt(-1), L and (p-5)/8.
+  - **The small tables (3 KB in all) are static.** The three curve tables (Ed25519 128 KB, P-256 64 KB, P-384 144 KB) have
+    a memory mapping each, from `fl_alloc`, which a reset does not touch. They are not static, as the issue proposed,
+    because cyrius stores static data in the binary: every program that includes sigil would have grown by about
+    343 KB, one that only hashes included, and printed the compiler's `large static data` warning.
+
+### Changed
+
+- **Fewer refusals under memory pressure, except Ed25519.** With `alloc()` refusing, BLAKE2b, Argon2, the PEM decoder, ECDSA
+  signing, ECDH and the curve arithmetic used to report failure on first use. They need no allocation now and succeed.
+  Return contracts are unchanged otherwise. `pem_decode_certs` still returns -1 when the pool it allocates is refused.
+- **The curve tables need a mapping of their own on first use.** They used to fit in memory the heap had already mapped. If
+  the system refuses the mapping, Ed25519 fails closed for the life of the process, and P-256 and P-384 verify run slower
+  with the same answers; both are what a refused table did before. So a program that has used up its memory limit, or that
+  blocks `mmap` after start-up, should call `ed25519_init()` before that point.
+- On agnos a mapping is at least 2 MB and counts against the process's memory limit, so each curve table a program uses needs
+  2 MB of headroom there.
+- On cx, which has no mappings to give, the Ed25519 table is static (128 KB in that binary only) and P-256 / P-384 verify run
+  without theirs.
+- `CLAUDE.md` and `CONTRIBUTING.md` said "`alloc()` for init-once tables". They now say the opposite: anything kept for the
+  life of the process stays off the bump heap.
+- `_sigil_lazy_scratch`, kept for consumers since 3.14.0 with no caller in sigil, hands out `fl_alloc` memory: it had the
+  same defect.
+
+### Performance
+
+- No row of the benchmark suite is slower than 3.14.4 beyond noise: all are within 2.2% either way, and the largest rise
+  (+1.9%, ChaCha20) is in code this release does not touch (best of five rounds, the order alternated, on one core;
+  `benches/history.csv`).
+- The first Ed25519 call in a process costs about 0.1 ms more (2.70 to 2.79 ms), for the new mapping's pages.
+- Size, x86_64, dead code removed: the smoke binary 244,120 to 243,032 B; a program that only hashes, 55,096 to 55,368 B on
+  `dist/sigil-sha.cyr` and 176,288 to 179,296 B on the full bundle. Static data of the full bundle: 34,912 to 37,920 B.
+
+### Tests
+
+- `alloc_reset.tcyr`: every primitive against known answers on first use, after a reset that left the memory zeroed, and
+  after one whose memory the program took back and filled with 0x55, and at the end that fill is intact. SHA-256, HMAC and
+  AES-GCM run on the hardware and the software path. 42 of its rows fail on 3.14.4. Each table put back on the heap alone
+  (nineteen mutations) turns it red.
+- The tests that pinned a refused table now pin the opposite, with the heap refusing from the first byte:
+  `pem_init_alloc`, `ed25519_alloc_fail_early`, `hash_alloc_failclosed`, `alloc_refusal`. `ed25519_alloc_fail` still refuses
+  the curve table, and checks P-256 and P-384 without theirs.
+- `hash_alloc_failclosed` damages the SHA-NI table and checks that the self-test turns SHA-NI off, which the refused table
+  used to exercise.
+- The suite passes on aarch64 under qemu as well. On cx, Ed25519 and P-256 were run by hand, before and after a reset.
+
+### Not in this release
+
+- ⚠ **Do not use the handle-less Poly1305 stream (`poly1305_init`, `_update`, `_finalize`) on the main thread after
+  `alloc_reset()`.** It finds its state through that thread's thread-local block, which cyrius's `thread_local_init`
+  keeps on the same heap. After a reset it writes a pointer into the program's own memory with no error, and if it finds a
+  non-zero word there it writes key-derived state to that address. 3.14.4 does the same. The AEADs are not affected, and
+  `poly1305_init_into` avoids it. It is cyrius's to repair ([roadmap](docs/development/roadmap.md) section 3).
+
 ## [3.14.4] - 2026-12-10
 
 P-384 signature checks take less than half the time. No answer changes; pin unchanged (6.7.18).

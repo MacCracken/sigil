@@ -499,6 +499,10 @@ tokens, detached signatures) **and TDX quote v5.** See
 [CHANGELOG `[3.14.3]`](CHANGELOG.md).
 **v3.14.4 — P-384 signature verify 2.2× faster** (13.39 → 6.01 ms), with no
 change in any answer. See [CHANGELOG `[3.14.4]`](CHANGELOG.md).
+**v3.14.5 — sigil keeps working after `alloc_reset()`.** Through 3.14.4 a program
+that reset the default heap after its first use of sigil got wrong SHA-256 (on
+SHA-NI), HMAC and BLAKE2b results with no error. See
+[CHANGELOG `[3.14.5]`](CHANGELOG.md).
 
 See [`docs/development/roadmap.md`](docs/development/roadmap.md) for the full
 forward-looking work + backlog, and [`CHANGELOG.md`](CHANGELOG.md) for

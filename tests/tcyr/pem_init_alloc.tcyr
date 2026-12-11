@@ -1,15 +1,12 @@
-# pem_init_alloc.tcyr — a refused allocation in the PEM decoder's one-time init (3.14.1).
+# pem_init_alloc.tcyr — the PEM decoder's first use needs no allocation (3.14.1, reworked 3.14.5).
 #
-# _pem_init builds the base64 table and the two marker strings on first use.
-# Through 3.14.0 it stored through its three alloc() results unchecked and
-# no caller looked at its answer, so a refused allocation (a capped or
-# exhausted bump heap: a PID-1 or embedded consumer) made the first PEM call
-# write through address 0 and the process died with SIGSEGV. It now
-# allocates BEFORE it claims the once-flag, so a refusal returns -1 with the
-# flag still 0 and a later call builds the tables (a return between the claim
-# and the publish would leave every later caller spinning). Every entry point
-# answers -1 for it. This must run before anything else in the process has
-# built the tables, so it is a file of its own.
+# _pem_init builds the base64 table and the two marker strings on first use. Through 3.14.0 it
+# stored through its three alloc() results unchecked, so a refused allocation (a capped or
+# exhausted bump heap: a PID-1 or embedded consumer) killed the process with SIGSEGV. 3.14.1 made
+# every entry point answer -1 for it. Since 3.14.5 the tables are static, so the first call
+# succeeds with the heap refusing every request; only pem_decode_certs, which allocates the pool
+# it decodes into, still answers -1. This must run before anything else in the process has built
+# the tables, so it is a file of its own.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -28,35 +25,39 @@ fn main() {
     var pem = "-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n";
     var plen = strlen(pem);
     var chain[32];
-    var pool = alloc(256);
+    var pool[256];
+    var chain2[32];
+    var pool2[256];
     var skipped = 7;
 
-    test_group("a refused init allocation: every entry point answers -1");
     assert_eq(_pem_inited, 0, "nothing has built the tables yet");
     var cap_saved = ALLOC_MAX;
-    ALLOC_MAX = 64;            # below the tables' 308 bytes, above nothing else used here
-    var r1 = pem_decode_certs_into(pem, plen, &chain, 2, pool, 256);
+    ALLOC_MAX = 0;             # every alloc() is refused
+    var probe = alloc(8);
+    var r1 = pem_decode_certs_into(pem, plen, &chain, 2, &pool, 256);
     var r2 = pem_count_cert_blocks(pem, plen);
-    var r3 = pem_decode_certs_lenient_into(pem, plen, &chain, 2, pool, 256, &skipped);
-    var r4 = pem_decode_certs(pem, plen, &chain, 2);
+    var r3 = pem_decode_certs_lenient_into(pem, plen, &chain2, 2, &pool2, 256, &skipped);
+    var r4 = pem_decode_certs(pem, plen, &chain2 + 16, 1);
+    var state = _pem_inited;
     ALLOC_MAX = cap_saved;
-    assert_eq(r1, 0 - 1, "pem_decode_certs_into: -1 (was a store through address 0)");
-    assert_eq(r2, 0 - 1, "pem_count_cert_blocks: -1");
-    assert_eq(r3, 0 - 1, "pem_decode_certs_lenient_into: -1");
-    assert_eq(skipped, 0, "pem_decode_certs_lenient_into: out_skipped written 0");
-    assert_eq(r4, 0 - 1, "pem_decode_certs: -1");
-    assert_eq(_pem_inited, 0, "the once-flag is left unclaimed, so a later call can build");
 
-    test_group("the next call, with memory to spare, builds the tables and decodes");
-    assert_eq(pem_count_cert_blocks(pem, plen), 1, "pem_count_cert_blocks: 1 block");
-    assert_eq(_pem_inited, 2, "the tables are published");
-    assert_eq(pem_decode_certs_into(pem, plen, &chain, 2, pool, 256), 1, "pem_decode_certs_into: 1 certificate");
+    test_group("first use with the heap refusing: the tables are built and certificates decode");
+    assert_eq(probe, 0, "control: alloc() was refusing");
+    assert_eq(state, 2, "the tables are published");
+    assert_eq(r1, 1, "pem_decode_certs_into: 1 certificate");
     assert_eq(load64(&chain + 8), 3, "of 3 bytes");
     assert_eq(load8(load64(&chain)) & 0xFF, 0, "00");
     assert_eq(load8(load64(&chain) + 1) & 0xFF, 1, "01");
     assert_eq(load8(load64(&chain) + 2) & 0xFF, 2, "02");
-    assert_eq(pem_decode_certs_lenient_into(pem, plen, &chain, 2, pool, 256, &skipped), 1, "lenient: 1 certificate");
-    assert_eq(skipped, 0, "lenient: none skipped");
+    assert_eq(r2, 1, "pem_count_cert_blocks: 1 block");
+    assert_eq(r3, 1, "pem_decode_certs_lenient_into: 1 certificate");
+    assert_eq(load64(&chain2 + 8), 3, "of 3 bytes");
+    assert_eq(skipped, 0, "none skipped");
+    assert_eq(r4, 0 - 1, "pem_decode_certs: -1, its pool was refused");
+
+    test_group("with memory to spare");
+    assert_eq(pem_decode_certs(pem, plen, &chain, 2), 1, "pem_decode_certs: 1 certificate");
+    assert_eq(load64(&chain + 8), 3, "of 3 bytes");
 
     return assert_summary();
 }

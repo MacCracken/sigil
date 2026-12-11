@@ -4,8 +4,8 @@
 # Through 3.14.0 about sixty call sites stored through alloc() / fl_alloc() without checking it,
 # the error-object constructors among them, so under memory pressure the first one hit killed the
 # process. Pinned here:
-#   - the AES, SHA-256 and SHA-512 constant tables are static: first use works with both
-#     allocators refusing;
+#   - the constant tables are static (AES, SHA-256 and SHA-512 since 3.14.1; SHA-NI, BLAKE2b, PEM
+#     and the curve constants since 3.14.5): first use works with both allocators refusing;
 #   - constructors return 0, and the verifier refuses to exist half-built;
 #   - an error object is still an error: syserr_new packs it, sigil_err uses a static one;
 #   - an integrity violation whose record cannot be allocated is still reported (dropping it would
@@ -65,6 +65,35 @@ fn main(): i64 {
     sha256("abc", 3, d256);
     sha512("abc", 3, d512);
     var arc = aes_gcm_encrypt(key, iv, 0, 0, ct, 16, ct, tag);
+    var mac[32];
+    hmac_sha256("key", 3, "abc", 3, &mac);
+    var b2[32];
+    var brc = blake2b("abc", 3, &b2, 32);
+    var pbc = pem_count_cert_blocks("-----BEGIN CERTIFICATE-----", 27);
+    # d = 1, so the public key is G and d·Q's x on the peer G is Gx.
+    var d1[48];
+    memset(&d1, 0, 48);
+    store8(&d1 + 31, 1);
+    var g4[65];
+    store8(&g4, 4);
+    var s4[64];
+    var src4 = ecdsa_p256_sign(&d1, "abc", 3, &s4);
+    u256_store_be(&g4 + 1, _p256_gx);
+    u256_store_be(&g4 + 33, _p256_gy);
+    var x4[32];
+    var drc4 = ecdh_p256_shared(&d1, &g4, 65, &x4);
+    var vrc4 = ecdsa_p256_verify(&g4 + 1, "abc", 3, &s4);
+    memset(&d1, 0, 48);
+    store8(&d1 + 47, 1);
+    var g6[97];
+    store8(&g6, 4);
+    var s6[96];
+    var src6 = ecdsa_p384_sign(&d1, "abc", 3, &s6);
+    u384_store_be(&g6 + 1, _p384_gx);
+    u384_store_be(&g6 + 49, _p384_gy);
+    var x6[48];
+    var drc6 = ecdh_p384_shared(&d1, &g6, 97, &x6);
+    var vrc6 = ecdsa_p384_verify(&g6 + 1, "abc", 3, &s6);
     restore();
     test_group("constant tables need no allocation");
     assert_streq(hex_encode(d256, 32),
@@ -73,6 +102,23 @@ fn main(): i64 {
     assert_eq(arc, 0, "aes_gcm_encrypt succeeds");
     assert_streq(hex_encode(ct, 16), "cea7403d4d606b6e074ec5d3baf39d18", "GCM test case 14");
     assert_streq(hex_encode(tag, 16), "d0d1c8a799996bf0265b98b5d48ab919", "and its tag");
+    assert_streq(hex_encode(&mac, 32),
+      "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab", "hmac_sha256(key, abc)");
+    assert_eq(brc, 0, "blake2b succeeds");
+    assert_streq(hex_encode(&b2, 32),
+      "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319", "blake2b-256(abc)");
+    assert_eq(pbc, 1, "pem_count_cert_blocks finds the marker");
+    assert_eq(src4, 0, "ecdsa_p256_sign succeeds");
+    assert_eq(vrc4, 1, "and ecdsa_p256_verify accepts it");
+    assert_eq(drc4, 0, "ecdh_p256_shared succeeds");
+    assert_streq(hex_encode(&x4, 32),
+      "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "1·G is G (P-256)");
+    assert_eq(src6, 0, "ecdsa_p384_sign succeeds");
+    assert_eq(vrc6, 1, "and ecdsa_p384_verify accepts it");
+    assert_eq(drc6, 0, "ecdh_p384_shared succeeds");
+    assert_streq(hex_encode(&x6, 48),
+      "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+      "1·G is G (P-384)");
 
     # ---- constructors ----
     var kr = keyring_new(0);

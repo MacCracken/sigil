@@ -27,9 +27,10 @@
 #     a worker always has (CLONE_SETTLS) and the MAIN thread gets from `crypto_tls_main_init` —
 #     installed lazily on first use, or eagerly by a consumer (cyrius's lib/tls.cyr calls it).
 #   - `_sigil_once_*`: race-free claim / publish for every lazily built table (3.13.6).
+#   - `_sigil_table_alloc` (3.14.5): memory for the three one-time tables too big to be static.
 #   - `_sigil_lazy_scratch`, `_sigil_wipe64` and `_sigil_stack_burn` (3.14.1).
 #
-# Requires: lib/thread_local.cyr (cyrius >= 6.4.65 for thread_local_alloc).
+# Requires: lib/thread_local.cyr (cyrius >= 6.4.65 for thread_local_alloc), lib/freelist.cyr.
 
 # sys_gettid / sys_getpid: the main-thread test on x86 kernels without FSGSBASE (3.13.6).
 include "lib/sys.cyr"
@@ -180,6 +181,11 @@ fn _crypto_needs_block(): bool {
 # thread_local_alloc's contract wants it. Until then it returned before the claim whenever the
 # main thread already had a block (a program that installed its own), and the claim happened
 # lazily on whichever worker first opened a handle-less Poly1305 stream.
+#
+# ⚠ The block does not survive alloc_reset(): cyrius's thread_local_init takes it from alloc(), and
+# the thread goes on using the memory after a reset has given it away. Sigil's own use of it is the
+# handle-less Poly1305 stream, which must not run on the main thread after a reset (poly1305_init,
+# src/poly1305.cyr). Roadmap section 3.
 fn crypto_tls_main_init(): i64 {
     _sigil_ensure_slot();
     if (atomic_load(&_crypto_tls_inited) == 2) { return _sigil_once_acquired(); }
@@ -268,17 +274,44 @@ fn _sigil_once_publish(flag): i64 {
     return 0;
 }
 
+# ⛔ ANYTHING KEPT IN A GLOBAL FOR THE LIFE OF THE PROCESS STAYS OFF THE BUMP HEAP (3.14.5).
+# alloc_reset() zeroes every alloc() block and hands the memory out again, and a "published" flag
+# does not know: through 3.14.4 the SHA-NI, BLAKE2b, Ed25519, P-256, P-384 and PEM tables were
+# there, and after a reset SHA-256, HMAC and BLAKE2b returned wrong bytes with no error (bayan's
+# 2026-12-10 issue; tests/tcyr/alloc_reset.tcyr). A table is a static `u8[N]` array — a bare
+# top-level `var x[N]` is 8N bytes, architecture note 003 — and one too big for that comes from
+# _sigil_table_alloc. (The one block still there is cyrius's, not sigil's to place: see
+# crypto_tls_main_init.)
+
+#ifdef SIGIL_TEST_HOOKS
+# Test-only (tests define SIGIL_TEST_HOOKS before the include; no library build does): 1 makes
+# every _sigil_table_alloc fail.
+var _sigil_test_table_refuse = 0;
+#endif
+
+# `n` bytes for a one-time table of tens of KB or more: a memory mapping of its own (fl_alloc above
+# 4096 bytes), never freed, 8-byte aligned. Not static, because cyrius writes static data into the
+# binary: the three curve tables would add 336 KB to every program that includes sigil, used or
+# not. Returns 0 when the memory is refused, which the caller must survive. cx has no mapping to
+# give, so this is always refused there.
+fn _sigil_table_alloc(n): i64 {
+    #ifdef SIGIL_TEST_HOOKS
+    if (_sigil_test_table_refuse == 1) { return 0; }
+    #endif
+    return fl_alloc(n);
+}
+
 # Publish a lazily-allocated, process-lifetime SCRATCH block in *slot exactly once. Every racing
-# first caller allocates and one CAS wins; the losers' blocks are abandoned (the bump heap has no
-# free, so a few KB, once, and only under a first-use race). Because the block is scratch — written
-# before it is read on every use — publishing the pointer is enough and there is no build to wait
-# for. The caller re-reads *slot afterwards; it is still 0 if every allocation was refused.
-# Returns 0. (No caller in sigil since 3.14.0 moved the
+# first caller allocates, one CAS wins and the losers free theirs. Because the block is scratch —
+# written before it is read on every use — publishing the pointer is enough and there is no build
+# to wait for. The caller re-reads *slot afterwards; it is still 0 if every allocation was refused.
+# Returns 0. (fl_alloc since 3.14.5, for the reason above. No caller in sigil since 3.14.0 moved the
 # ECDSA verify scratch onto the stack; kept for the bundles' consumers.)
 #   if (_x_scratch == 0) { _sigil_lazy_scratch(&_x_scratch, 64); }
 fn _sigil_lazy_scratch(slot, size): i64 {
-    var p = alloc(size);
-    atomic_cas(slot, 0, p);
+    var p = fl_alloc(size);
+    if (p == 0) { return 0; }
+    if (atomic_cas(slot, 0, p) == 0) { fl_free(p); }
     return 0;
 }
 

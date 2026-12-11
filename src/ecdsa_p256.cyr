@@ -49,6 +49,10 @@
 # Curve constants — initialised on first call via `_p256_init`.
 # ================================================================
 
+# Storage of the six constants below, in this order, 32 bytes each. Static since 3.14.5: on the
+# bump heap alloc_reset() zeroed them while `_p256_inited` still said "published".
+var _p256_consts: u8[192];
+
 # Field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1
 #   = 0xFFFFFFFF00000001 0000000000000000 00000000FFFFFFFF FFFFFFFFFFFFFFFF
 var _p256_p = 0;
@@ -86,15 +90,12 @@ fn _ec_hex_into(dst, s, nl): i64 {
     return 0;
 }
 
-# Builds the P-256 constants in one 192-byte block. The block is allocated and checked BEFORE
-# the once-claim (3.14.1; six unchecked allocations inside the claim before), so a refusal
-# returns -1 with nothing claimed or published; a thread that loses the claim abandons its
-# 192 B, once. Returns 0, or -1 when the allocation was refused.
+# Builds the P-256 constants once, race-free, in static storage (_p256_consts). Returns 0; it
+# cannot fail.
 fn _p256_init(): i64 {
     if (atomic_load(&_p256_inited) == 2) { return _sigil_once_acquired(); }
-    var blk = alloc(192);
-    if (blk == 0) { return 0 - 1; }
     if (_sigil_once_claim(&_p256_inited) == 0) { return 0; }
+    var blk = &_p256_consts;
     _ec_hex_into(blk, "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 4);
     _ec_hex_into(blk + 32, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 4);
     _ec_hex_into(blk + 64, "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 4);
@@ -401,10 +402,9 @@ fn fp_p256_sq(r, a): i64 {
 # ================================================================
 
 # Returns 1 if affine (x, y) (32-byte LE-limb u256 buffers) is a valid P-256 point: both
-# coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0 (also when the
-# curve constants' one-time allocation was refused — 3.14.1).
+# coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
 fn pt_is_on_curve(x, y): bool {
-    if (_p256_init() != 0) { return false; }
+    _p256_init();
     var _onc_lhs[32];
     var _onc_lhsb = &_onc_lhs;
     var _onc_rhs[32];
@@ -691,13 +691,9 @@ fn _fn_p256_inv_generic(r, a): i64 {
 # ----------------------------------------------------------------
 
 # r = a^(-1) mod n (Fermat a^(n-2) on the engine's scalar context). a == 0 gives 0; any
-# four-limb a is accepted (a >= n acts as a mod n); r may alias a. Returns 0, or -1 with r = 0
-# when the engine's one-time init was refused memory.
+# four-limb a is accepted (a >= n acts as a mod n); r may alias a. Returns 0.
 fn fn_p256_inv(r, a): i64 {
-    if (_ect256_init() != 0) {
-        memset(r, 0, 32);
-        return 0 - 1;
-    }
+    _ect256_init();
     var m[32];
     _ect_to_mont(&m, a, _ect_fn256);
     _ect_inv(&m, &m, _ect_fn256);
@@ -1463,13 +1459,12 @@ fn _p256_fill_G_table(tbl): i64 {
 # Builds the comb table once (race-free, _sigil_once_*). The table is allocated inside the
 # claim; if the allocation is refused, the published table is 0 and p256 u1·G takes the
 # window path over G instead — slower, still correct, and nothing is stored through address
-# 0 (3.14.1; the five allocations here were unchecked). Returns 0, or -1 when the engine's
-# init was refused memory (nothing claimed).
+# 0 (3.14.1; the five allocations here were unchecked). Returns 0.
 fn _build_p256_G_table(): i64 {
     if (atomic_load(&_p256_Gt_inited) == 2) { return _sigil_once_acquired(); }
-    if (_ect256_init() != 0) { return 0 - 1; }
+    _ect256_init();
     if (_sigil_once_claim(&_p256_Gt_inited) == 0) { return 0; }
-    var tbl = alloc(65536);                       # 64 * 16 * 64
+    var tbl = _sigil_table_alloc(65536);          # 64 * 16 * 64
     if (tbl != 0) { _p256_fill_G_table(tbl); }
     _p256_G_table_aff = tbl;
     _sigil_once_publish(&_p256_Gt_inited);
@@ -1497,13 +1492,9 @@ fn _p256v_base(out, k): i64 {
 
 # out = k · G via the fixed-base comb, as an ordinary-form Jacobian point (the pt_*
 # representation). PUBLIC scalar only (non-CT). k is 256-bit LE limbs (4 × i64); nibble i =
-# bits [4i, 4i+3]. Returns 0, or -1 with out the point at infinity when the one-time init
-# was refused memory.
+# bits [4i, 4i+3]. Returns 0.
 fn p256_scalarmul_base(out, k): i64 {
-    if (_ecv_init() != 0) {
-        pt_set_infinity(out);
-        return 0 - 1;
-    }
+    _ecv_init();
     var M[96];
     _p256v_base(&M, k);
     _evm_to_ordinary(out, &M, _ect_fp256);
@@ -1583,13 +1574,9 @@ fn _p256v_var(out, k, qx, qy): i64 {
 # out = k · Q for a VARIABLE affine point Q = (qx, qy) (ordinary form; a point of the group,
 # not the identity), as an ordinary-form Jacobian point. Verify-only / non-CT: PUBLIC scalar
 # and point only (every secret scalar runs on the constant-time engine, src/ec_ct.cyr). The
-# 4-bit window above, in Montgomery form. Returns 0, or -1 with out the point at infinity
-# when the engine's one-time init was refused memory.
+# 4-bit window above, in Montgomery form. Returns 0.
 fn p256_scalarmul_var(out, k, qx, qy): i64 {
-    if (_ect256_init() != 0) {
-        pt_set_infinity(out);
-        return 0 - 1;
-    }
+    _ect256_init();
     var mx[32];
     var my[32];
     var M[96];
@@ -1622,13 +1609,13 @@ fn p256_scalarmul_var(out, k, qx, qy): i64 {
 var _ecv_inited   = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 # Verify's one-time set-up: the engine's contexts (field and scalar Montgomery contexts, which
-# verify borrows since 3.14.1) and the fixed-base comb. Returns 0, or -1 when the engine's init
-# was refused memory (nothing claimed; verify then reports "invalid").
+# verify borrows since 3.14.1) and the fixed-base comb. Returns 0; it cannot fail (verify does
+# without a comb table that was refused).
 fn _ecv_init(): i64 {
     if (atomic_load(&_ecv_inited) == 2) { return _sigil_once_acquired(); }
-    if (_ect256_init() != 0) { return 0 - 1; }
+    _ect256_init();
     if (_sigil_once_claim(&_ecv_inited) == 0) { return 0; }
-    _build_p256_G_table();        # fixed-base comb for the u1·G term (cannot fail from here)
+    _build_p256_G_table();        # fixed-base comb for the u1·G term
     _sigil_once_publish(&_ecv_inited);
     return 0;
 }
@@ -1637,7 +1624,7 @@ fn _ecv_init(): i64 {
 # SHA-256 internally, then defers to the digest-taking core. The 4-arg
 # signature is preserved byte-for-byte for the sgx/tdx/snp/dist callers.
 fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
-    if (_ecv_init() != 0) { return 0; }
+    _ecv_init();
     var _ecv_digest[32];
     var _ecv_digestb = &_ecv_digest;
     sha256(msg, msg_len, _ecv_digestb);
@@ -1655,7 +1642,7 @@ fn ecdsa_p256_verify(pk, msg, msg_len, sig): i64 {
 # whole, left-zero-padded. e is then reduced mod n with a single
 # conditional subtract (e < 2^256 < 2n, so one subtract is exact).
 fn _ecdsa_p256_verify_digest(pk, digest, digest_len, sig): i64 {
-    if (_ecv_init() != 0) { return 0; }
+    _ecv_init();
     var f = _ect_fp256;
     var nc = _ect_fn256;
     var _ecv_e[32];

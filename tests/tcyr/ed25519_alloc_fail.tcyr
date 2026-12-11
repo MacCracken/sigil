@@ -1,18 +1,19 @@
-# ed25519_alloc_fail.tcyr — Ed25519 fails closed when its tables cannot be allocated (3.14.1).
+# ed25519_alloc_fail.tcyr — a refused curve table: Ed25519 fails closed, ECDSA verify does without
+# (3.14.1, reworked 3.14.5).
 #
-# ed25519_init builds its constants and the 128 KB fixed-base comb table with bump alloc().
-# Through 3.14.0 no result was checked: with the heap refusing (ALLOC_MAX, an address-space
-# limit), the first Ed25519 call wrote through address 0 and the process died with SIGSEGV
-# (3.14.1 audit EDX-7). Now the build stops at the refused allocation, the init state sticks
-# at "failed", and every entry point fails closed: verify 0, sign -1 with the signature zeroed,
-# keypair -1 with both keys zeroed, ge_from_bytes -1 with the point zeroed.
+# Through 3.14.0 no allocation in the Ed25519 init was checked: with memory refused, the first
+# Ed25519 call wrote through address 0 and the process died with SIGSEGV (3.14.1 audit EDX-7).
+# Since 3.14.5 the constants are static and the 128 KB fixed-base comb table, in a memory mapping
+# of its own, is the one allocation left. When it is refused the init state sticks at "failed" and
+# every entry point fails closed: verify 0, sign -1 with the signature zeroed, keypair -1 with
+# both keys zeroed, ge_from_bytes -1 with the point zeroed. P-256 and P-384 verify run u1·G without
+# their table instead, slower, and give the same answers.
 #
-# The heap is made to refuse by lowering the stdlib's ALLOC_MAX (lib/alloc.cyr) to 64 KB before
-# the first Ed25519 call: the 32-byte constants are still allocated, the comb table is not —
-# the latest point the build can fail. Each call's result is recorded with ALLOC_MAX lowered and
-# asserted after it is restored (the assertions may allocate). The failed state is sticky, so
-# this has to be its own process; ed25519_alloc_fail_early.tcyr refuses the very first
-# allocation instead.
+# The refusal is injected (SIGIL_TEST_HOOKS, _sigil_test_table_refuse in src/crypto_scratch.cyr):
+# the stdlib offers no way to make fl_alloc's mappings fail. The failed state is sticky, so this
+# has to be its own process; ed25519_alloc_fail_early.tcyr refuses every bump allocation instead.
+
+#define SIGIL_TEST_HOOKS
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -25,6 +26,7 @@ include "lib/io.cyr"
 include "lib/fmt.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
+include "lib/slice.cyr"
 
 include "lib/thread_local.cyr"
 include "src/crypto_scratch.cyr"
@@ -41,6 +43,10 @@ include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 include "src/x25519.cyr"
+include "src/sha384.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
 
 fn _all(p, n, v): i64 {
     var i = 0;
@@ -74,8 +80,7 @@ fn main() {
     memset(xu, 0, 32);
     store8(xu, 9);
 
-    var saved = ALLOC_MAX;
-    ALLOC_MAX = 65536;
+    _sigil_test_table_refuse = 1;
     var rc_init = ed25519_init();
     var rc_init2 = ed25519_init();
     var rc_verify = ed25519_verify(pk, 0, 0, sig);
@@ -83,7 +88,6 @@ fn main() {
     var rc_kp = ed25519_keypair(seed, kp_sk, kp_pk);
     var rc_dec = ge_from_bytes(pt, pk);
     var rc_x = x25519(xk, xu, xo);   # needs no Ed25519 table
-    ALLOC_MAX = saved;
 
     test_group("init refused: every entry point fails closed, the process survives");
     assert_eq(rc_init, 0 - 1, "ed25519_init returns -1 when the comb table is refused");
@@ -98,7 +102,23 @@ fn main() {
     assert_eq(_all(pt, 128, 0), 1, "with the point zeroed");
     assert_eq(rc_x, 0, "x25519 (no table) still works");
 
-    test_group("after ALLOC_MAX is restored the state stays failed");
+    # RFC 6979 A.2.5 / A.2.6, "sample"; the first verify on each curve meets the refusal.
+    test_group("P-256 and P-384 verify without their comb tables");
+    var pk4 = hex_decode("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", 128);
+    var sg4 = hex_decode("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8", 128);
+    assert_eq(ecdsa_p256_verify(pk4, "sample", 6, sg4), 1, "P-256: a good signature is accepted");
+    store8(sg4 + 40, load8(sg4 + 40) ^ 1);
+    assert_eq(ecdsa_p256_verify(pk4, "sample", 6, sg4), 0, "and refused damaged");
+    assert_eq(_p256_G_table_aff, 0, "the table was refused");
+    var pk6 = hex_decode("ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720", 192);
+    var sg6 = hex_decode("94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8", 192);
+    assert_eq(ecdsa_p384_verify(pk6, "sample", 6, sg6), 1, "P-384: a good signature is accepted");
+    store8(sg6 + 60, load8(sg6 + 60) ^ 1);
+    assert_eq(ecdsa_p384_verify(pk6, "sample", 6, sg6), 0, "and refused damaged");
+    assert_eq(_p384_G_table, 0, "the table was refused");
+    _sigil_test_table_refuse = 0;
+
+    test_group("with memory back the state stays failed");
     assert_eq(ed25519_verify(pk, 0, 0, sig), 0, "verify still 0 (no rebuild, no partial tables used)");
     assert_eq(ed25519_generate_keypair(kp_sk, kp_pk), 0, "ed25519_generate_keypair returns 0 (failure)");
     assert_eq(_all(kp_pk, 32, 0), 1, "with pk zeroed");

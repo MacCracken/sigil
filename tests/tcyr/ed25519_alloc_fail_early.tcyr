@@ -1,10 +1,11 @@
-# ed25519_alloc_fail_early.tcyr — the first allocation of the Ed25519 / field constants refused
-# (3.14.1, EDX-7; the companion of ed25519_alloc_fail.tcyr, which refuses the last one).
+# ed25519_alloc_fail_early.tcyr — Ed25519's first use with the bump heap refusing everything
+# (3.14.1, EDX-7; reworked 3.14.5). The companion of ed25519_alloc_fail.tcyr, which refuses the
+# comb table.
 #
-# With ALLOC_MAX at 16 bytes even _init_ed_p's 32-byte constant p is refused: _sg_u256_from /
-# _sg_u256_from_hex / _sg_u256_clone return 0 instead of storing through it, _init_ed_p returns
-# -1 and sticks, and ed25519_init fails at its first step. The field arithmetic itself needs no
-# allocation (p is spelled as literals since 3.14.1), so X25519 still works.
+# Through 3.14.4 the curve constants came from alloc(), so a heap that refused made ed25519_init
+# fail (and before 3.14.1, crash). They are static since 3.14.5 and the comb table has a mapping of
+# its own, so key generation, signing and verifying work with alloc() refusing from the first
+# byte. _sg_u256_from / _sg_u256_from_hex / _sg_u256_clone still allocate and still return 0.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -36,6 +37,7 @@ include "src/x25519.cyr"
 
 fn main() {
     alloc_init();
+    var seed = hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", 64);
     var pk = hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", 64);
     var sig = hex_decode("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", 128);
     var k1 = hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", 64);
@@ -44,28 +46,36 @@ fn main() {
     var one = alloc(32);
     memset(one, 0, 32);
     store64(one, 1);
+    var kp_sk[64];
+    var kp_pk[32];
+    var sg[64];
 
     var saved = ALLOC_MAX;
-    ALLOC_MAX = 16;
+    ALLOC_MAX = 0;
     var rc_from = _sg_u256_from(5);
     var rc_hex = _sg_u256_from_hex("05");
     var rc_clone = _sg_u256_clone(one);
     var rc_p = _init_ed_p();
     var rc_init = ed25519_init();
     var rc_verify = ed25519_verify(pk, 0, 0, sig);
+    var rc_kp = ed25519_keypair(seed, &kp_sk, &kp_pk);
+    var rc_sign = ed25519_sign(&kp_sk, 0, 0, &sg);
     var rc_x = x25519(k1, u1, xo);
     ALLOC_MAX = saved;
 
-    test_group("allocation refused from the first byte");
+    test_group("alloc() refused from the first byte");
     assert_eq(rc_from, 0, "_sg_u256_from returns 0");
     assert_eq(rc_hex, 0, "_sg_u256_from_hex returns 0");
     assert_eq(rc_clone, 0, "_sg_u256_clone returns 0");
-    assert_eq(rc_p, 0 - 1, "_init_ed_p returns -1");
-    assert_eq(_init_ed_p(), 0 - 1, "and keeps returning -1 with the heap back");
-    assert_eq(rc_init, 0 - 1, "ed25519_init returns -1");
-    assert_eq(rc_verify, 0, "ed25519_verify returns 0");
+    assert_eq(rc_p, 0, "_init_ed_p succeeds");
+    assert_eq(rc_init, 0, "ed25519_init succeeds");
+    assert_eq(rc_verify, 1, "ed25519_verify accepts the RFC 8032 TEST 1 signature");
+    assert_eq(rc_kp, 0, "ed25519_keypair succeeds");
+    assert_eq(memeq(&kp_pk, pk, 32), 1, "with TEST 1's public key");
+    assert_eq(rc_sign, 0, "ed25519_sign succeeds");
+    assert_eq(memeq(&sg, sig, 64), 1, "with TEST 1's signature");
     assert_eq(rc_x, 0, "x25519 returns 0");
-    assert_streq(hex_encode(xo, 32), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", "x25519 RFC 7748 5.2 vector 1 still right");
+    assert_streq(hex_encode(xo, 32), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", "x25519 RFC 7748 5.2 vector 1");
 
     return assert_summary();
 }

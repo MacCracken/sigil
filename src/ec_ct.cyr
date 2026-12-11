@@ -62,9 +62,9 @@
 #   Working state is per-call stack storage (array locals are per-thread since cyrius 6.3.15;
 #   CLAUDE.md quirk #1, revised). The only globals are the four field contexts and the curve
 #   constants, built once through `_sigil_once_*` and read-only afterwards. Their storage is
-#   allocated BEFORE the once-claim and checked (3.14.1): a refused allocation makes the init
-#   return -1 with nothing claimed, so no half-built context is ever published and every entry
-#   point reports the failure instead of storing through address 0. The public point's
+#   static since 3.14.5, so the init cannot fail. It was on the bump heap, where alloc_reset()
+#   zeroed the contexts while the flag still said "published": ECDSA signing and ECDH then
+#   failed, or crashed once the program had reused the memory. The public point's
 #   affine form comes from `pt_to_affine` / `pt384_to_affine`, which keep their scratch on the
 #   stack too since 3.14.0. (3.13.14 to 3.13.15 ran them in a crypto-lane scope: with every lane
 #   in use they answered "infinity", and `pt_scalarmul_secret` / `pt384_scalarmul_secret` then
@@ -85,12 +85,14 @@
 #   +144 one    R mod m (1 in Montgomery form)
 #   +208 e      m - 2 (the public Fermat-inversion exponent)
 # ----------------------------------------------------------------
+var _ect256_blk: u8[672];   # storage of the four below: 2 x 272 + 32 + 96 B
 var _ect_fp256 = 0;    # field p256
 var _ect_fn256 = 0;    # scalar field n256
 var _ect_b256  = 0;    # curve b, Montgomery form (32 B)
 var _ect_g256  = 0;    # generator, projective Montgomery (96 B)
 var _ect256_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
+var _ect384_blk: u8[736];   # storage of the four below: 2 x 272 + 48 + 144 B
 var _ect_fp384 = 0;
 var _ect_fn384 = 0;
 var _ect_b384  = 0;
@@ -751,17 +753,12 @@ fn _ect_burn_stack(n): i64 {
 # ----------------------------------------------------------------
 
 # Builds the P-256 contexts: field and scalar Montgomery contexts, b and G in Montgomery form,
-# in one block (2 x 272 + 32 + 96 B). Race-free first use (_sigil_once_*). The block is
-# allocated and checked BEFORE the claim, so a refusal returns -1 with nothing claimed or
-# published (3.14.1; the allocations were unchecked, and a refusal stored through address 0
-# inside the claim). A thread that loses the claim abandons its 672 B, once. Returns 0, or -1
-# when an allocation was refused.
+# in _ect256_blk. Race-free first use (_sigil_once_*). Returns 0; it cannot fail.
 fn _ect256_init(): i64 {
     if (atomic_load(&_ect256_inited) == 2) { return _sigil_once_acquired(); }
-    if (_p256_init() != 0) { return 0 - 1; }
-    var blk = alloc(672);
-    if (blk == 0) { return 0 - 1; }
+    _p256_init();
     if (_sigil_once_claim(&_ect256_inited) == 0) { return 0; }
+    var blk = &_ect256_blk;
     _ect_fp256 = _ect_ctx_init(blk, _p256_p, 4);
     _ect_fn256 = _ect_ctx_init(blk + 272, _p256_n, 4);
     _ect_b256 = blk + 544;
@@ -775,15 +772,13 @@ fn _ect256_init(): i64 {
     return 0;
 }
 
-# Builds the P-384 contexts (the P-256 init's twin at six limbs, one 2 x 272 + 48 + 144 B
-# block allocated and checked before the claim). Returns 0, or -1 when an allocation was
-# refused.
+# Builds the P-384 contexts in _ect384_blk (the P-256 init's twin at six limbs). Returns 0; it
+# cannot fail.
 fn _ect384_init(): i64 {
     if (atomic_load(&_ect384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_p384_init() != 0) { return 0 - 1; }
-    var blk = alloc(736);
-    if (blk == 0) { return 0 - 1; }
+    _p384_init();
     if (_sigil_once_claim(&_ect384_inited) == 0) { return 0; }
+    var blk = &_ect384_blk;
     _ect_fp384 = _ect_ctx_init(blk, _p384_p, 6);
     _ect_fn384 = _ect_ctx_init(blk + 272, _p384_n, 6);
     _ect_b384 = blk + 544;
@@ -806,18 +801,15 @@ fn _ect384_init(): i64 {
 # peer's key, which this function validates). Constant-time in k: the work runs on the engine
 # above. out is written in Jacobian form with Z = 1, i.e. the affine point, so no further
 # field operation on a secret-derived Z is needed. Returns 0, or -1 with out the point at
-# infinity (all zero) when P is the identity, P is not on the curve, k·P is the identity
-# (k ≡ 0 mod n), or the engine's init was refused memory. Callers MUST treat -1 / an infinity
+# infinity (all zero) when P is the identity, P is not on the curve, or k·P is the identity
+# (k ≡ 0 mod n). Callers MUST treat -1 / an infinity
 # output as failure. For Diffie-Hellman over encoded keys use ecdh_p256_shared, which also
 # checks the key's encoding and the scalar's range. 3.13.8: until then this was a Montgomery
 # ladder over the variable-time verify arithmetic; 3.14.1: P is checked against the curve
 # (it was not, so an off-curve P ran the secret scalar outside the prime-order group) and
 # the refusals return -1 (they returned 0).
 fn pt_scalarmul_secret(out, k, P): i64 {
-    if (_ect256_init() != 0) {
-        pt_set_infinity(out);
-        return 0 - 1;
-    }
+    _ect256_init();
     var Q[96];
     var R[96];
     var ax[32];
@@ -845,14 +837,11 @@ fn pt_scalarmul_secret(out, k, P): i64 {
 # out = k·P for a SECRET 384-bit scalar k (six LE limbs) and a PUBLIC point P (144-byte
 # Jacobian, ordinary form): the P-384 twin of pt_scalarmul_secret, constant-time in k, out in
 # Jacobian form with Z = 1. Returns 0, or -1 with out the point at infinity (all zero) for an
-# identity or off-curve P, an identity result, or a refused init; callers MUST treat -1 as
+# identity or off-curve P, or an identity result; callers MUST treat -1 as
 # failure (ecdh_p384_shared is the DH entry point). 3.13.8; P validated and the refusals
 # made -1 at 3.14.1.
 fn pt384_scalarmul_secret(out, k, P): i64 {
-    if (_ect384_init() != 0) {
-        pt384_set_infinity(out);
-        return 0 - 1;
-    }
+    _ect384_init();
     var Q[144];
     var R[144];
     var ax[48];

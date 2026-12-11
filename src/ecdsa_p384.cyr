@@ -48,6 +48,10 @@
 # Curve constants — initialised on first call via `_p384_init`.
 # ================================================================
 
+# Storage of the six constants below, in this order, 48 bytes each (static since 3.14.5, like
+# _p256_consts: alloc_reset() zeroed them on the bump heap).
+var _p384_consts: u8[288];
+
 # Field prime p384 = 2^384 - 2^128 - 2^96 + 2^32 - 1
 #   = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF
 var _p384_p = 0;
@@ -337,15 +341,12 @@ fn u384_store_be(dst, src): i64 {
 # Initialisation
 # ----------------------------------------------------------------
 
-# Builds the P-384 constants in one 288-byte block, allocated and checked BEFORE the
-# once-claim (3.14.1; six unchecked allocations inside the claim before), so a refusal returns
-# -1 with nothing claimed or published; a thread that loses the claim abandons its 288 B,
-# once. Returns 0, or -1 when the allocation was refused.
+# Builds the P-384 constants once, race-free, in static storage (_p384_consts). Returns 0; it
+# cannot fail.
 fn _p384_init(): i64 {
     if (atomic_load(&_p384_inited) == 2) { return _sigil_once_acquired(); }
-    var blk = alloc(288);
-    if (blk == 0) { return 0 - 1; }
     if (_sigil_once_claim(&_p384_inited) == 0) { return 0; }
+    var blk = &_p384_consts;
     _ec_hex_into(blk,
       "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", 6);
     _ec_hex_into(blk + 48,
@@ -615,12 +616,9 @@ fn _fp_p384_inv_generic(r, a): i64 {
 # r = a^(-1) mod p384 (Fermat a^(p-2) on the engine's field context, src/ec_ct.cyr; 3.14.1:
 # ~2x faster than the loop over fp_p384_mul above, and constant-time, which public data does
 # not need). Any six-limb a is accepted (a >= p acts as a mod p); a == 0 gives 0; r may alias a.
-# Returns 0, or -1 with r = 0 when the engine's one-time init was refused memory.
+# Returns 0.
 fn fp_p384_inv(r, a): i64 {
-    if (_ect384_init() != 0) {
-        memset(r, 0, 48);
-        return 0 - 1;
-    }
+    _ect384_init();
     var m[48];
     _ect_to_mont(&m, a, _ect_fp384);
     _ect_inv(&m, &m, _ect_fp384);
@@ -721,13 +719,9 @@ fn _fn_p384_inv_generic(r, a): i64 {
 
 # r = a^(-1) mod n384 (Fermat a^(n-2) on the engine's scalar context, src/ec_ct.cyr; 3.14.1:
 # the loop over the long-division fn_p384_mul above was ~45% of a P-384 verify, ~19x slower).
-# Any six-limb a is accepted (a >= n acts as a mod n); a == 0 gives 0; r may alias a. Returns
-# 0, or -1 with r = 0 when the engine's one-time init was refused memory.
+# Any six-limb a is accepted (a >= n acts as a mod n); a == 0 gives 0; r may alias a. Returns 0.
 fn fn_p384_inv(r, a): i64 {
-    if (_ect384_init() != 0) {
-        memset(r, 0, 48);
-        return 0 - 1;
-    }
+    _ect384_init();
     var m[48];
     _ect_to_mont(&m, a, _ect_fn384);
     _ect_inv(&m, &m, _ect_fn384);
@@ -740,10 +734,9 @@ fn fn_p384_inv(r, a): i64 {
 # ================================================================
 
 # Returns 1 if affine (x, y) (48-byte LE-limb u384 buffers) is a valid P-384 point: both
-# coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0 (also when the
-# curve constants' one-time allocation was refused — 3.14.1).
+# coordinates in [0, p), not (0, 0), and y^2 == x^3 - 3x + b (mod p); else 0.
 fn pt_p384_is_on_curve(x, y): bool {
-    if (_p384_init() != 0) { return false; }
+    _p384_init();
     var _onc384_lhs[48];
     var _onc384_lhsb = &_onc384_lhs;
     var _onc384_rhs[48];
@@ -836,8 +829,7 @@ fn pt384_from_affine(p, x, y): i64 {
 }
 
 # Jacobian -> affine: out_x = X/Z^2, out_y = Y/Z^3 (48-byte LE-limb buffers) via one
-# fp_p384_inv. Returns 1, or 0 with out_x/out_y untouched if `p` is the point at infinity (or,
-# since 3.14.1, when the inversion's one-time init was refused memory).
+# fp_p384_inv. Returns 1, or 0 with out_x/out_y untouched if `p` is the point at infinity.
 fn pt384_to_affine(out_x, out_y, p): i64 {
     if (pt384_is_infinity(p) == 1) { return 0; }
     var _pt384_aff_zinv[48];
@@ -1292,13 +1284,12 @@ fn _p384_fill_G_table(tbl): i64 {
 
 # Builds the comb table once. The table is allocated inside the claim; if the allocation is
 # refused, the published table is 0 and u1·G goes through _p384v_var instead (slower, still
-# correct), so nothing is stored through address 0. Returns 0, or -1 when the engine's init was
-# refused memory (nothing claimed).
+# correct), so nothing is stored through address 0. Returns 0.
 fn _build_p384_G_table(): i64 {
     if (atomic_load(&_p384_Gt_inited) == 2) { return _sigil_once_acquired(); }
-    if (_ect384_init() != 0) { return 0 - 1; }
+    _ect384_init();
     if (_sigil_once_claim(&_p384_Gt_inited) == 0) { return 0; }
-    var tbl = alloc(147456);                      # 96 * 16 * 96
+    var tbl = _sigil_table_alloc(147456);         # 96 * 16 * 96
     if (tbl != 0) { _p384_fill_G_table(tbl); }
     _p384_G_table = tbl;
     _sigil_once_publish(&_p384_Gt_inited);
@@ -1351,13 +1342,9 @@ fn _p384v_x_is(R, r): i64 {
 
 # out = k · G via the fixed-base comb (or _p384v_var over G when the table's allocation was
 # refused), as an ordinary-form Jacobian point (the pt384_* representation). PUBLIC scalar only
-# (non-CT). k is 384-bit LE limbs (6 × i64); nibble i = bits [4i, 4i+3], i ∈ [0,96). Returns 0, or
-# -1 with out the point at infinity when the engine's one-time init was refused memory.
+# (non-CT). k is 384-bit LE limbs (6 × i64); nibble i = bits [4i, 4i+3], i ∈ [0,96). Returns 0.
 fn p384_scalarmul_base(out, k): i64 {
-    if (_build_p384_G_table() != 0) {
-        pt384_set_infinity(out);
-        return 0 - 1;
-    }
+    _build_p384_G_table();
     var M[144];
     memset(&M, 0, 144);
     _p384v_add_base(&M, k);
@@ -1367,13 +1354,9 @@ fn p384_scalarmul_base(out, k): i64 {
 
 # out = k * Q for a variable 144-byte Jacobian point Q (k: six LE limbs), both ordinary form, by
 # signed digits over Q's odd multiples (_p384v_var). Verify-only, NON-CT: PUBLIC scalar and point
-# only. Returns 0, or -1 with out the point at infinity when the engine's one-time init was
-# refused memory.
+# only. Returns 0.
 fn p384_scalarmul_var(out, k, Q): i64 {
-    if (_ect384_init() != 0) {
-        pt384_set_infinity(out);
-        return 0 - 1;
-    }
+    _ect384_init();
     var M[144];
     _ect_to_mont(&M, Q, _ect_fp384);
     _ect_to_mont(&M + 48, Q + 48, _ect_fp384);
@@ -1395,13 +1378,12 @@ fn p384_scalarmul_var(out, k, Q): i64 {
 var _ecv384_inited   = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 # Verify's one-time set-up: the engine's P-384 contexts (field and scalar) and the fixed-base
-# comb. Returns 0, or -1 when the engine's init was refused memory
-# (nothing claimed; verify then reports "invalid").
+# comb. Returns 0; it cannot fail (verify does without a comb table that was refused).
 fn _ecv384_init(): i64 {
     if (atomic_load(&_ecv384_inited) == 2) { return _sigil_once_acquired(); }
-    if (_ect384_init() != 0) { return 0 - 1; }
+    _ect384_init();
     if (_sigil_once_claim(&_ecv384_inited) == 0) { return 0; }
-    _build_p384_G_table();        # fixed-base comb for the u1·G term (cannot fail from here)
+    _build_p384_G_table();        # fixed-base comb for the u1·G term
     _sigil_once_publish(&_ecv384_inited);
     return 0;
 }
@@ -1410,7 +1392,7 @@ fn _ecv384_init(): i64 {
 # digest-taking core. The 4-arg signature is preserved byte-for-byte for
 # the sgx/tdx/snp/dist callers.
 fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
-    if (_ecv384_init() != 0) { return 0; }
+    _ecv384_init();
     var _ecv384_digest[48];
     var _ecv384_digestb = &_ecv384_digest;
     sha384(msg, msg_len, _ecv384_digestb);
@@ -1425,7 +1407,7 @@ fn ecdsa_p384_verify(pk, msg, msg_len, sig): i64 {
 # whole, left-zero-padded into 48 bytes. Since a sub-384-bit value is
 # already < n, the conditional reduce is then a no-op.
 fn _ecdsa_p384_verify_digest(pk, digest, digest_len, sig): i64 {
-    if (_ecv384_init() != 0) { return 0; }
+    _ecv384_init();
     var _ecv384_e[48];
     var _ecv384_eb_ = &_ecv384_e;
     var _ecv384_r[48];

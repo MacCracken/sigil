@@ -260,41 +260,18 @@ fn u256_mul_full(out, a, b): i64 {
 # variable-time code that compares against it (ge_from_bytes' canonical-y check, the tests).
 # ================================================================
 
+var _ed_p_store: u8[32];   # static: a bump-heap block does not survive alloc_reset() (3.14.5)
 var _ed_p = 0;
-var _ed_p_inited = 0;   # 0 = not built, 1 = being built, 2 = published, 3 = its allocation failed
+var _ed_p_inited = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
-# Build `_ed_p` once (race-free: one caller wins the 0 -> 1 claim, the others wait for the
-# result). Returns 0, or -1 when the allocation was refused — a state that sticks (3), so every
-# later call fails the same way instead of building again. No field function needs it.
+# Build `_ed_p` once, race-free. Returns 0; it cannot fail. No field function needs it.
 fn _init_ed_p(): i64 {
-    var st = atomic_load(&_ed_p_inited);
-    if (st == 2) {
-        # Acquire: the reads of _ed_p that follow must not pass this flag read (aarch64 only;
-        # x86 never reorders loads with loads).
-        #ifdef CYRIUS_ARCH_AARCH64
-        atomic_fence();
-        #endif
-        return 0;
-    }
-    if (st == 0) {
-        if (atomic_cas(&_ed_p_inited, 0, 1) == 1) {
-            var pv = _sg_u256_from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
-            if (pv == 0) {
-                atomic_store(&_ed_p_inited, 3);
-                return 0 - 1;
-            }
-            _ed_p = pv;
-            atomic_fence();
-            atomic_store(&_ed_p_inited, 2);
-            return 0;
-        }
-    }
-    # Another thread holds the claim: wait for its result.
-    st = atomic_load(&_ed_p_inited);
-    while (st == 1) { st = atomic_load(&_ed_p_inited); }
-    atomic_fence();
-    if (st == 2) { return 0; }
-    return 0 - 1;
+    if (atomic_load(&_ed_p_inited) == 2) { return _sigil_once_acquired(); }
+    if (_sigil_once_claim(&_ed_p_inited) == 0) { return 0; }
+    _sg_u256_set_hex(&_ed_p_store, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+    _ed_p = &_ed_p_store;
+    _sigil_once_publish(&_ed_p_inited);
+    return 0;
 }
 
 # Reduce a 512-bit value `val` (8 little-endian i64 limbs, 64 bytes) mod p = 2^255 - 19, writing

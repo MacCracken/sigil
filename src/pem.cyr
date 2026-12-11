@@ -67,9 +67,6 @@
 #       — 3.13.7: the BEGIN-marker count the lenient walk visits
 #         (decoded + skipped), for sizing `out_chain`.
 #
-# All four return -1 when the decoder's tables cannot be allocated
-# (3.14.1; through 3.14.0 the first call stored through address 0).
-#
 # Certificates are public, so their bodies decode through a 256-entry
 # lookup table. A PRIVATE key's body must not: indexing a table with
 # each key character leaks the character's class through the cache
@@ -98,23 +95,20 @@ const PEM_END_CERT_LEN = 25;
 #   64     → `=` padding
 #   65     → whitespace (LF/CR/space/tab)
 #   66     → invalid
+var _pem_tables: u8[308];   # the table, then the two markers (256 + 27 + 25 B)
 var _pem_b64_table = 0;
 var _pem_begin     = 0;
 var _pem_end       = 0;
 var _pem_inited    = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
-# Builds the table and the two markers once. Returns 0, or -1 when their
-# block cannot be allocated: the allocation comes BEFORE the claim, so a
-# refusal leaves the flag at 0 and a later call builds them (a return
-# between the claim and the publish would leave every later caller spinning
-# in _sigil_once_claim). A caller that loses the claim to another thread
-# abandons its block (308 bytes of bump heap, once). Through 3.14.0 the
-# three allocations were made after the claim and stored through unchecked.
+# Builds the table and the two markers once, race-free, in static storage
+# (3.14.5: on the bump heap alloc_reset() zeroed them while the flag still
+# said "published", and every good certificate was refused). Returns 0; it
+# cannot fail.
 fn _pem_init(): i64 {
     if (atomic_load(&_pem_inited) == 2) { return _sigil_once_acquired(); }
-    var blk = alloc(256 + PEM_BEGIN_CERT_LEN + PEM_END_CERT_LEN);
-    if (blk == 0) { return 0 - 1; }
     if (_sigil_once_claim(&_pem_inited) == 0) { return 0; }
+    var blk = &_pem_tables;
 
     # Build the lookup table.
     _pem_b64_table = blk;
@@ -423,7 +417,7 @@ fn _pem_b64_decode_ct(pem, body_start, body_end, out, out_max): i64 {
 # _into variant — caller-provided DER scratch pool.
 fn pem_decode_certs_into(pem, pem_len, out_chain, max_certs,
   der_pool, der_pool_size): i64 {
-    if (_pem_init() != 0) { return 0 - 1; }
+    _pem_init();
 
     if (pem_len < 0) { return 0 - 1; }
     if (max_certs <= 0) { return 0 - 1; }
@@ -529,10 +523,9 @@ fn pem_decode_certs(pem, pem_len, out_chain, max_certs): i64 {
 # the blocks pem_decode_certs_lenient_into walks: every non-negative return of it has
 # decoded + skipped == this count, so a caller sizes out_chain from it (max_certs = this
 # count never runs out of entries). Returns the count (>= 0; 0 for an empty input or no
-# marker), or -1 for pem_len < 0, a null pem with pem_len > 0, or when the decoder's tables
-# cannot be allocated.
+# marker), or -1 for pem_len < 0 or a null pem with pem_len > 0.
 fn pem_count_cert_blocks(pem, pem_len): i64 {
-    if (_pem_init() != 0) { return 0 - 1; }
+    _pem_init();
     if (pem_len < 0) { return 0 - 1; }
     if (pem_len == 0) { return 0; }
     if (pem == 0) { return 0 - 1; }
@@ -553,9 +546,9 @@ fn pem_count_cert_blocks(pem, pem_len): i64 {
 # BEGIN marker, or every block skipped) and writes the number skipped through out_skipped
 # (not written when out_skipped is 0): decoded + skipped == pem_count_cert_blocks.
 # Returns -1, with out_skipped 0, for a bad argument (pem_len < 0, max_certs <= 0,
-# der_pool_size < 0, a null pem / out_chain / der_pool with a non-zero length), when the
-# decoder's tables cannot be allocated, or when a WELL-FORMED block finds no room:
-# out_chain already holds max_certs entries, or its DER does not fit the rest of
+# der_pool_size < 0, a null pem / out_chain / der_pool with a non-zero length), or when a
+# WELL-FORMED block finds no room: out_chain already holds max_certs entries, or its DER
+# does not fit the rest of
 # der_pool. A skipped block takes no entry and no pool space,
 # whatever its size. Room never runs out with max_certs >= pem_count_cert_blocks(pem,
 # pem_len) and der_pool_size >= pem_len. Entries past the returned count are untouched;
@@ -565,7 +558,7 @@ fn pem_count_cert_blocks(pem, pem_len): i64 {
 fn pem_decode_certs_lenient_into(pem, pem_len, out_chain, max_certs,
   der_pool, der_pool_size, out_skipped): i64 {
     if (out_skipped != 0) { store64(out_skipped, 0); }
-    if (_pem_init() != 0) { return 0 - 1; }
+    _pem_init();
     if (pem_len < 0) { return 0 - 1; }
     if (pem == 0) { if (pem_len > 0) { return 0 - 1; } }
     if (out_chain == 0) { return 0 - 1; }

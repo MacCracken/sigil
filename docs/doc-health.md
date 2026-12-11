@@ -6,7 +6,12 @@ type: state
 
 # Documentation Health — sigil
 
-> **Last refresh**: 2026-12-10 (**3.14.4 — P-384 verify speed**). Rows refreshed: `README.md`, `CHANGELOG.md`,
+> **Last refresh**: 2026-12-10 (**3.14.5 — tables that survive `alloc_reset()`**). Rows refreshed: `README.md`,
+> `CHANGELOG.md`, `VERSION`, `roadmap.md` (two items waiting on cyrius), `state.md`, and the issue, filed and
+> archived. `CLAUDE.md` (Key Principles, quirk #2) and `CONTRIBUTING.md` no longer say "`alloc()` for init-once
+> tables", the rule this release found wrong. The rest of the per-file Tier tables were **not** re-inventoried.
+>
+> **Prior refresh**: 2026-12-10 (**3.14.4 — P-384 verify speed**). Rows refreshed: `README.md`, `CHANGELOG.md`,
 > `VERSION`, `docs/sources.md`, architecture note 004, `roadmap.md` (the finished item removed), `state.md`. The
 > rest of the per-file Tier tables were **not** re-inventoried.
 >
@@ -276,13 +281,13 @@ citation index for every crypto primitive.
 | File | Last touched | Status | Notes |
 |---|---|---|---|
 | `README.md` | 2026-12-10 | ✅ Fresh | 3.14.1: sharing a verifier between threads, ML-DSA return conventions, what TEE `verify_full` covers, the release paragraph. |
-| `CHANGELOG.md` | 2026-12-10 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.14.4** (3.14.1's Breaking: Authenticode digest, TEE quotes, fail-closed policies and parsers). |
-| `CLAUDE.md` | 2026-12-10 | ✅ Fresh | agnosticos `example_claude.md` template; durable rules only. 3.14.1: the banking text retired (Key Principles, quirks #1 and #9). Two small corrections are the maintainer's call (roadmap §1). |
-| `CONTRIBUTING.md` | 2026-12-07 | ✅ Fresh | Cyrius work loop + commit/hook rules. 3.14.0: the array-local rule now states the per-call / frame-budget truth (quirk #1 revised) and the banked-scratch rule is gone with the lanes. |
+| `CHANGELOG.md` | 2026-12-10 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.14.5** (3.14.1's Breaking: Authenticode digest, TEE quotes, fail-closed policies and parsers). |
+| `CLAUDE.md` | 2026-12-10 | ✅ Fresh | agnosticos `example_claude.md` template; durable rules only. 3.14.5: process-lifetime memory stays off the bump heap (Key Principles, quirk #2). 3.14.1: the banking text retired (Key Principles, quirks #1 and #9). Two small corrections are the maintainer's call (roadmap §1). |
+| `CONTRIBUTING.md` | 2026-12-10 | ✅ Fresh | Cyrius work loop + commit/hook rules. 3.14.5: the table-memory rule. 3.14.0: the array-local rule now states the per-call / frame-budget truth (quirk #1 revised) and the banked-scratch rule is gone with the lanes. |
 | `SECURITY.md` | 2026-12-07 | 🟡 Partly stale | 3.14.0 touched one line (the 3.12.2 F2 history, now noting the lanes are retired). The supported-versions table was not re-inventoried. |
 | `CODE_OF_CONDUCT.md` | (per upstream) | 🔵 Evergreen | Standard contributor covenant. |
 | `LICENSE` | (per upstream) | 🔵 Evergreen | GPL-3.0-only. |
-| `VERSION` | 2026-12-10 | ✅ Fresh | **`3.14.4`**. Bumped every release. |
+| `VERSION` | 2026-12-10 | ✅ Fresh | **`3.14.5`**. Bumped every release. |
 | `cyrius.cyml` | 2026-12-10 | ✅ Fresh | Pin **6.7.18**; `[lib].modules` lists **68** modules. 3.14.1: profile module counts corrected, the authenticode profile in `[lib]` order (checked by `scripts/check-profile-order.sh`). |
 | `dist/sigil.deps` + `cyrius distlib` | 2026-07-30 | ✅ Fresh | **@3.9.5+**: the bash `scripts/regen-dist.sh` retired — the sovereign `cyrius distlib` (≥6.2.48) folds `dist/sigil.cyr` AND emits the `dist/sigil.deps` sidecar (stdlib leaves, captured from the modules + the `src/lib.cyr` umbrella). `dist/` now holds **14 `.cyr` bundles + 14 `.deps` sidecars**: the full `sigil.cyr` plus the 13 `[lib.*]` profile cuts (`argon2`, `sha`, `hmac`, `hkdf`, `aes`, `chacha`, `ed25519`, `ecdsa`, `mldsa`, `x509`, `authenticode`, `secureboot`, `tpm`). Re-run `cyrius distlib` after a `[lib].modules` or VERSION change. |
 | `dist/sigil.cyr` | 2026-07-30 | ✅ Fresh | Regenerated every release (last, after the VERSION bump — CI has a stale-dist gate). Header reads **`# Version: 3.12.2`**; carries the 3.7.8 NI `param_load` migration, the 3.7.15 `src/random.cyr` entropy boundary, the agnosys-drop internalized trust modules, the 3.9.x full concurrent-crypto banking, and the 3.10–3.12 `authenticode` / `efi_sigdb` / `blake2b` / `argon2` / `mul64` surfaces incl. the `authenticode_pe_sign` pad-in-hash security fix. |
