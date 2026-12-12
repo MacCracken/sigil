@@ -106,7 +106,8 @@ Nothing here is known to be broken; it has not been run where it matters.
       `poly1305_init` / `_update` / `_finalize` reads it. Called on the main thread after a reset, it writes a pointer
       into the program's own memory, with no error; if the program has put a non-zero word there, it takes that
       as its stream and writes key-derived state to that address. The AEADs do not use it, and `poly1305_init_into`
-      avoids it. The same defect as 3.14.5's, in cyrius's `lib/thread_local.cyr`; not filed yet.
+      avoids it. The same defect as 3.14.5's, in cyrius's `lib/thread_local.cyr`. Filed at 3.14.5: cyrius
+      `2026-12-10-sigil-thread-local-block-does-not-survive-alloc-reset.md`.
 - [ ] **Static data is stored in the binary.** An array of zeros costs its full size in the file, which is why
       3.14.5 gave the curve tables (336 KB) mappings of their own. If cyrius leaves it out, they can be static.
 - [ ] **`thread_local_alloc` as an atomic fetch-add** [AEAD-8]. Sigil's and patra's lazy slot claims can
