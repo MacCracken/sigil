@@ -79,7 +79,13 @@ fn sha_ni_available(): i64 {
     # stored through unchecked, so a refused alloc faulted at address 0).
     var probe[8];
     store64(&probe, 0);
-    _sha_ni_cpuid_probe(&probe);
+    # Leaf 7 only where the CPU answers it: below CPUID.0:EAX = 7 a leaf-7 read returns the highest
+    # basic leaf's EBX, whose bit 29 could send a CPU without SHA-NI into the self-test (SIGILL).
+    # cyrius issues/2026-12-11-sigil-sha-ni-leaf7-no-max-leaf-check.md.
+    var maxleaf[8];
+    store64(&maxleaf, 0);
+    _sha_ni_cpuid_max_basic(&maxleaf);
+    if (load64(&maxleaf) >= 7) { _sha_ni_cpuid_probe(&probe); }
     var ebx = load64(&probe);
     # EBX bit 29 = SHA (Intel SDM Vol 2A §3.2 CPUID leaf 7 sub-leaf 0).
     if ((ebx & (1 << 29)) == 0) {
@@ -109,6 +115,22 @@ fn sha_ni_available(): i64 {
     }
     _sha_ni_probe_lock = 0;   # release the one-shot latch (see note above)
     return _sha_ni_cache;
+}
+
+# _sha_ni_cpuid_max_basic — write CPUID.0:EAX, the highest basic leaf, to *out.
+fn _sha_ni_cpuid_max_basic(out): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        param_load(rdi, 0);            # out
+        0x53;                          # push rbx (callee-saved; CPUID clobbers it)
+        0x31; 0xC0;                    # xor eax, eax (leaf 0)
+        0x31; 0xC9;                    # xor ecx, ecx
+        0x0F; 0xA2;                    # cpuid
+        0x48; 0x89; 0x07;              # mov [rdi], rax  ; *out = max basic leaf (eax, zero-extended)
+        0x5B;                          # pop rbx
+    }
+    #endif
+    return 0;
 }
 
 # _sha_ni_cpuid_probe — write CPUID leaf 7 sub-leaf 0 EBX to *out.
