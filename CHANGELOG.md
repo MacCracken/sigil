@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.6] - 2026-12-12
+
+Two hardening fixes found by cyrius 6.7.19's lanes, and comments brought to cyrius 6.7.19. No answer changes on a CPU
+that answers CPUID leaf 7, or for an I/O request under 1 GiB; pin unchanged (6.7.18); no bundle has a new stdlib
+requirement; the public API is unchanged.
+
+### Fixed
+
+- **`sha_ni_available` reads CPUID leaf 7 only where the CPU answers it.** It read leaf 7 with no max-leaf check. Where
+  CPUID.0:EAX < 7 (a BIOS "Limit CPUID Maxval", a VM's `level` cap), leaf 7 returns the highest basic leaf's EBX, and a
+  set bit 29 there sent a CPU without SHA-NI into the `sha256rnds2` self-test — a SIGILL. On real hardware with the
+  maximum leaf capped to 1, leaf 1's EBX bit 29 is bit 5 of the initial APIC ID, so a thread on APIC ID 32 or above
+  read "SHA present". `_sha_ni_cpuid_max_basic` reads CPUID.0:EAX first and leaf 7 is probed only at 7 or above; the
+  decision is the pure `_sha_ni_cpuid_says_sha(maxleaf, ebx)`. cyrius
+  `docs/development/issues/2026-12-11-sigil-sha-ni-leaf7-no-max-leaf-check.md`. Rows: `tests/tcyr/sha256_paths.tcyr`
+  +6 (the rule over raw CPUID words: max leaf 7 and 0x1B with and without bit 29, max leaf 6, 1 and 0), red with the
+  max-leaf check removed; 32 / 32.
+- **The agnosys I/O loops ask for at most 1 GiB per call.** `agnosys_run_capture_timeout`, `agnosys_read_fd_to_str` and
+  `agnosys_write_all` handed the whole remainder to one `read` / `write`. macOS refuses a count over INT_MAX (EINVAL),
+  and Windows' ReadFile / WriteFile take a 32-bit count, so a 2^32 request wrapped to 0: the loop moved nothing. Each
+  request is now `_ag_rw_chunk(n)`, at most 1 GiB, as cyrius's `lib/io.cyr` does since 6.7.19 (`_io_rw_chunk`).
+  `_rj_read_file` (policy.cyr) needed no change: it is capped at `RJ_MAX_FILE_BYTES` (64 MiB). cyrius
+  `docs/development/issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md`. Rows:
+  `tests/tcyr/capture_bounded.tcyr` +6 (0, 4096, exactly 1 GiB, 1 GiB + 1, INT_MAX + 1, 2^32), red with the cap
+  removed; 42 / 42.
+
+### Changed
+
+- Comments only: `crypto_scratch.cyr`, `ec_ct.cyr` and `mldsa_sample.cyr` said cyrius's `memset` stores one byte per
+  iteration (it moves 8-byte chunks since cyrius 6.7.19); `crypto_scratch.cyr` said `thread_local_alloc` is an
+  unlocked read-then-bump and its block dies at `alloc_reset()` (a CAS and a private mapping since 6.7.19). The
+  wipe helpers stay: their stores are never dead code to the caller.
+
 ## [3.14.5] - 2026-12-10
 
 sigil keeps working after `alloc_reset()`. One defect, found by bayan and repaired everywhere it occurred. No answer
