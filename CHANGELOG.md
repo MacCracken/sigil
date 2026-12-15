@@ -23,9 +23,10 @@ where 3.14.6 could read `/proc/self/auxv`; the public API is unchanged.
   the main-thread test's slow path on a CPU that has FSGSBASE — speed, never correctness, but a wrong answer. It now
   asks cyrius's `auxv_get(26)`, which reads the vector from the process's initial stack (cyrius 6.7.21,
   `docs/development/issues/2026-12-14-auxv-read-only-from-proc-self-auxv.md`; `/proc/self/auxv` only where no landing
-  ran, a `shared;` / `object;` image); a vector that cannot be read is still "no". Rows: `tests/tcyr/fsgsbase_probe.tcyr`
-  (new): the probe is AT_HWCAP2's bit 1 as `/proc/self/auxv` states it (1 on an x86 host with FSGSBASE, 0 on aarch64),
-  and a non-dumpable process probing afresh answers the same — red with the 3.14.6 probe (it read 0).
+  ran, a `shared;` / `object;` image loaded by a foreign host); a vector that cannot be read is still "no". Rows:
+  `tests/tcyr/fsgsbase_probe.tcyr` (new): the probe is AT_HWCAP2's bit 1 as `/proc/self/auxv` states it (1 on an x86
+  host with FSGSBASE, 0 on aarch64), and a non-dumpable process probing afresh answers the same — red with the 3.14.6
+  probe (it read 0).
 
 ### Changed
 
