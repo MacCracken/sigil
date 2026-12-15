@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.7] - 2026-12-14
+
+One fix found by cyrius 6.7.21's argv lane: the FSGSBASE probe reads the kernel's auxiliary vector through the stdlib.
+⚠ The pin moves 6.7.18 -> 6.7.21 and is load-bearing: the reader, `auxv_get`, is new in cyrius 6.7.21's
+`lib/syscalls.cyr` (every bundle already requires `lib/syscalls.cyr`; no Requires block changes). No answer changes
+where 3.14.6 could read `/proc/self/auxv`; the public API is unchanged.
+
+### Fixed
+
+- **`_sigil_fsgsbase` reads AT_HWCAP2 without `/proc`.** The probe that decides whether the calling thread's
+  thread-local block may be read with `rdfsbase` (HWCAP2_FSGSBASE, bit 1 of AT_HWCAP2) opened `/proc/self/auxv`
+  itself. In a chroot or container without `/proc`, in a process with no free descriptor, and in a non-dumpable
+  process (whose `/proc/self/auxv` is root-owned 0400) the open failed and the probe answered "no", so x86 Linux took
+  the main-thread test's slow path on a CPU that has FSGSBASE — speed, never correctness, but a wrong answer. It now
+  asks cyrius's `auxv_get(26)`, which reads the vector from the process's initial stack (cyrius 6.7.21,
+  `docs/development/issues/2026-12-14-auxv-read-only-from-proc-self-auxv.md`; `/proc/self/auxv` only where no landing
+  ran, a `shared;` / `object;` image); a vector that cannot be read is still "no". Rows: `tests/tcyr/fsgsbase_probe.tcyr`
+  (new): the probe is AT_HWCAP2's bit 1 as `/proc/self/auxv` states it (1 on an x86 host with FSGSBASE, 0 on aarch64),
+  and a non-dumpable process probing afresh answers the same — red with the 3.14.6 probe (it read 0).
+
+### Changed
+
+- The pin is cyrius 6.7.21 (`cyrius.lock` re-locked, 41 rows); sakshi arrives with its snapshot at 2.7.1 (2.5.10 at
+  6.7.18). CI's security scan drops the one exemption its bare-`sys_open` rule carried (`crypto_scratch.cyr`'s
+  `/proc/self/auxv` read is gone), so the rule has none.
+- `scripts/ct-census.txt`: the pin brings cyrius 6.7.19's chunked `memset` / `memcpy`, so their rows count the
+  alignment, chunk and tail branches (memset 1 -> 10 on both architectures; memcpy 1 -> 12 on x86_64, 13 on aarch64)
+  and aarch64's misaligned-pair copy `_mem_fwd_mis` (7) is listed. Every new branch tests a length or an address,
+  never a byte stored or copied; the census matches again on both architectures (97 / 99 functions).
+- Tests: 6269 assertions / 0 failures across 150 files (6265 across 149 at 3.14.6); fuzz 77 / 0.
+
+### Performance
+
+**The pin bump** (interleaved A/B, five rounds, the order alternated, on one core, the minimum of each benchmark's
+five averages: 3.14.7 at 6.7.21 against 3.14.6 as tagged at its 6.7.18 pin, same host and session; rows
+`v3.14.7-pin-6.7.21-min-of-5` / `v3.14.7-baseline-pin-6.7.18-min-of-5` in `benches/history.csv`): no row is slower;
+all 51 are faster, from 3.4% (`sha256_64kb_ni` 45.63 -> 44.06 us) to 65% (`aes256_encrypt_block` 20 -> 7 ns) — e.g.
+`ecdsa_p256_verify` 2.374 -> 2.153 ms, `ecdsa_p384_verify` 5.74 -> 5.16 ms, `ed25519_verify` 1.002 -> 0.867 ms,
+`rsa2048_sign_sha256_crt` 27.25 -> 24.17 ms, `sha256_64kb_sw` 1.086 -> 0.732 ms — with the two builds' per-round
+ranges apart on every row but `sha256_4kb` and `sha256_64kb_ni` (-5.7% and -3.4% at the minimum). The probe this
+release changes runs once per process.
+
 ## [3.14.6] - 2026-12-12
 
 Two hardening fixes found by cyrius 6.7.19's lanes, and comments brought to cyrius 6.7.19. No answer changes on a CPU

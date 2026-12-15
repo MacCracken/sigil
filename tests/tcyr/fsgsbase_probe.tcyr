@@ -1,0 +1,82 @@
+# fsgsbase_probe.tcyr — `_sigil_fsgsbase` reads AT_HWCAP2 through the stdlib's auxv_get (3.14.7).
+#
+# crypto_scratch.cyr's FSGSBASE probe (may `rdfsbase` run? HWCAP2_FSGSBASE, bit 1 of AT_HWCAP2 = 26)
+# opened /proc/self/auxv itself through 3.14.6, so in a chroot without /proc, with no free
+# descriptor or in a non-dumpable process it read "no" — speed, never correctness, but a wrong
+# answer. Since cyrius 6.7.21 the stdlib reads the kernel's auxv from the process's initial stack
+# (lib/syscalls.cyr's auxv_get; cyrius issues/2026-12-14-auxv-read-only-from-proc-self-auxv.md),
+# and the probe takes it. The answer is unchanged wherever 3.14.6 could read /proc.
+#
+# Rows
+#   F1 (Linux) the probe answers bit 1 of AT_HWCAP2 as the kernel's own /proc/self/auxv states it
+#      (read here independently, when /proc is readable) — 3.14.6's answer on this host
+#   F2 (Linux) a non-dumpable process (prctl PR_SET_DUMPABLE 0: its /proc/self/auxv turns
+#      root-owned 0400) probes afresh and answers the same; 3.14.6 read "no" there (not as root,
+#      which reads it anyway, nor under qemu-user, which serves its own /proc/self/auxv)
+#   F3 (every other target) the probe answers 0, as before
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/string.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sys.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+
+alloc_init();
+
+# AT_HWCAP2's bit 1 as /proc/self/auxv states it: 1 / 0, or -1 when the file cannot be read.
+fn _fp_proc_bit(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var aux[1024];
+    var fd = file_open("/proc/self/auxv", 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = file_read(fd, &aux, 1024);
+    file_close(fd);
+    var bit = 0;
+    var i = 0;
+    while (i + 16 <= n) {
+        var t = load64(&aux + i);
+        if (t == 0) { i = n; }
+        if (t == 26) { bit = (load64(&aux + i + 8) >> 1) & 1; }
+        i = i + 16;
+    }
+    return bit;
+    #endif
+    return 0 - 1;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+test_group("F1: the probe answers AT_HWCAP2's bit 1");
+var want = (auxv_get(26) >> 1) & 1;
+assert_eq(_sigil_fsgsbase(), want, "F1 _sigil_fsgsbase() is bit 1 of auxv_get(AT_HWCAP2)");
+var pb = _fp_proc_bit();
+if (pb >= 0) {
+    assert_eq(_sigil_fsgsbase(), pb, "F1 ... as /proc/self/auxv states it (3.14.6's answer here)");
+} else {
+    assert_skip("F1 /proc/self/auxv is not readable here: the independent read");
+}
+
+test_group("F2: a non-dumpable process probes afresh and answers the same");
+sys_prctl(4, 0, 0, 0, 0);                  # PR_SET_DUMPABLE 0
+var nd_proc = _fp_proc_bit();
+_sigil_fsgsbase_state = 0;
+var nd = _sigil_fsgsbase();
+sys_prctl(4, 1, 0, 0, 0);                  # dumpable again
+assert_eq(nd, want, "F2 non-dumpable: the same answer (3.14.6 read no: its /proc open failed)");
+if (nd_proc == 0 - 1) {
+    assert_eq(nd_proc, 0 - 1, "F2 ... while /proc/self/auxv refuses this process");
+} else {
+    assert_skip("F2 /proc/self/auxv still answered (root reads it; qemu-user serves its own): the refusal row");
+}
+#endif
+
+#ifndef CYRIUS_TARGET_LINUX
+test_group("F3: off Linux the probe answers 0");
+assert_eq(_sigil_fsgsbase(), 0, "F3 _sigil_fsgsbase() is 0 off Linux, as before");
+#endif
+
+var r = assert_summary();
