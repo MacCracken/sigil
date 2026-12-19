@@ -47,6 +47,23 @@ that calls nothing new prints exactly what it printed before. ⚠ `lib/sakshi.cy
   `ERR_OVERFLOW`, `ERR_BUSY`, nine `ERR_CAT_*`, `ErrCat`, `ErrCode`, `LogLevel`, `OutputTarget`, `SpanAction`) come into
   scope. argon2, sha, hmac, hkdf, aes, chacha and ecdsa are unchanged.
 - No answer changes, and no signature of a public function.
+- `snp_report_verify_full_into`'s comment still said x509.cyr does not verify AMD's RSASSA-PSS chains; it has since
+  3.14.1 (`tests/tcyr/x509_rsa_pss.tcyr`).
+- `cyrius.cyml` and `ci.yml` counted 68 bundle modules since 3.14.0: 3.14.3's `cms.cyr` made it 69, `log.cyr` makes 70.
+
+### Performance
+
+Counted in user-space instructions or bytes, not time (the host was shared, load average about 50); x86_64, cyrius 6.7.22,
+3.14.8's sources at the same pin against these.
+
+- **Run time with the log off**: a verifying P-256 `x509_verify_chain` 30,726,163 -> 30,726,220 instructions (+58); one
+  refused at its first check 113 -> 192. With the log on and stderr at `/dev/null`, that refusal is 4,493.
+- **Size**, a program whose manifest names no stdlib module and that includes one bundle and calls nothing: the full
+  bundle 773,024 -> 819,024 B (+46,000, of which `lib/sakshi.cyr` is about 25,000); ed25519 +25,008, authenticode
+  +26,208, mldsa +29,104, tpm +29,432, secureboot +29,544, x509 +29,784, cms +30,104; sha and ecdsa +0. With
+  `CYRIUS_DCE=1` all of them +0 but secureboot (+4,096, one page); a program that calls `x509_verify_chain` 141,776 ->
+  154,824 B (+13,048).
+- **Compile**, the same full-bundle program: 2,436.5 M -> 2,579.4 M instructions (+5.9%).
 
 ## [3.14.8] - 2026-12-18
 
