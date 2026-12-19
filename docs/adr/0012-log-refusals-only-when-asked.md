@@ -39,11 +39,14 @@ use. Until the first is called no sigil function reaches sakshi.
   **ERROR** is the machine: no random bytes, no memory, a tool that could not be started, was
   killed or ran out of time.
 - **An ordinary answer is not logged**: a host with no pin, a file with no baseline or no
-  `security.ima`, an inactive dm-verity volume, a probe for a tool that is not installed.
+  `security.ima`, an inactive dm-verity volume, a probe for a tool that is not installed. A
+  question put to a tool (`dmverity_status`, the Secure Boot state) is answered by any exit status;
+  one that never ran or was killed gave no answer, and that is an ERROR.
 - **No secret, ever.** A line is constant text, a path, host or key ID the caller named, a tool's
   `argv[0]`, and small numbers. The AEADs, hashes, MACs, KDFs, curves, signers, key parsers and
   sealing code do not call the log at all, whatever they refuse, and no call's execution depends
-  on a secret.
+  on a secret. Where a tool's output is a secret (TPM unseal and random), a failed run wipes the
+  buffer before its event, since an event runs the program's own hook.
 - **A message is at most 220 bytes**, so sakshi's 256-byte text line never cuts it; a long path
   loses its beginning, never the reason.
 
