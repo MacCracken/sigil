@@ -16,17 +16,20 @@ a new stdlib requirement, and the public API is unchanged.
 
 ### Fixed
 
-- **A poison build's Authenticode verify died with SIGSEGV.** Every verify keeps its arena on its own stack (3.14.1) and
-  `_ac_arena_on` writes the arena header there by hand. Since cyrius 6.7.19 a poison build's header is 72 bytes, not 64:
-  the word at +64 holds the generation of the arena's owner list. On an arena's first request `lib/poison.cyr`
-  (`_poison_owner_drop_stale`, from `_poison_arena_take`) reads that word, and if it is not the current generation (0
-  until `alloc_reset()` or `poison_forget_all()` counts one) clears the owner list at +56 and stores the generation at
-  +64. `arena_reset` and `arena_free` make the same check. All three callers still declared 64 bytes, so the word was
-  whatever lay behind the array:
-  - `_ac_pe_verify_core` (every `authenticode_pe_verify*`): the `out_reason` pointer. The allocator replaced it with the
-    generation, and the verify crashed storing its reason through address 0.
-  - `_cms_verify_signer_in` and `_cms_verify_in` (`cms_verify_signer`, `cms_verify`): frame padding as cyrius 6.7.21 lays
-    these frames out, so it was read and written with no effect.
+- **A poison build's Authenticode verify died with SIGSEGV on x86_64, and on aarch64 its CMS verifies refused valid
+  signatures.** Every verify keeps its arena on its own stack (3.14.1) and `_ac_arena_on` writes the arena header there
+  by hand. Since cyrius 6.7.19 a poison build's header is 72 bytes, not 64: the word at +64 holds the generation of the
+  arena's owner list. On an arena's first request `lib/poison.cyr` (`_poison_owner_drop_stale`, from
+  `_poison_arena_take`) reads that word, and if it is not the current generation (0 until `alloc_reset()` or
+  `poison_forget_all()` counts one) clears the owner list at +56 and stores the generation at +64. `arena_reset` and
+  `arena_free` make the same check. All three callers still declared 64 bytes, so the word was whatever lay behind the
+  array, which as cyrius 6.7.21 lays these frames out differs by architecture:
+  - `_ac_pe_verify_core` (every `authenticode_pe_verify*`): on x86_64 the `out_reason` pointer. The allocator replaced
+    it with the generation, and the verify crashed storing its reason through address 0. On aarch64 it is frame padding:
+    no effect.
+  - `_cms_verify_signer_in` and `_cms_verify_in` (`cms_verify_signer`, `cms_verify`): on aarch64 the content's length.
+    The allocator replaced it with the generation, so the digest covered no content and a valid message was refused
+    with `CMS_VERR_CONTENT`. On x86_64 it is frame padding: no effect.
 
   Had a live variable there changed between two requests, the owner list would have been dropped: the blocks served
   before it would not have been quarantined at the reset.
@@ -38,8 +41,8 @@ a new stdlib requirement, and the public API is unchanged.
 - Rows: `tests/tcyr/poison_arena_header.tcyr` (new, 30, built with `CYRIUS_POISON`). The size each caller declares, read
   from `src/`, is the size lib's own `arena_new` allocates; an arena's life, across a generation change, writes nothing
   past the header; and an Authenticode verify, `cms_verify` and `cms_verify_signer` answer right with their reasons, in
-  the first generation and a later one. On the 3.14.7 source the three size rows and two guard rows fail and then the
-  Authenticode verify crashes. For the two CMS callers only the size rows are red there.
+  the first generation and a later one. On the 3.14.7 source the three size rows and two guard rows fail; then on x86_64
+  the Authenticode verify crashes, and on aarch64 the eight CMS rows fail.
 
 ### Changed
 
