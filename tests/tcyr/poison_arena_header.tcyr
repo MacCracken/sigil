@@ -1,0 +1,244 @@
+#define CYRIUS_POISON
+# poison_arena_header.tcyr — 3.14.8. The arena header a verify keeps on its stack is as large as the
+# one cyrius's allocator reads and writes in poison mode (the #define above; `cyrius fuzz --poison`).
+#
+# `_ac_arena_on` (x509.cyr) writes lib/alloc.cyr's arena header into storage its three callers
+# declare: authenticode.cyr's verify core and cms.cyr's two verifies. Since cyrius 6.7.19 a poison
+# build's header is 72 bytes (+64 holds the owner list's generation) and through 3.14.7 the callers
+# declared 64, so the first arena request compared the word behind the array with the generation
+# and, where they differed, stored the generation there. Behind authenticode.cyr's header sits
+# `out_reason`: it became 0 and every Authenticode verify died storing its verdict through it. In
+# cms.cyr the word is frame padding, so nothing showed; only the source row below sees those two.
+#
+# No size is written here: what lib uses is read from the block its own arena_new allocates, and
+# what each caller declares from the source, so a header that grows again goes red.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+include "src/cms.cyr"
+include "src/authenticode.cyr"
+
+# A PKI of cms.tcyr's: a token that carries its certificates, its signer's certificate, the root.
+var H_ROOT = "3082016030820107a003020102020101300a06082a8648ce3d04030230183116301406035504030c0d434d53205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a30183116301406035504030c0d434d53205465737420526f6f743059301306072a8648ce3d020106082a8648ce3d030107034200040272c6ef4c983d499745cb6b7eebb05bda935d3e19896c40ff28265b8009cde20721ee31e673dc6150b84e820bcea1827007b382facb6c421c65939dbfa26080a3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020284301d0603551d0e041604140e5eecda9a80ab2d38cfa40343b6114ac9cc920f300a06082a8648ce3d040302034700304402201e7a552b3924aca7fe3ec87180f37fb8cf27ffe0e679eb27197981e9738ae8560220363298f70923f571b983c659b5106dc867bf378a173dd378ea2469813f8d1f3f";
+var H_TSA = "3082017230820119a003020102020103300a06082a8648ce3d04030230163114301206035504030c0b434d532054657374204341301e170d3236303130313030303030305a170d3336303130313030303030305a30173115301306035504030c0c434d532054657374205453413059301306072a8648ce3d020106082a8648ce3d0301070342000414e6103a6baff89be1543a2418fea590e91575cf218330981d0ddd3771c4770c7e2ead680c2923d5b4c6d93bb23beff613ee38cbb5fc511db33e547b77a283f7a3573055300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030160603551d250101ff040c300a06082b06010505070308301d0603551d0e041604142082432e902ef8a325ce72cbb4ee428001648d66300a06082a8648ce3d04030203470030440220509556da109cf5239b0b9f00cafbc03d4359818ae964235d2063833a0130a41b02205bdf07f8f850168f593dd769834985e345bb71cd4bb46010c9201927e3964b26";
+var H_TST = "3082043e06092a864886f70d010702a082042f3082042b020103310d300b06096086480165030402013022060b2a864886f70d0109100104a0130411736967696c20636d7320636f6e74656e74a08202dd3082017230820119a003020102020103300a06082a8648ce3d04030230163114301206035504030c0b434d532054657374204341301e170d3236303130313030303030305a170d3336303130313030303030305a30173115301306035504030c0c434d532054657374205453413059301306072a8648ce3d020106082a8648ce3d0301070342000414e6103a6baff89be1543a2418fea590e91575cf218330981d0ddd3771c4770c7e2ead680c2923d5b4c6d93bb23beff613ee38cbb5fc511db33e547b77a283f7a3573055300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030160603551d250101ff040c300a06082b06010505070308301d0603551d0e041604142082432e902ef8a325ce72cbb4ee428001648d66300a06082a8648ce3d04030203470030440220509556da109cf5239b0b9f00cafbc03d4359818ae964235d2063833a0130a41b02205bdf07f8f850168f593dd769834985e345bb71cd4bb46010c9201927e3964b263082016330820108a003020102020102300a06082a8648ce3d04030230183116301406035504030c0d434d53205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a30163114301206035504030c0b434d5320546573742043413059301306072a8648ce3d020106082a8648ce3d03010703420004d01cd07740df99b8a57cee4caf3b14105f258c48a0dfb343d0007acc9d3a2a1fa165a79cf333cbc36969a64efefc81e7609949a570454bf88ce92954c7164ff6a345304330120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020284301d0603551d0e041604141ed56980cbf09dcb9789cbe951f0c890fe5e980a300a06082a8648ce3d0403020349003046022100c7a59f77018da43459207ff981891bf92f1ff92dd33eaead50e1e133cfd8d074022100f60ec1cdf2ca82f865be54ffe6e200b5957cc824865b3e09d190f3224ecd25fd318201103082010c020101301b30163114301206035504030c0b434d532054657374204341020103300b0609608648016503040201a08186301a06092a864886f70d010903310d060b2a864886f70d0109100104302f06092a864886f70d010904312204207069c4c320229aab03d314ce9c0ba516fadba5eefd62d503b2d8a6d20bdcb5f03037060b2a864886f70d010910022f31283026302430220420271a33ef793f0a5748643ec4621eaa36d7dec26c2a54b602620f2e7b185724b3300a06082a8648ce3d04030204483046022100e0bf0e35b73bc334b51285a684b9e279dd7fe36122cbf0e588c4fb98fb158a2a022100ddbac37cf154bb6953253f6d504ae962650cdda1a4760b161a221b3e18aeaa39";
+# authenticode_sign_cap.tcyr's P-256 key and certificate.
+var H_KEY = "8d41b0af1b1c286e252c5bdcc5106623f81302edf3662383a25939b2534a61a8";
+var H_CERT = "308201b83082015ea00302010202142d8c1ce23573b814afb2bad85cc481614e9c85e9300a06082a8648ce3d040302302b3129302706035504030c20536967696c2041757468656e7469636f646520502d3235362054657374206462301e170d3236303733313033353931385a170d3436303732363033353931385a302b3129302706035504030c20536967696c2041757468656e7469636f646520502d32353620546573742064623059301306072a8648ce3d020106082a8648ce3d030107034200040fb5a98b3d2a18f66b0f7a6c5963cc6166cc11ae199b33cb004146e899ee33e15e58bf71eebf68b941e230fdd440356bf3a2d47c08ac5e7ba3ee667112e7317ea360305e301d0603551d0e04160414ca04c994792e807e266133a6e9b202ab77cf51d8301f0603551d23041830168014ca04c994792e807e266133a6e9b202ab77cf51d8300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300a06082a8648ce3d04030203480030450221008914d3935849e3b38d551c6b92477958827634696b551b96841c8040b007172c02205ab11e61660d9f4180e035e830298173eb6a5665f664d22cbe98db33c15bcc9b";
+
+var NOW = 1800000000;          # 2027-01-15
+var GUARD = 0x5A;
+
+fn unhex(hex): i64 { return hex_decode(hex, strlen(hex)); }
+
+# The bytes lib's own arena_new asks alloc() for: a poisoned block records its request.
+fn lib_header_bytes(): i64 {
+    var a = arena_new(64);
+    return load64(a - _POISON_RZ - _POISON_HDR + 8) & 0xFFFFFFFFFFFF;
+}
+
+# Offset of the first `pat` in s[from, n), or -1.
+fn find(s, n, pat, from): i64 {
+    var pl = strlen(pat);
+    var i = from;
+    while (i + pl <= n) {
+        if (memeq(s + i, pat, pl) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# The decimal number at s + i, or -1 if there is none.
+fn number(s, i): i64 {
+    var v = 0 - 1;
+    var d = load8(s + i) - 48;
+    while ((d >= 0) && (d <= 9)) {
+        if (v < 0) { v = 0; }
+        v = v * 10 + d;
+        i = i + 1;
+        d = load8(s + i) - 48;
+    }
+    return v;
+}
+
+# The N of the last `var <name>[N]` above s + at, where N is a number or a const of x509.cyr
+# (`x`, `xn`); -1 if it cannot be read. `name` starts at s + at and ends at a comma.
+fn declared_bytes(s, at, x, xn): i64 {
+    var decl[128];
+    memcpy(&decl, "var ", 4);
+    var k = 0;
+    while ((load8(s + at + k) != 44) && (k < 64)) { store8(&decl + 4 + k, load8(s + at + k)); k = k + 1; }
+    store8(&decl + 4 + k, 91);                        # [
+    store8(&decl + 5 + k, 0);
+    var last = 0 - 1;
+    var p = find(s, at, &decl, 0);
+    while (p >= 0) { last = p; p = find(s, at, &decl, p + 1); }
+    if (last < 0) { return 0 - 1; }
+    var size = last + 5 + k;
+    if (number(s, size) >= 0) { return number(s, size); }
+    memcpy(&decl, "const ", 6);
+    k = 0;
+    while ((load8(s + size + k) != 93) && (k < 64)) { store8(&decl + 6 + k, load8(s + size + k)); k = k + 1; }
+    memcpy(&decl + 6 + k, " = ", 4);
+    p = find(x, xn, &decl, 0);
+    if (p < 0) { return 0 - 1; }
+    return number(x, p + 9 + k);
+}
+
+# 1 if every byte of buf[from, to) is the guard.
+fn guarded(buf, from, to): i64 {
+    while (from < to) {
+        if (load8(buf + from) != GUARD) { return 0; }
+        from = from + 1;
+    }
+    return 1;
+}
+
+# Each verify, good and (Authenticode) refused, in the generation `when`.
+fn run_verifies(when, signed, slen, cert, clen, m): i64 {
+    test_group(when);
+    var r = 99;
+    assert_eq(authenticode_pe_verify_ex(signed, slen, cert, clen, 0, &r), 1, "authenticode_pe_verify_ex");
+    assert_eq(r, AC_VOK, "  its reason reaches the caller");
+    r = 99;
+    assert_eq(authenticode_pe_verify_ex(signed, slen, unhex(H_TSA), strlen(H_TSA) / 2, 0, &r), 0,
+      "another anchor: REFUSED");
+    assert_eq(r, AC_VERR_TRUST, "  its reason reaches the caller");
+    r = 99;
+    assert_eq(cms_verify(m, 0, 0, 0, 0, unhex(H_ROOT), strlen(H_ROOT) / 2, NOW, CMS_PURPOSE_TIMESTAMPING, &r), 1,
+      "cms_verify");
+    assert_eq(r, CMS_VOK, "  its reason");
+    r = 99;
+    assert_eq(cms_verify_signer(m, 0, 0, unhex(H_TSA), strlen(H_TSA) / 2, &r), 1, "cms_verify_signer");
+    assert_eq(r, CMS_VOK, "  its reason");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _ac_oids_init();
+    var least = 0;                                    # the smallest header a caller declares
+
+    if (_poison_alloc_armed() == 0) {
+        assert_skip("alloc() is not instrumented on this target: the size of lib's own header cannot be read");
+        return assert_summary();
+    }
+    var want = lib_header_bytes();
+
+    test_group("every caller declares the header lib uses");
+    var xn = 0;
+    var x = file_read_whole("src/x509.cyr", &xn);
+    if (x == 0) {
+        assert_skip("src/ is not here (run from sigil's root): the callers' declarations");
+        least = want;
+    } else {
+        var files = dir_list(str_from("src"));
+        var callers = 0;
+        var i = 0;
+        while (i < vec_len(files)) {
+            var path[300];
+            memcpy(&path, "src/", 4);
+            var name = vec_get(files, i);
+            var nl = str_len(name);
+            memcpy(&path + 4, str_data(name), nl);
+            store8(&path + 4 + nl, 0);
+            var n = 0;
+            var s = file_read_whole(&path, &n);
+            var at = 0 - 1;
+            if (s != 0) { at = find(s, n, "_ac_arena_on(&", 0); }
+            while (at >= 0) {
+                var b = declared_bytes(s, at + 14, x, xn);
+                assert_eq(b, want, &path);
+                if ((least == 0) || (b < least)) { least = b; }
+                callers = callers + 1;
+                at = find(s, n, "_ac_arena_on(&", at + 14);
+            }
+            i = i + 1;
+        }
+        assert_eq(callers, 3, "three callers: authenticode.cyr's core, cms.cyr's two");
+    }
+
+    test_group("an arena's life stays inside the header its callers declare");
+    var g[256];
+    var buf[1040];
+    memset(&g, GUARD, 256);
+    var a = _ac_arena_on(&g + 64, &buf, 1040);
+    assert_eq(a, &g + 64, "the arena builds");
+    assert_eq(guarded(&g, 64 + least, 256), 1, "  nothing written past the header");
+    arena_alloc(a, 16);
+    arena_alloc(a, 304);
+    arena_reset(a);
+    arena_alloc(a, 16);
+    poison_forget_all();                              # what alloc_reset() does: a new generation
+    var p = arena_alloc(a, 16);
+    var q = arena_alloc(a, 16);
+    store64(p, 0);
+    store64(q, 0);
+    arena_reset(a);
+    assert_eq(load8(p), poison_fill(), "a reset in a new generation quarantines the blocks since, the first");
+    assert_eq(load8(q), poison_fill(), "  and the second");
+    arena_free(a);
+    assert_eq(guarded(&g, 64 + least, 256), 1, "nothing written past the header from build to free");
+    assert_eq(guarded(&g, 0, 64), 1, "nor before it");
+
+    # The 256-byte synthetic PE32+ of authenticode.tcyr.
+    var pe[256];
+    var j = 0;
+    while (j < 256) { store8(&pe + j, j); j = j + 1; }
+    store8(&pe + 0x3c, 0x40); store8(&pe + 0x3d, 0); store8(&pe + 0x3e, 0); store8(&pe + 0x3f, 0);
+    store8(&pe + 0x40, 0x50); store8(&pe + 0x41, 0x45); store8(&pe + 0x42, 0); store8(&pe + 0x43, 0);
+    store8(&pe + 0x46, 0);    store8(&pe + 0x47, 0);
+    store8(&pe + 0x54, 0x98); store8(&pe + 0x55, 0);
+    store8(&pe + 0x58, 0x0b); store8(&pe + 0x59, 0x02);
+    store64(&pe + 0xE8, 0);
+    var cert = unhex(H_CERT);
+    var clen = strlen(H_CERT) / 2;
+    var signed = alloc(8192);
+    var slen = 0;
+    assert_eq(authenticode_pe_sign_p256(&pe, 256, unhex(H_KEY), cert, clen, signed, &slen), 0, "a signed image");
+    var m = cms_alloc();
+    assert_eq(cms_parse(unhex(H_TST), strlen(H_TST) / 2, m), 1, "a parsed token");
+
+    run_verifies("the three verifies", signed, slen, cert, clen, m);
+    poison_forget_all();
+    run_verifies("and in a later generation", signed, slen, cert, clen, m);
+    assert_eq(poison_sweep(), 0, "no block was overrun");
+    assert_eq(poison_violations(), 0, "no violation was reported");
+    return assert_summary();
+}
+var exit_code = main();
+sys_exit(exit_code);

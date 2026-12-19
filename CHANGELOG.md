@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.8] - 2026-12-18
+
+One fix, found by cyrius 6.7.22's alloc lane by reading: in a build with the allocator's poison mode on
+(`CYRIUS_POISON`, what `cyrius fuzz --poison` sets), a verify's arena header was 8 bytes shorter than the one the
+allocator writes. A normal build never touches those bytes and answers as before. Pin unchanged (6.7.21), no bundle has
+a new stdlib requirement, and the public API is unchanged.
+
+### Fixed
+
+- **A poison build's Authenticode verify died with SIGSEGV.** Every verify keeps its arena on its own stack (3.14.1) and
+  `_ac_arena_on` writes the arena header there by hand. Since cyrius 6.7.19 a poison build's header is 72 bytes, not 64:
+  the word at +64 holds the generation of the arena's owner list. On an arena's first request `lib/poison.cyr`
+  (`_poison_owner_drop_stale`, from `_poison_arena_take`) reads that word, and if it is not the current generation (0
+  until `alloc_reset()` or `poison_forget_all()` counts one) clears the owner list at +56 and stores the generation at
+  +64. `arena_reset` and `arena_free` make the same check. All three callers still declared 64 bytes, so the word was
+  whatever lay behind the array:
+  - `_ac_pe_verify_core` (every `authenticode_pe_verify*`): the `out_reason` pointer. The allocator replaced it with the
+    generation, and the verify crashed storing its reason through address 0.
+  - `_cms_verify_signer_in` and `_cms_verify_in` (`cms_verify_signer`, `cms_verify`): frame padding as cyrius 6.7.21 lays
+    these frames out, so it was read and written with no effect.
+
+  Had a live variable there changed between two requests, the owner list would have been dropped: the blocks served
+  before it would not have been quarantined at the reset.
+- The header's size is now one constant, `_AC_ARENA_HDR_BYTES` (72), which all three callers declare, and `_ac_arena_on`
+  sets +64 to 0. Any value is right there, whatever the current generation is, because the owner list is empty: the first
+  request either finds the generations equal or clears an empty list, and records the current one before it links a
+  block. 0 is used because `_poison_gen` does not exist in a normal build. cyrius has no public name for the header's
+  size and no call that builds a header in caller storage; this is the only hand-written one in `src/`.
+- Rows: `tests/tcyr/poison_arena_header.tcyr` (new, 30, built with `CYRIUS_POISON`). The size each caller declares, read
+  from `src/`, is the size lib's own `arena_new` allocates; an arena's life, across a generation change, writes nothing
+  past the header; and an Authenticode verify, `cms_verify` and `cms_verify_signer` answer right with their reasons, in
+  the first generation and a later one. On the 3.14.7 source the three size rows and two guard rows fail and then the
+  Authenticode verify crashes. For the two CMS callers only the size rows are red there.
+
+### Changed
+
+- `tests/tcyr/authenticode_sign_cap.tcyr` declares its own header with the constant; its rows are unchanged.
+- Tests: 6299 assertions / 0 failures across 151 files (6269 across 150 at 3.14.7); fuzz 77 / 0.
+
 ## [3.14.7] - 2026-12-14
 
 One fix found by cyrius 6.7.21's argv lane: the FSGSBASE probe reads the kernel's auxiliary vector through the stdlib.
