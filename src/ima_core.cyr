@@ -1303,7 +1303,24 @@ fn _ima_getfattr_argv(attr, path): i64 {
 
 # Internal: ima_verify_file_integrity against extended attribute `attr` (the public entry
 # passes "security.ima"; a test can pass a user.* name it is allowed to set). Returns Result.
+# With sigil's log on (3.14.9), a file that does not match, or an Err, is one event — except for a
+# file that simply has no such attribute, which is what most files on a system are.
 fn _ima_verify_xattr(path, attr): i64 {
+    var said = 0;
+    var r_tag, r = _ima_xattr_verdict(path, attr, &said);
+    if (is_err_result(r_tag) == 1) {
+        if (said == 0) { _sigil_log_syserr("ima_verify_file_integrity", r, path); }
+        return Err(r);
+    }
+    if (r != 1) {
+        _sigil_log_warn("ima_verify_file_integrity", "the file does not match its security.ima digest", path);
+    }
+    return Ok(r);
+}
+
+# Internal: _ima_verify_xattr without the log for what it decides itself. *said is set to 1 when
+# there is nothing left to log: getfattr's failure is logged here, or is an ordinary answer.
+fn _ima_xattr_verdict(path, attr, said): i64 {
     if (path == 0 || strlen(path) == 0) {
         return sigil_err_invalid_argument("File path is empty");
     }
@@ -1317,8 +1334,15 @@ fn _ima_verify_xattr(path, attr): i64 {
 
     # The stored value, as raw bytes (`an` of them: it is binary, so never strlen'd).
     var abuf[1024];
-    var an = agnosys_capture_n(_ima_getfattr_argv(attr, path), &abuf, 1023, 0);
+    var gargs = _ima_getfattr_argv(attr, path);
+    var st = 0;
+    var an = _agnosys_capture_st(gargs, &abuf, 1023, 0, &st);
     if (an <= 0) {
+        if (st != 0) {
+            store64(said, 1);
+            # getfattr exits 1 for an attribute that is not there.
+            if (st != 1) { _agnosys_log_run("getfattr failed", gargs, st); }
+        }
         return sigil_err_unknown("File has no security.ima xattr or getfattr failed");
     }
 

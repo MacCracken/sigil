@@ -453,7 +453,10 @@ fn dmverity_status(name): i64 {
 
     var outbuf[4096];
     memset(&outbuf, 0, 4096);
-    var n = agnosys_capture_n(args, &outbuf, 4095, 0);
+    # veritysetup exits non-zero for a volume that is not active: an answer, not a refusal (3.14.9).
+    var fault = 0;
+    var n = _agnosys_capture_st(args, &outbuf, 4095, 0, &fault);
+    if (n < 0) { _agnosys_log_probe("veritysetup status failed", args, fault); }
     # F-9: defense-in-depth null-terminator (matches the
     # dmverity_format pattern; reserves byte 4095 for terminator).
     store8(&outbuf + 4095, 0);
@@ -553,12 +556,8 @@ fn dmverity_verify(data_device, hash_device, root_hash): i64 {
     return dmverity_verify_timeout(data_device, hash_device, root_hash, 0);
 }
 
-# Verify a dm-verity volume without activating it, under a wall-clock bound of `timeout_ms`
-# (<= 0: AGNOSYS_LONG_OP_TIMEOUT_MS — through 3.14.0 dmverity_verify ran under the 10 s probe
-# bound and reported a valid image that took longer NOT verified, audit OSI-6). Returns Ok(1) if
-# the image matches `root_hash`, Ok(0) if it does not OR the verify could not run or finish in
-# time; Err(invalid_argument) for a missing device or a root hash that is empty or not hex.
-fn dmverity_verify_timeout(data_device, hash_device, root_hash, timeout_ms): i64 {
+# Internal: dmverity_verify_timeout's checks of its arguments. Ok(0), or Err(invalid_argument).
+fn _dmverity_verify_args_ok(data_device, hash_device, root_hash): i64 {
     if (data_device == 0 || hash_device == 0 || root_hash == 0) {
         return sigil_err_invalid_argument("Data device, hash device and root hash must be set");
     }
@@ -581,6 +580,23 @@ fn dmverity_verify_timeout(data_device, hash_device, root_hash, timeout_ms): i64
             return sigil_err_invalid_argument("Invalid root hash");
         }
         vi = vi + 1;
+    }
+
+    return Ok(0);
+}
+
+# Verify a dm-verity volume without activating it, under a wall-clock bound of `timeout_ms`
+# (<= 0: AGNOSYS_LONG_OP_TIMEOUT_MS — through 3.14.0 dmverity_verify ran under the 10 s probe
+# bound and reported a valid image that took longer NOT verified, audit OSI-6). Returns Ok(1) if
+# the image matches `root_hash`, Ok(0) if it does not OR the verify could not run or finish in
+# time; Err(invalid_argument) for a missing device or a root hash that is empty or not hex.
+# With sigil's log on (3.14.9), an Err or an Ok(0) is one event; the runner logs the Ok(0), saying
+# whether veritysetup refused the image, never started or ran out of time.
+fn dmverity_verify_timeout(data_device, hash_device, root_hash, timeout_ms): i64 {
+    var a_tag, a = _dmverity_verify_args_ok(data_device, hash_device, root_hash);
+    if (is_err_result(a_tag) == 1) {
+        _sigil_log_syserr("dmverity_verify", a, data_device);
+        return Err(a);
     }
 
     var args = _dmverity_verify_argv(data_device, hash_device, root_hash);
@@ -615,5 +631,10 @@ fn dmverity_supported(): i64 {
     vec_push(args, "--version");
     # Bounded: a capability probe must never be the thing that hangs the caller.
     # 3.12.13.
-    return is_err_result(agnosys_run_checked_timeout(args, 0, "veritysetup probe")) == 0;
+    # A veritysetup that is not there is an answer too, so this logs only a failure of the machine.
+    var st = 0;
+    var p_tag, p = _agnosys_run_checked_st(args, 0, "veritysetup probe", &st);
+    if (is_err_result(p_tag) == 0) { return 1; }
+    _agnosys_log_probe("veritysetup probe failed", args, st);
+    return 0;
 }

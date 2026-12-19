@@ -455,8 +455,8 @@ fn _luks_check_key_len(key_len): i64 {
 fn _luks_run_keyed(args, key_ptr, key_len): i64 {
     var kl_tag, kl = _luks_check_key_len(key_len);
     if (is_err_result(kl_tag) == 1) { return Err(kl); }
-    return agnosys_run_checked_stdin(args, key_ptr, key_len, AGNOSYS_LONG_OP_TIMEOUT_MS,
-      "command failed with non-zero exit");
+    return _agnosys_run_stdin_as(args, key_ptr, key_len, AGNOSYS_LONG_OP_TIMEOUT_MS,
+      "command failed with non-zero exit", "cryptsetup failed");
 }
 
 # ================================================================
@@ -472,7 +472,7 @@ fn luks_run_capture(args, buf, buflen): i64 {
 
 # Helper: build argv vec and run, return Ok(exit_code) or Err
 fn luks_run_checked(args): i64 {
-    return agnosys_run_checked(args, "command failed with non-zero exit");
+    return _agnosys_run_checked_as(args, 0, "command failed with non-zero exit", "LUKS tool failed");
 }
 
 # The cryptsetup luksFormat argv for `config`: the key on stdin (`--key-file -`), `--` ending the
@@ -534,11 +534,18 @@ fn _luks_open_argv(config): i64 {
 # loop device was taken. Also 3.14.1: the key on stdin, never in a file (OSI-1); a key of more
 # than 4096 bytes is refused (a keyfile used to take up to cryptsetup's 8 MiB); the luksFormat
 # runs under AGNOSYS_LONG_OP_TIMEOUT_MS (OSI-6); `--` ends every tool's options (OSI-11).
+# With sigil's log on (3.14.9), an Err is one event: the runner's when a tool failed, else this one's.
 fn luks_format(config, key_ptr, key_len): i64 {
     var res_tag, res = luks_config_validate(config);
-    if (is_err_result(res_tag) == 1) { return Err(res); }
+    if (is_err_result(res_tag) == 1) {
+        _sigil_log_syserr("luks_format", res, 0);
+        return Err(res);
+    }
     var kl_tag, kl = _luks_check_key_len(key_len);
-    if (is_err_result(kl_tag) == 1) { return Err(kl); }
+    if (is_err_result(kl_tag) == 1) {
+        _sigil_log_syserr("luks_format", kl, 0);
+        return Err(kl);
+    }
 
     var backing = luks_config_backing_path(config);
     var size_mb = luks_config_size_mb(config);
@@ -561,13 +568,19 @@ fn luks_format(config, key_ptr, key_len): i64 {
 
     # 2. cryptsetup luksFormat ... --key-file - -- <backing>, the key on stdin.
     var fargs = _luks_format_argv(config);
-    if (fargs == 0) { return sigil_err_syscall_failed(ENOMEM, "cryptsetup argv"); }
+    if (fargs == 0) {
+        _sigil_log_error("luks_format", "out of memory", 0);
+        return sigil_err_syscall_failed(ENOMEM, "cryptsetup argv");
+    }
     var cs_res_tag, cs_res = _luks_run_keyed(fargs, key_ptr, key_len);
     if (is_err_result(cs_res_tag) == 1) { return Err(cs_res); }
 
     var blen = strlen(backing);
     var dev = alloc(blen + 1);
-    if (dev == 0) { return sigil_err_syscall_failed(ENOMEM, "luks_format: out of memory"); }
+    if (dev == 0) {
+        _sigil_log_error("luks_format", "out of memory", 0);
+        return sigil_err_syscall_failed(ENOMEM, "luks_format: out of memory");
+    }
     memcpy(dev, backing, blen + 1);
     return Ok(dev);
 }
@@ -578,12 +591,19 @@ fn luks_format(config, key_ptr, key_len): i64 {
 # 3.14.1: cryptsetup is handed the backing FILE and makes its own autoclear loop device, which
 # `cryptsetup close` (luks_close) releases; through 3.14.0 this attached one with losetup that
 # nothing ever detached (audit OSI-12). The key goes on stdin (OSI-1), the open runs under the
-# long bound (OSI-6), and `--` ends cryptsetup's options (OSI-11).
+# long bound (OSI-6), and `--` ends cryptsetup's options (OSI-11). With sigil's log on (3.14.9), an
+# Err is one event, as for luks_format.
 fn luks_open(config, key_ptr, key_len): i64 {
     var res_tag, res = luks_config_validate(config);
-    if (is_err_result(res_tag) == 1) { return Err(res); }
+    if (is_err_result(res_tag) == 1) {
+        _sigil_log_syserr("luks_open", res, 0);
+        return Err(res);
+    }
     var kl_tag, kl = _luks_check_key_len(key_len);
-    if (is_err_result(kl_tag) == 1) { return Err(kl); }
+    if (is_err_result(kl_tag) == 1) {
+        _sigil_log_syserr("luks_open", kl, 0);
+        return Err(kl);
+    }
 
     var name = luks_config_name(config);
 
@@ -596,7 +616,10 @@ fn luks_open(config, key_ptr, key_len): i64 {
     var plen = strlen(prefix);
     var nlen = strlen(name);
     var mapper = alloc(plen + nlen + 1);
-    if (mapper == 0) { return sigil_err_syscall_failed(ENOMEM, "device mapper path"); }
+    if (mapper == 0) {
+        _sigil_log_error("luks_open", "out of memory", 0);
+        return sigil_err_syscall_failed(ENOMEM, "device mapper path");
+    }
     memcpy(mapper, prefix, plen);
     memcpy(mapper + plen, name, nlen);
     store8(mapper + plen + nlen, 0);
@@ -664,8 +687,8 @@ fn luks_mkfs(device, filesystem): i64 {
     vec_push(args, "--");
     vec_push(args, device);
 
-    return agnosys_run_checked_timeout(args, AGNOSYS_LONG_OP_TIMEOUT_MS,
-      "command failed with non-zero exit");
+    return _agnosys_run_checked_as(args, AGNOSYS_LONG_OP_TIMEOUT_MS,
+      "command failed with non-zero exit", "LUKS tool failed");
 }
 
 # Mount a device at a mount point.
@@ -690,8 +713,10 @@ fn luks_mount(device, mount_point, filesystem): i64 {
     # Bounded, like every other exec in this module (3.12.13). The result is
     # deliberately not checked: `mkdir -p` on an existing directory is a success
     # for our purposes, and the mount below is what actually has to work — but an
-    # unbounded wait here would hang before we ever got there.
-    agnosys_run_checked_timeout(mk_args, 0, "mkdir -p failed");
+    # unbounded wait here would hang before we ever got there. Nor is it logged (3.14.9): a mount
+    # that then works was not refused, and one that fails is logged itself.
+    var mk_st = 0;
+    _agnosys_run_checked_st(mk_args, 0, "mkdir -p failed", &mk_st);
 
     var fs_str = luks_fs_as_str(filesystem);
 

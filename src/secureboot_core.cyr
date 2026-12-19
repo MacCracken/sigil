@@ -386,7 +386,11 @@ fn _secureboot_state_from_mokutil(): i64 {
     store64(&argv + 8, 2);
     store64(&argv + 16, 2);
     var mokbuf[4096];
-    var mok_n = agnosys_capture_n(&argv, &mokbuf, 4095, 0);
+    # mokutil exits non-zero on a system without EFI variables: an answer, not a refusal, so only a
+    # failure of the machine (a wedged tool, no process) is logged (3.14.9).
+    var st = 0;
+    var mok_n = _agnosys_capture_st(&argv, &mokbuf, 4095, 0, &st);
+    if (mok_n < 0) { _agnosys_log_probe("mokutil --sb-state failed", &argv, st); }
     if (mok_n <= 0) { return SB_NOT_SUPPORTED; }
     return _sb_state_from_mokutil_text(&mokbuf, mok_n);
 }
@@ -621,6 +625,7 @@ const _SB_LIST_CAP = 262144;
 fn secureboot_list_enrolled_keys(): i64 {
     var mokutil = _sb_tool_path("mokutil");
     if (mokutil == 0) {
+        _sigil_log_error("secureboot_list_enrolled_keys", "mokutil not found in trusted system dirs", 0);
         return sigil_err_io(ENOENT, "mokutil not found in trusted system dirs");
     }
     var args = vec_new();
@@ -632,7 +637,7 @@ fn secureboot_list_enrolled_keys(): i64 {
     # and freed after the parse (which copies every field out).
     var outbuf = fl_alloc(_SB_LIST_CAP + 1);
     if (outbuf == 0) { return sigil_err_io(ENOMEM, "mokutil output buffer"); }
-    var n = agnosys_capture_n(args, outbuf, _SB_LIST_CAP, 0);
+    var n = _agnosys_capture_as(args, outbuf, _SB_LIST_CAP, 0, "mokutil --list-enrolled failed");
     if (n < 0) {
         fl_free(outbuf);
         return sigil_err_io(0 - n, "mokutil --list-enrolled failed");
@@ -670,6 +675,7 @@ fn secureboot_enroll_key(der_path): i64 {
 
     var mokutil = _sb_tool_path("mokutil");
     if (mokutil == 0) {
+        _sigil_log_error("secureboot_enroll_key", "mokutil not found in trusted system dirs", 0);
         return sigil_err_io(ENOENT, "mokutil not found in trusted system dirs");
     }
     var der_op = _sb_operand(der_path);
@@ -682,7 +688,7 @@ fn secureboot_enroll_key(der_path): i64 {
     vec_push(args, der_op);
 
     var outbuf[1024];
-    var n = agnosys_capture_n(args, &outbuf, 1023, 0);
+    var n = _agnosys_capture_as(args, &outbuf, 1023, 0, "mokutil --import failed");
     var res_tag, res = wrap_syscall(n);
     if (is_err_result(res_tag) == 1) {
         return sigil_err_io(0, "mokutil --import failed");
@@ -735,14 +741,17 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     var outbuf[1024];
     var n = 0 - 1;
     var kmodsign = _sb_tool_path("kmodsign");
+    # A kmodsign that fails is logged only if no sign-file is there to try next (3.14.9).
+    var args = 0;
+    var kst = 0;
     if (kmodsign != 0) {
-        var args = vec_new();
+        args = vec_new();
         vec_push(args, kmodsign);
         vec_push(args, "sha256");
         vec_push(args, key_op);
         vec_push(args, crt_op);
         vec_push(args, mod_op);
-        n = agnosys_capture_n(args, &outbuf, 1023, 0);
+        n = _agnosys_capture_st(args, &outbuf, 1023, 0, &kst);
         if (n >= 0) { return Ok(0); }
     }
 
@@ -784,6 +793,8 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
         if (sys_access(p2, 0) == 0) { sign_file = p2; }
     }
     if (sign_file == 0) {
+        if (kst != 0) { _agnosys_log_run("kernel module signing failed", args, kst); }
+        else { _sigil_log_error("secureboot_sign_module", "kmodsign missing and sign-file not found", 0); }
         return sigil_err_io(0, "module signing: kmodsign missing and sign-file not found");
     }
     var args2 = vec_new();
@@ -793,7 +804,7 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     vec_push(args2, crt_op);
     vec_push(args2, mod_op);
 
-    n = agnosys_capture_n(args2, &outbuf, 1023, 0);
+    n = _agnosys_capture_as(args2, &outbuf, 1023, 0, "kernel module signing failed");
     if (n < 0) {
         return sigil_err_io(0, "kernel module signing failed (kmodsign and sign-file both errored)");
     }
@@ -1118,7 +1129,20 @@ fn _sb_module_compression(head, n): i64 {
 # now; the facts come from the module file's trailer. A path that names no file (modinfo
 # looked a bare word up as an installed module) is now an Err. modinfo decompressed a
 # .ko.zst / .ko.xz / .ko.gz before reading it; this does not, and says so with an Err.
+#
+# With sigil's log on (3.14.9) an Err is one event with its message. has_sig = 0 is not: it is what
+# the file claims, not a refusal.
 fn secureboot_verify_module(module_path): i64 {
+    var r_tag, r = _sb_module_report(module_path);
+    if (is_err_result(r_tag) == 1) {
+        _sigil_log_syserr("secureboot_verify_module", r, module_path);
+        return Err(r);
+    }
+    return Ok(r);
+}
+
+# Internal: secureboot_verify_module without the log.
+fn _sb_module_report(module_path): i64 {
     if (module_path == 0 || strlen(module_path) == 0) {
         return sigil_err_invalid_argument("module path is empty");
     }
@@ -1218,6 +1242,7 @@ fn secureboot_list_efi_variables(): i64 {
     # Read directory listing via ls
     var ls = _sb_tool_path("ls");
     if (ls == 0) {
+        _sigil_log_error("secureboot_list_efi_variables", "ls not found in trusted system dirs", 0);
         return sigil_err_io(ENOENT, "ls not found in trusted system dirs");
     }
     var args = vec_new();
@@ -1228,7 +1253,7 @@ fn secureboot_list_efi_variables(): i64 {
     # can hold hundreds of variables, so the listing gets the same generous, freed buffer.
     var outbuf = fl_alloc(_SB_LIST_CAP + 1);
     if (outbuf == 0) { return sigil_err_io(ENOMEM, "EFI variable listing buffer"); }
-    var n = agnosys_capture_n(args, outbuf, _SB_LIST_CAP, 0);
+    var n = _agnosys_capture_as(args, outbuf, _SB_LIST_CAP, 0, "failed to list EFI variables");
     if (n < 0) {
         fl_free(outbuf);
         return sigil_err_io(0 - n, "failed to list EFI variables");

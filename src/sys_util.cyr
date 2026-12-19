@@ -7,6 +7,8 @@
 # Placed in [lib.core] so every profile bundle (core + domain) resolves
 # these — consumers span security/storage/trust/system profiles.
 
+include "src/log.cyr"
+
 # Emit a JSON value for a possibly-null C string into a str_builder:
 # `null` when the pointer is 0, otherwise a JSON-quoted/escaped string.
 # Replaces the per-module `_<mod>_emit_cstr_or_null` shims (mac, dmverity,
@@ -310,6 +312,60 @@ fn _agnosys_reap(pid, deadline): i64 {
 #endif
 #endif
 
+# Why a subprocess runner answered Err, for the log only (3.14.9): 1..255 is the tool's own exit
+# status (127 is what the child exits with when execve fails), and the rest are below. From
+# _AG_RUN_NO_MEMORY up the machine failed, whatever the tool would have said.
+enum AgnosysRunFault {
+    _AG_RUN_NOT_STARTED = 127;
+    _AG_RUN_SIGNAL = 256;
+    _AG_RUN_NO_SUBPROCESS = 257;
+    _AG_RUN_BAD_CALL = 258;
+    _AG_RUN_OVERFLOW = 259;
+    _AG_RUN_NO_MEMORY = 260;
+    _AG_RUN_NO_PIPE = 261;
+    _AG_RUN_NO_FORK = 262;
+    _AG_RUN_TIMEOUT = 263;
+}
+
+# Internal: logs why the tool in `args` failed (`st`, an AgnosysRunFault or an exit status) as
+# "what: reason: argv[0]", one event, in the parent. A tool that ran and said no is a WARN; one
+# that was never started, did not finish, or for which the machine had no memory, pipe or process
+# is an ERROR. Only argv[0] is named: the other arguments can hold a path to a key, or a digest.
+# Returns 0.
+fn _agnosys_log_run(what, args, st): i64 {
+    if (_sigil_obs_enabled == false) { return 0; }
+    var tool = 0;
+    if (vec_len(args) > 0) { tool = vec_get(args, 0); }
+    if (st == _AG_RUN_BAD_CALL) { return _sigil_log_warn(what, "refused before it ran", tool); }
+    if (st == _AG_RUN_OVERFLOW) { return _sigil_log_warn(what, "output larger than its buffer", tool); }
+    if (st == _AG_RUN_NOT_STARTED) { return _sigil_log_error(what, "could not be started", tool); }
+    if (st == _AG_RUN_NO_SUBPROCESS) {
+        return _sigil_log_error(what, "could not be started: no subprocess on this system", tool);
+    }
+    if (st == _AG_RUN_SIGNAL) { return _sigil_log_error(what, "ended by a signal", tool); }
+    if (st == _AG_RUN_NO_MEMORY) { return _sigil_log_error(what, "out of memory", tool); }
+    if (st == _AG_RUN_NO_PIPE) { return _sigil_log_error(what, "no pipe to it", tool); }
+    if (st == _AG_RUN_NO_FORK) { return _sigil_log_error(what, "could not be started: fork failed", tool); }
+    if (st == _AG_RUN_TIMEOUT) { return _sigil_log_error(what, "not finished in time", tool); }
+    var why[224];
+    var n = _sigil_log_put(&why, 0, "exit status ");
+    _sigil_log_put_num(&why, n, st);
+    return _sigil_log_warn(what, &why, tool);
+}
+
+# Internal: _agnosys_log_run for a PROBE, where a tool that is absent or says no is an ordinary
+# answer: only a failure of the machine itself is logged. Returns 0.
+fn _agnosys_log_probe(what, args, st): i64 {
+    if (st < _AG_RUN_NO_MEMORY) { return 0; }
+    return _agnosys_log_run(what, args, st);
+}
+
+# Internal: the AgnosysRunFault (or exit status) for what _agnosys_reap answered, 0 for a clean exit.
+fn _agnosys_reap_fault(r): i64 {
+    if (r < 0) { return _AG_RUN_TIMEOUT; }
+    return r;
+}
+
 # Internal (the three subprocess runners below): one fl_alloc block holding the `argc` argv
 # pointers of `args`, the NULL that ends argv, and one zero slot that is an empty environment
 # (its address is argv + (argc + 1) * 8). Returns it, or 0 if it cannot be allocated or `argc`
@@ -361,9 +417,24 @@ enum AgnosysCaptureLimits {
 # waiting forever. Unlike `agnosys_run_capture` this never reports a tool that failed or never
 # ran as a successful capture of zero bytes. See the note above for why that matters.
 # The child's stdin is /dev/null and it inherits no fd of the caller's beyond 0, 1 and 2.
+# With sigil's log on, an Err is one event naming `errmsg`, the reason and argv[0].
 fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
+    var st = 0;
+    var r_tag, r = _agnosys_run_capture_st(args, buf, buflen, timeout_ms, errmsg, &st);
+    if (is_err_result(r_tag) == 1) {
+        _agnosys_log_run(errmsg, args, st);
+        return Err(r);
+    }
+    return Ok(r);
+}
+
+# Internal: agnosys_run_capture_timeout without the log (3.14.9), for a caller to whom the failure
+# may be an ordinary answer. On Err the AgnosysRunFault, or the tool's exit status, is in *st.
+fn _agnosys_run_capture_st(args, buf, buflen, timeout_ms, errmsg, st): i64 {
+    store64(st, _AG_RUN_BAD_CALL);
     var argc = vec_len(args);
     if (argc < 1) { return sigil_err_invalid_argument("empty argv"); }
+    store64(st, _AG_RUN_NO_SUBPROCESS);
 
     # ⛔⛔ THIS SHAPE DOES NOT EXIST ON AGNOS. This function is pipe -> fork -> dup2 -> execve ->
     # waitpid(WNOHANG), and agnos has fork (`sys_fork`, #96, agnos 1.56.55) but no `sys_execve`, no
@@ -408,10 +479,12 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
     # 3.13.5 — the alloc is checked BEFORE the pipe and the fork, so a refusal leaks no fd and
     # starts no child. Unchecked, a refused argv was stored through address 0 and the process
     # died of SIGSEGV instead of getting an Err.
+    store64(st, _AG_RUN_NO_MEMORY);
     var argv = _agnosys_argv_new(args, argc);
     if (argv == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
     var envp = argv + (argc + 1) * 8;    # its zero slot: an empty environment
 
+    store64(st, _AG_RUN_NO_PIPE);
     var pipefd[16];
     if (sys_pipe(&pipefd) < 0) { fl_free(argv); return sigil_err_unknown(errmsg); }
     var rfd = load32(&pipefd);
@@ -426,6 +499,7 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
         return sigil_err_syscall_failed(0 - cx, errmsg);
     }
 
+    store64(st, _AG_RUN_NO_FORK);
     var pid = sys_fork();
     if (pid != 0) { fl_free(argv); }                  # the parent's copy; the child has its own
     if (pid < 0) { sys_close(rfd); sys_close(wfd); return sigil_err_unknown(errmsg); }
@@ -453,6 +527,7 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
     # "real read error" arm: the drain stopped on its first empty poll and closed the pipe,
     # so a child that wrote later died of SIGPIPE and the capture came back Err (measured
     # on macOS arm64 and x86_64).
+    store64(st, _AG_RUN_NO_PIPE);
     var nb = fd_set_nonblocking(rfd);
     if (nb < 0) {
         sys_close(rfd);
@@ -503,12 +578,17 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
         _agnosys_kill_tree(pid);
         var stk[8];
         sys_waitpid(pid, &stk, 0);    # lands: the child is killed
-        if (overflow == 1) { return sigil_err_io(EOVERFLOW, errmsg); }
+        store64(st, _AG_RUN_TIMEOUT);
+        if (overflow == 1) {
+            store64(st, _AG_RUN_OVERFLOW);
+            return sigil_err_io(EOVERFLOW, errmsg);
+        }
         return sigil_err_unknown(errmsg);
     }
 
     # Bounded reap (`_agnosys_reap` checks waitpid's return before it reads the status).
-    if (_agnosys_reap(pid, deadline) != 0) { return sigil_err_unknown(errmsg); }
+    store64(st, _agnosys_reap_fault(_agnosys_reap(pid, deadline)));
+    if (load64(st) != 0) { return sigil_err_unknown(errmsg); }
     return Ok(total);
     #endif
     #endif
@@ -540,10 +620,19 @@ fn agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, errmsg): i64 {
 #
 # `timeout_ms <= 0` takes AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS rather than waiting
 # forever. Returns Ok(0) only when the child exited 0 inside the deadline. The child's stdin is
-# /dev/null too, and it inherits no fd of the caller's beyond 0, 1 and 2 (3.14.1).
+# /dev/null too, and it inherits no fd of the caller's beyond 0, 1 and 2 (3.14.1). With sigil's
+# log on, an Err is one event naming `errmsg`, the reason and argv[0].
 fn agnosys_run_checked_timeout(args, timeout_ms, errmsg): i64 {
+    return _agnosys_run_checked_as(args, timeout_ms, errmsg, errmsg);
+}
+
+# Internal: agnosys_run_checked_timeout without the log (3.14.9), for a caller to whom the failure
+# may be an ordinary answer. On Err the AgnosysRunFault, or the tool's exit status, is in *st.
+fn _agnosys_run_checked_st(args, timeout_ms, errmsg, st): i64 {
+    store64(st, _AG_RUN_BAD_CALL);
     var argc = vec_len(args);
     if (argc < 1) { return sigil_err_invalid_argument("empty argv"); }
+    store64(st, _AG_RUN_NO_SUBPROCESS);
 
     # 3.12.14 — SAME REFUSAL AS `agnosys_run_capture_timeout` ABOVE, AND FOR THE SAME REASON.
     # ⛔ 3.12.13 added this function — the release whose headline was "every exec in sigil is
@@ -567,10 +656,12 @@ fn agnosys_run_checked_timeout(args, timeout_ms, errmsg): i64 {
     if (tmo <= 0) { tmo = AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS; }
 
     # 3.13.5 — the alloc is checked before the fork (see agnosys_run_capture_timeout).
+    store64(st, _AG_RUN_NO_MEMORY);
     var argv = _agnosys_argv_new(args, argc);
     if (argv == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
     var envp = argv + (argc + 1) * 8;    # its zero slot: an empty environment
 
+    store64(st, _AG_RUN_NO_FORK);
     var pid = sys_fork();
     if (pid != 0) { fl_free(argv); }                  # the parent's copy; the child has its own
     if (pid < 0) { return sigil_err_unknown(errmsg); }
@@ -586,7 +677,8 @@ fn agnosys_run_checked_timeout(args, timeout_ms, errmsg): i64 {
     # Bounded reap. ⚠ waitpid's RETURN is checked BEFORE the status is read (in
     # `_agnosys_reap`) — that check is exactly what `exec_vec` omits, and omitting it is how a
     # child that was never reaped reports as exit 0.
-    if (_agnosys_reap(pid, clock_now_ms() + tmo) != 0) { return sigil_err_unknown(errmsg); }
+    store64(st, _agnosys_reap_fault(_agnosys_reap(pid, clock_now_ms() + tmo)));
+    if (load64(st) != 0) { return sigil_err_unknown(errmsg); }
     return Ok(0);
     #endif
     #endif
@@ -605,9 +697,34 @@ fn agnosys_run_checked_timeout(args, timeout_ms, errmsg): i64 {
 # zero-filled buffer parsed as if it were output) into a fail-CLOSED one with no
 # change at the call site.
 fn agnosys_capture_n(args, buf, buflen, timeout_ms): i64 {
-    var r_tag, r = agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, "capture failed");
+    return _agnosys_capture_as(args, buf, buflen, timeout_ms, "capture failed");
+}
+
+# Internal: agnosys_capture_n whose log event says `what` failed (a constant string).
+fn _agnosys_capture_as(args, buf, buflen, timeout_ms, what): i64 {
+    var r_tag, r = agnosys_run_capture_timeout(args, buf, buflen, timeout_ms, what);
     if (is_err_result(r_tag) == 1) { return 0 - 1; }
     return r;
+}
+
+# Internal: agnosys_capture_n that logs nothing and leaves the AgnosysRunFault, or the tool's exit
+# status, in *st (0 when the capture succeeded): for a tool whose failure is an ordinary answer.
+fn _agnosys_capture_st(args, buf, buflen, timeout_ms, st): i64 {
+    var r_tag, r = _agnosys_run_capture_st(args, buf, buflen, timeout_ms, "capture failed", st);
+    if (is_err_result(r_tag) == 1) { return 0 - 1; }
+    return r;
+}
+
+# Internal: agnosys_run_checked_timeout whose log event says `what` failed (a constant string) where
+# the Err keeps `errmsg`.
+fn _agnosys_run_checked_as(args, timeout_ms, errmsg, what): i64 {
+    var st = 0;
+    var r_tag, r = _agnosys_run_checked_st(args, timeout_ms, errmsg, &st);
+    if (is_err_result(r_tag) == 1) {
+        _agnosys_log_run(what, args, st);
+        return Err(r);
+    }
+    return Ok(r);
 }
 
 # Back-compatible wrapper: bounded by the default rather than unbounded.
@@ -637,14 +754,35 @@ fn agnosys_run_checked(args, errmsg): i64 {
 # empty argv or a bad `len`; Err(errmsg) on a pipe / fork failure, timeout (the child's process
 # group SIGKILLed and the child reaped), abnormal termination or any non-zero exit.
 # `timeout_ms <= 0` uses AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS. Refused on agnos and Windows
-# (not_supported), like every subprocess verb here.
+# (not_supported), like every subprocess verb here. With sigil's log on, an Err is one event naming
+# `errmsg`, the reason and argv[0]; nothing about `data` is ever logged.
 fn agnosys_run_checked_stdin(args, data, len, timeout_ms, errmsg): i64 {
+    return _agnosys_run_stdin_as(args, data, len, timeout_ms, errmsg, errmsg);
+}
+
+# Internal: agnosys_run_checked_stdin whose log event says `what` failed (a constant string) where
+# the Err keeps `errmsg`.
+fn _agnosys_run_stdin_as(args, data, len, timeout_ms, errmsg, what): i64 {
+    var st = 0;
+    var r_tag, r = _agnosys_run_stdin_st(args, data, len, timeout_ms, errmsg, &st);
+    if (is_err_result(r_tag) == 1) {
+        _agnosys_log_run(what, args, st);
+        return Err(r);
+    }
+    return Ok(r);
+}
+
+# Internal: agnosys_run_checked_stdin without the log. On Err the AgnosysRunFault, or the tool's
+# exit status, is in *st.
+fn _agnosys_run_stdin_st(args, data, len, timeout_ms, errmsg, st): i64 {
+    store64(st, _AG_RUN_BAD_CALL);
     var argc = vec_len(args);
     if (argc < 1) { return sigil_err_invalid_argument("empty argv"); }
     if (len < 0 || len > AGNOSYS_STDIN_MAX) {
         return sigil_err_invalid_argument("stdin data must be 0..4096 bytes");
     }
     if (len > 0 && data == 0) { return sigil_err_invalid_argument("stdin data is a null pointer"); }
+    store64(st, _AG_RUN_NO_SUBPROCESS);
 
     #ifdef CYRIUS_TARGET_AGNOS
     return sigil_err_not_supported("subprocess run with stdin (no fork/execve on agnos)");
@@ -658,10 +796,12 @@ fn agnosys_run_checked_stdin(args, data, len, timeout_ms, errmsg): i64 {
     var tmo = timeout_ms;
     if (tmo <= 0) { tmo = AGNOSYS_CAPTURE_DEFAULT_TIMEOUT_MS; }
 
+    store64(st, _AG_RUN_NO_MEMORY);
     var argv = _agnosys_argv_new(args, argc);
     if (argv == 0) { return sigil_err_syscall_failed(ENOMEM, errmsg); }
     var envp = argv + (argc + 1) * 8;    # its zero slot: an empty environment
 
+    store64(st, _AG_RUN_NO_PIPE);
     var pipefd[16];
     if (sys_pipe(&pipefd) < 0) { fl_free(argv); return sigil_err_unknown(errmsg); }
     var rfd = load32(&pipefd);
@@ -694,6 +834,7 @@ fn agnosys_run_checked_stdin(args, data, len, timeout_ms, errmsg): i64 {
     }
     sys_close(wfd);                                    # the child reads `len` bytes, then EOF
 
+    store64(st, _AG_RUN_NO_FORK);
     var pid = sys_fork();
     if (pid != 0) { fl_free(argv); }                  # the parent's copy; the child has its own
     if (pid < 0) { sys_close(rfd); return sigil_err_unknown(errmsg); }
@@ -705,7 +846,8 @@ fn agnosys_run_checked_stdin(args, data, len, timeout_ms, errmsg): i64 {
     }
     sys_close(rfd);
 
-    if (_agnosys_reap(pid, clock_now_ms() + tmo) != 0) { return sigil_err_unknown(errmsg); }
+    store64(st, _agnosys_reap_fault(_agnosys_reap(pid, clock_now_ms() + tmo)));
+    if (load64(st) != 0) { return sigil_err_unknown(errmsg); }
     return Ok(0);
     #endif
     #endif
