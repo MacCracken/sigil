@@ -1,5 +1,7 @@
 # policy.cyr — revocation list management
 
+include "src/log.cyr"
+
 # ================================================================
 # RevocationEntry (48 bytes)
 # ================================================================
@@ -1076,24 +1078,67 @@ fn rl_save(rl, path): i64 {
 # read. A larger file is an error, never truncated.
 enum RjLimits { RJ_MAX_FILE_BYTES = 67108864; }   # 64 MiB
 
+# Why a trust file was refused, from _rj_read_file and _sv_read_store_file (3.14.9, for the log).
+enum RjRefusal {
+    _RJ_NO_MEMORY = 1;
+    _RJ_NOT_OPENED = 2;
+    _RJ_READ_FAILED = 3;
+    _RJ_TOO_LARGE = 4;
+    _RJ_NOT_REGULAR = 5;
+    _RJ_WRITABLE = 6;
+    _RJ_OWNER = 7;
+}
+
+# Internal: logs that `op` refused the file at `path` for RjRefusal `why`: an ERROR when memory ran
+# out, else a WARN. Returns 0.
+fn _rj_log_refused(op, why, path): i64 {
+    if (why == _RJ_NO_MEMORY) { return _sigil_log_error(op, "out of memory", path); }
+    var msg = "refused: it cannot be opened, or is not a regular file";
+    if (why == _RJ_READ_FAILED) { msg = "refused: it cannot be read"; }
+    if (why == _RJ_TOO_LARGE) { msg = "refused: it is larger than 64 MiB"; }
+    if (why == _RJ_NOT_REGULAR) { msg = "refused: it is not a regular file"; }
+    if (why == _RJ_WRITABLE) { msg = "refused: its group or others can write it"; }
+    if (why == _RJ_OWNER) { msg = "refused: neither root nor this user owns it"; }
+    return _sigil_log_warn(op, msg, path);
+}
+
+# Internal: logs, as one WARN, that `op` loaded the file at `path` without `n` of its records, if
+# any. Returns 0.
+fn _rj_log_skipped(op, n, path): i64 {
+    if (n <= 0) { return 0; }
+    if (_sigil_obs_enabled == false) { return 0; }
+    var msg[224];
+    var pos = _sigil_log_put(&msg, 0, "malformed or incomplete records skipped: ");
+    _sigil_log_put_num(&msg, pos, n);
+    return _sigil_log_warn(op, &msg, path);
+}
+
 # Reads the whole file at `path` into a fresh fl_alloc buffer — the caller fl_frees it once
-# parsed — and stores its length in *out_len. Returns 0 (length 0) if the file cannot be
+# parsed — and stores its length in *out_len. Returns 0 (length 0), with the RjRefusal in *why, if
+# the file cannot be
 # opened or read (a read error is not end-of-file), is not a regular file, is larger than
 # RJ_MAX_FILE_BYTES, or memory runs out. 3.13.1: the loaders used file_read_whole, whose
 # bump-heap buffer is never reclaimed (each load cost ~2x the file size for the life of the
 # process) and had no cap. 3.14.1 (SWEEP-9): it opens through _trust_open_regular, so a FIFO at
 # the path is refused without blocking (a bare O_RDONLY open of one blocked forever).
-fn _rj_read_file(path, out_len): i64 {
+fn _rj_read_file(path, out_len, why): i64 {
     store64(out_len, 0);
+    store64(why, _RJ_NOT_OPENED);
     var fd = _trust_open_regular(path);
     if (fd < 0) { return 0; }
+    store64(why, _RJ_NO_MEMORY);
     var cap = 4096;
     var buf = fl_alloc(cap + 1);
     if (buf == 0) { file_close(fd); return 0; }
     var total = 0;
     while (1 == 1) {
         if (total == cap) {
-            if (cap > RJ_MAX_FILE_BYTES) { fl_free(buf); file_close(fd); return 0; }
+            if (cap > RJ_MAX_FILE_BYTES) {
+                store64(why, _RJ_TOO_LARGE);
+                fl_free(buf);
+                file_close(fd);
+                return 0;
+            }
             var ncap = cap + cap;
             if (ncap > RJ_MAX_FILE_BYTES) { ncap = RJ_MAX_FILE_BYTES + 1; }
             var nb = fl_alloc(ncap + 1);
@@ -1104,12 +1149,21 @@ fn _rj_read_file(path, out_len): i64 {
             cap = ncap;
         }
         var n = file_read(fd, buf + total, cap - total);
-        if (n < 0) { fl_free(buf); file_close(fd); return 0; }
+        if (n < 0) {
+            store64(why, _RJ_READ_FAILED);
+            fl_free(buf);
+            file_close(fd);
+            return 0;
+        }
         if (n == 0) { break; }
         total = total + n;
     }
     file_close(fd);
-    if (total > RJ_MAX_FILE_BYTES) { fl_free(buf); return 0; }
+    if (total > RJ_MAX_FILE_BYTES) {
+        store64(why, _RJ_TOO_LARGE);
+        fl_free(buf);
+        return 0;
+    }
     store8(buf + total, 0);
     store64(out_len, total);
     return buf;
@@ -1120,14 +1174,20 @@ fn _rj_read_file(path, out_len): i64 {
 # is counted, never loaded: the count goes to *out_bad (unless `out_bad` is 0; 0 when nothing
 # was parsed) and to rl_load_bad_count. Returns the new RevocationList, or 0 if the file cannot
 # be opened or read, is not a regular file (a FIFO is refused without blocking), or is too
-# large.
+# large. With sigil's log on (3.14.9), a refused file is one event, and so is a file some of whose
+# lines were rejected: each is a revocation the list lacks.
 fn rl_load_ex(path, out_bad): i64 {
     if (out_bad != 0) { store64(out_bad, 0); }
     var n = 0;
-    var buf = _rj_read_file(path, &n);
-    if (buf == 0) { return 0; }
-    var rl = rl_from_jsonl_ex(buf, n, out_bad);
+    var why = 0;
+    var buf = _rj_read_file(path, &n, &why);
+    if (buf == 0) { return _rj_log_refused("rl_load", why, path); }
+    var bad = 0;
+    var rl = rl_from_jsonl_ex(buf, n, &bad);
     fl_free(buf);
+    if (rl == 0) { return _rj_log_refused("rl_load", _RJ_NO_MEMORY, path); }
+    if (out_bad != 0) { store64(out_bad, bad); }
+    _rj_log_skipped("rl_load", bad, path);
     return rl;
 }
 
@@ -1316,14 +1376,22 @@ fn crl_save(c, path): i64 {
 # entry lines in *out_bad (unless `out_bad` is 0; 0 when nothing was parsed). Returns the new
 # Crl, or 0 if the file cannot be opened or read, is not a regular file (a FIFO is refused
 # without blocking), is too large, or its header line is missing, malformed (including an
-# unparseable number) or lacks an issuer.
+# unparseable number) or lacks an issuer. With sigil's log on (3.14.9), a refused file is one event,
+# and so is a CRL some of whose entry lines were rejected.
 fn crl_load_ex(path, out_bad): i64 {
     if (out_bad != 0) { store64(out_bad, 0); }
     var n = 0;
-    var buf = _rj_read_file(path, &n);
-    if (buf == 0) { return 0; }
-    var c = crl_from_jsonl_ex(buf, n, out_bad);
+    var why = 0;
+    var buf = _rj_read_file(path, &n, &why);
+    if (buf == 0) { return _rj_log_refused("crl_load", why, path); }
+    var bad = 0;
+    var c = crl_from_jsonl_ex(buf, n, &bad);
     fl_free(buf);
+    if (c == 0) {
+        return _sigil_log_warn("crl_load", "refused: its header line is missing or malformed", path);
+    }
+    if (out_bad != 0) { store64(out_bad, bad); }
+    _rj_log_skipped("crl_load", bad, path);
     return c;
 }
 

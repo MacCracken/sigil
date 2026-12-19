@@ -1,6 +1,8 @@
 # verify.cyr — SigilVerifier: the main trust engine
 # Combines signing, keyring, integrity, revocation, key pinning, audit.
 
+include "src/log.cyr"
+
 # ================================================================
 # VerifyScratch — one block holds a verify's whole per-artifact state
 # ================================================================
@@ -132,6 +134,73 @@ fn _vresult_add_check_scratch(s, name, passed, detail): i64 {
         vec_push(s + _VSC_VEC_HDR, slot);
     }
     return 0;
+}
+
+# Internal: logs, for the public verify `op` of the artifact at `path`, the refusal in its final
+# VerificationResult `vr`: one WARN naming every failed check and, while the message has room, why
+# each failed (3.14.9). The caller has already made every check that can clear `passed`. A result
+# that passed logs nothing, except that a failed "policy" check which a permissive or audit-only
+# policy let through is a WARN that says so: that mode exists to show what would be refused. The
+# out-of-memory result is an ERROR. Returns 0.
+fn _sv_log_result(op, path, vr): i64 {
+    if (_sigil_obs_enabled == false) { return 0; }
+    if (load64(vr - _VSC_VR + _VSC_OWNER) == _VSC_OWN_STATIC) {
+        return _sigil_log_error(op, "refused: out of memory", path);
+    }
+    return _sv_log_checks(op, path, vr, vresult_passed(vr));
+}
+
+# Internal: _sv_log_result's WARN, `passed` being the verdict the caller answers: a boot component
+# is refused for a check that a permissive policy lets an artifact fail. Returns 0.
+fn _sv_log_checks(op, path, vr, passed): i64 {
+    if (_sigil_obs_enabled == false) { return 0; }
+    var checks = vresult_checks(vr);
+    var n = vec_len(checks);
+    # A file that was read has "file_readable" for its first check. One that was not has none of the
+    # chain's, only what an agent or package verify added after it, and that is not the reason.
+    var read = 0;
+    if (n > 0) { read = streq(check_name(vec_get(checks, 0)), "file_readable"); }
+    if (read == 0) { return _sigil_log_warn(op, "refused: the file cannot be read", path); }
+    # The bytes every failed check's name takes, separators included: kept free for the names.
+    var names = 0;
+    var policy = 0;
+    var i = 0;
+    while (i < n) {
+        var c = vec_get(checks, i);
+        if (check_passed(c) != 1) {
+            names = names + strlen(check_name(c)) + 2;
+            if (streq(check_name(c), "policy") == 1) { policy = 1; }
+        }
+        i = i + 1;
+    }
+    var msg[224];
+    var pos = 0;
+    if (passed == 1) {
+        if (policy == 0) { return 0; }
+        pos = _sigil_log_put(&msg, 0, "let through by the policy's enforcement mode");
+    } else {
+        pos = _sigil_log_put(&msg, 0, "refused");
+    }
+    # What the whole line may hold: a path keeps at least 48 bytes of its end.
+    var room = _SIGIL_LOG_MAX - strlen(op) - 2 - 50;
+    var sep = ": ";
+    i = 0;
+    while (i < n) {
+        var fc = vec_get(checks, i);
+        if (check_passed(fc) != 1) {
+            pos = _sigil_log_put(&msg, pos, sep);
+            sep = ", ";
+            pos = _sigil_log_put(&msg, pos, check_name(fc));
+            names = names - strlen(check_name(fc)) - 2;
+            if (pos + names + strlen(check_detail(fc)) + 3 <= room) {
+                pos = _sigil_log_put(&msg, pos, " (");
+                pos = _sigil_log_put(&msg, pos, check_detail(fc));
+                pos = _sigil_log_put(&msg, pos, ")");
+            }
+        }
+        i = i + 1;
+    }
+    return _sigil_log_warn(op, &msg, path);
 }
 
 # The result sv_verify_artifact, sv_verify_agent, sv_verify_package and the _into variants
@@ -778,6 +847,7 @@ fn _sv_artifact_revoked(sv, artifact): bool {
 fn sv_verify_artifact(sv, path, artifact_type): i64 {
     var vr = _sv_verify_unaudited(sv, path, artifact_type);
     _sv_audit_verified(sv, path, artifact_type, vr);
+    _sv_log_result("sv_verify_artifact", path, vr);
     return vr;
 }
 
@@ -802,13 +872,14 @@ fn sv_verify_fd(sv, fd, path, artifact_type): i64 {
         vr = _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok);
     }
     _sv_audit_verified(sv, path, artifact_type, vr);
+    _sv_log_result("sv_verify_fd", path, vr);
     return vr;
 }
 
-# One-shot verify into a fresh VerifyScratch, WITHOUT the audit event (the out-of-memory result
-# if none can be allocated).
+# One-shot verify into a fresh VerifyScratch, WITHOUT the audit event or the log (the
+# out-of-memory result if none can be allocated).
 fn _sv_verify_unaudited(sv, path, artifact_type): i64 {
-    return sv_verify_artifact_into(sv, path, artifact_type, verify_scratch_new());
+    return _sv_verify_quiet(sv, path, artifact_type, verify_scratch_new());
 }
 
 # Records the AUDIT_ARTIFACT_VERIFIED event for `vr`. 3.13.0 (M7): callers invoke this
@@ -881,7 +952,17 @@ fn _sv_policy_fail(s, enforcement, strict_detail, permissive_detail, audit_detai
 # reads (trust store, revocation list, key pins) is read under the
 # verifier's lock; the caller's keyring and policy are read without it
 # and must not change while any verify runs.
+#
+# With sigil's log on (3.14.9), a refusal is one event naming the failed checks.
 fn sv_verify_artifact_into(sv, path, artifact_type, scratch): i64 {
+    var vr = _sv_verify_quiet(sv, path, artifact_type, scratch);
+    _sv_log_result("sv_verify_artifact", path, vr);
+    return vr;
+}
+
+# Internal: sv_verify_artifact_into without the log, for a verdict that has more checks to make or
+# is one component's of a boot chain (3.14.9).
+fn _sv_verify_quiet(sv, path, artifact_type, scratch): i64 {
     if (scratch == 0) { return _sv_nomem_result(); }
     _verify_scratch_reset(scratch);
     # 1. Hash the file directly into the scratch hex slot.
@@ -1122,7 +1203,8 @@ fn _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok): i64 {
     # with no valid signature has no signer to vouch for: the rules above decide it.
     if (policy_require_issuer_chain(policy) != 0) {
         if (sig_kv != 0) {
-            if (_keyring_version_chain_ok(kr, sig_kv, clock_epoch_secs()) == 1) {
+            var chain_why = 0;
+            if (_keyring_version_chain_ok(kr, sig_kv, clock_epoch_secs(), &chain_why) == 1) {
                 _vresult_add_check_scratch(scratch, "issuer_chain", 1, "Signer's issuance chain verifies");
             } else {
                 _vresult_add_check_scratch(scratch, "issuer_chain", 0, "Signer's issuance chain does not verify");
@@ -1175,7 +1257,7 @@ fn _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok): i64 {
 
     artifact_set_trust_level(scratch + _VSC_ARTIFACT, trust_level);
 
-    # No audit event here: the wrappers record it once the outcome is final —
+    # No audit event and no log here: the wrappers record both once the outcome is final —
     # `sv_verify_artifact` on its own thread after this returns, `sv_verify_batch` on the
     # calling thread after the join, walking the result slots in order.
     return vr;
@@ -1191,14 +1273,16 @@ fn _sv_verify_hashed(sv, path, artifact_type, scratch, hash_ok): i64 {
 # "unsigned_agent" check and clears `passed` under every enforcement mode. Returns the
 # VerificationResult, which lives in `scratch` (3.14.1).
 fn sv_verify_agent_into(sv, path, scratch): i64 {
-    var vr = sv_verify_artifact_into(sv, path, ARTIFACT_AGENT_BINARY, scratch);
-    if (scratch == 0) { return vr; }
-    if (policy_allow_unsigned(load64(sv + 8)) == 0) {
-        if (load64(scratch + _VSC_SIG_STATE) != 1) {
-            _vresult_add_check_scratch(scratch, "unsigned_agent", 0, "Unsigned agents not allowed");
-            vresult_set_passed(vr, 0);
+    var vr = _sv_verify_quiet(sv, path, ARTIFACT_AGENT_BINARY, scratch);
+    if (scratch != 0) {
+        if (policy_allow_unsigned(load64(sv + 8)) == 0) {
+            if (load64(scratch + _VSC_SIG_STATE) != 1) {
+                _vresult_add_check_scratch(scratch, "unsigned_agent", 0, "Unsigned agents not allowed");
+                vresult_set_passed(vr, 0);
+            }
         }
     }
+    _sv_log_result("sv_verify_agent", path, vr);
     return vr;
 }
 
@@ -1235,7 +1319,14 @@ fn sv_verify_agent(sv, path): i64 {
 # compare) or a failed "expected_hash" check is added and `passed` is cleared. Returns the
 # VerificationResult, which lives in `scratch` (3.14.1).
 fn sv_verify_package_into(sv, path, expected_hash, scratch): i64 {
-    var vr = sv_verify_artifact_into(sv, path, ARTIFACT_PACKAGE, scratch);
+    var vr = _sv_package_checks(sv, path, expected_hash, scratch);
+    _sv_log_result("sv_verify_package", path, vr);
+    return vr;
+}
+
+# Internal: sv_verify_package_into without the log (3.14.9).
+fn _sv_package_checks(sv, path, expected_hash, scratch): i64 {
+    var vr = _sv_verify_quiet(sv, path, ARTIFACT_PACKAGE, scratch);
     if (scratch == 0) { return vr; }
     if (expected_hash == 0) { return vr; }
     var actual = artifact_content_hash(vresult_artifact(vr));
@@ -1432,7 +1523,9 @@ fn _sv_signer_chains(sv, n_out): i64 {
     var kr = load64(sv);
     var i = 0;
     while (i < n) {
-        store64(out + i * 16 + 8, keyring_validate_chain(kr, load64(out + i * 16)));
+        # The silent form: a report lists what it finds, it refuses nothing (3.14.9).
+        var chain_why = 0;
+        store64(out + i * 16 + 8, _keyring_key_chain_ok(kr, load64(out + i * 16), &chain_why));
         i = i + 1;
     }
     store64(n_out, n);
@@ -1753,14 +1846,16 @@ fn sv_diff_trust_store(sv, old_snap): i64 {
 # (_sv_open_store: on Linux a regular file, not a symlink, owned by root or the effective
 # user, writable by neither group nor others), and each entry is installed under the
 # verifier's lock. Returns the number of artifacts loaded (0 on IO failure, a refused file,
-# or an empty file).
+# or an empty file). With sigil's log on (3.14.9), a refused file is one event with the reason, and
+# so is a store some of whose records were skipped, with their number.
 fn sv_load_trust_store(sv, path): i64 {
     var rjb[32];
     memset(&rjb, 0, 32);
     var rj = &rjb;
     var n = 0;
-    var buf = _sv_read_store_file(path, &n);
-    if (buf == 0) { return 0; }
+    var why = 0;
+    var buf = _sv_read_store_file(path, &n, &why);
+    if (buf == 0) { return _rj_log_refused("sv_load_trust_store", why, path); }
     if (n <= 0) { fl_free(buf); return 0; }
     var store = load64(sv + 32);
 
@@ -1772,6 +1867,7 @@ fn sv_load_trust_store(sv, path): i64 {
     }
 
     var loaded = 0;
+    var skipped = 0;
     while (pos < n) {
         if ((load8(buf + pos) & 0xFF) != 123) { break; }
         pos = pos + 1;
@@ -1869,6 +1965,8 @@ fn sv_load_trust_store(sv, path): i64 {
             map_set(store, hash, art);
             _sv_unlock(sv);
             loaded = loaded + 1;
+        } else {
+            skipped = skipped + 1;
         }
 
         # Scan to next '{' or ']'
@@ -1883,20 +1981,22 @@ fn sv_load_trust_store(sv, path): i64 {
         }
     }
     fl_free(buf);
+    _rj_log_skipped("sv_load_trust_store", skipped, path);
     return loaded;
 }
 
 # Internal: opens the trust-store file at `path` for reading after checking it, and returns the
-# descriptor, or -1 if it cannot be opened or is refused (3.14.1, VT-11). The store is not
-# signed, so whoever can write it sets every artifact's stored trust level (SystemCore
-# included). On Linux and macOS it is opened once — O_NOFOLLOW (a symlink is refused),
+# descriptor, or -1, with the RjRefusal in *why, if it cannot be opened or is refused (3.14.1,
+# VT-11). The store is not signed, so whoever can write it sets every artifact's stored trust
+# level (SystemCore included). On Linux and macOS it is opened once — O_NOFOLLOW (a symlink is refused),
 # O_NONBLOCK (a FIFO cannot block the open), O_CLOEXEC — and that descriptor's fstat must show
 # a regular file, owned by root or the effective user, writable by neither group nor others;
 # the same descriptor is then read, so the file checked is the file read. Until 3.14.1 a path
 # stat (following symlinks, mode bits only) was followed by a second open of the path, and a
 # stat failure, another user's 0644 file, a symlink or a FIFO (which hung the load) all got
 # through. Windows and agnos have no POSIX mode or owner, so the file is taken as opened.
-fn _sv_open_store(path): i64 {
+fn _sv_open_store(path, why): i64 {
+    store64(why, _RJ_NOT_OPENED);
     if (path == 0) { return 0 - 1; }
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_AGNOS
@@ -1910,13 +2010,16 @@ fn _sv_open_store(path): i64 {
     }
     var mode = load32(&st + STAT_MODE);
     var refuse = 0;
-    if ((mode & 0xF000) != 0x8000) { refuse = 1; }   # not S_IFREG
-    if ((mode & 0x12) != 0) { refuse = 1; }          # S_IWGRP | S_IWOTH
+    if ((mode & 0xF000) != 0x8000) { refuse = _RJ_NOT_REGULAR; }            # not S_IFREG
+    if (refuse == 0) { if ((mode & 0x12) != 0) { refuse = _RJ_WRITABLE; } }  # S_IWGRP | S_IWOTH
     var uid = load32(&st + STAT_UID);
-    if (uid != 0) {
-        if (uid != sys_geteuid()) { refuse = 1; }
+    if (refuse == 0) {
+        if (uid != 0) {
+            if (uid != sys_geteuid()) { refuse = _RJ_OWNER; }
+        }
     }
-    if (refuse == 1) {
+    if (refuse != 0) {
+        store64(why, refuse);
         file_close(fd);
         return 0 - 1;
     }
@@ -1938,11 +2041,13 @@ fn _sv_open_store(path): i64 {
 
 # Internal: reads the trust-store file at `path` whole through _sv_open_store's descriptor, up
 # to RJ_MAX_FILE_BYTES (larger is refused, never truncated), into a NUL-terminated fl_alloc
-# buffer the caller fl_frees, with its length in `*out_len`. Returns the buffer, or 0.
-fn _sv_read_store_file(path, out_len): i64 {
+# buffer the caller fl_frees, with its length in `*out_len`. Returns the buffer, or 0 with the
+# RjRefusal in *why.
+fn _sv_read_store_file(path, out_len, why): i64 {
     store64(out_len, 0);
-    var fd = _sv_open_store(path);
+    var fd = _sv_open_store(path, why);
     if (fd < 0) { return 0; }
+    store64(why, _RJ_NO_MEMORY);
     var cap = 4096;
     var buf = fl_alloc(cap + 1);
     if (buf == 0) {
@@ -1953,6 +2058,7 @@ fn _sv_read_store_file(path, out_len): i64 {
     while (1 == 1) {
         if (total == cap) {
             if (cap > RJ_MAX_FILE_BYTES) {
+                store64(why, _RJ_TOO_LARGE);
                 fl_free(buf);
                 file_close(fd);
                 return 0;
@@ -1972,6 +2078,7 @@ fn _sv_read_store_file(path, out_len): i64 {
         }
         var n = file_read(fd, buf + total, cap - total);
         if (n < 0) {
+            store64(why, _RJ_READ_FAILED);
             fl_free(buf);
             file_close(fd);
             return 0;
@@ -1981,6 +2088,7 @@ fn _sv_read_store_file(path, out_len): i64 {
     }
     file_close(fd);
     if (total > RJ_MAX_FILE_BYTES) {
+        store64(why, _RJ_TOO_LARGE);
         fl_free(buf);
         return 0;
     }
@@ -2115,7 +2223,8 @@ fn _batch_worker(arg): i64 {
         # lifetime — same address-stability contract as the
         # pre-3.2.0 fl_alloc'd vrs.
         var my_scratch = scratch_base + i * _VSC_SIZE;
-        var vr = sv_verify_artifact_into(sv, path, atype, my_scratch);
+        # Not logged here: the calling thread does that after the join, in input order.
+        var vr = _sv_verify_quiet(sv, path, atype, my_scratch);
         store64(slots + i * 8, vr);
         i = i + 1;
     }
@@ -2255,6 +2364,7 @@ fn _sv_batch_parallel(sv, artifacts, count, results): i64 {
     while (ai < count) {
         var avr = load64(slots + ai * 8);
         _sv_audit_verified(sv, load64(artifacts + ai * 16), load64(artifacts + ai * 16 + 8), avr);
+        _sv_log_result("sv_verify_artifact", load64(artifacts + ai * 16), avr);
         vec_push(results, avr);
         ai = ai + 1;
     }
@@ -2334,11 +2444,15 @@ fn sv_verify_batch_free(results): i64 {
 # MeasurementStatus: VERIFIED, FILE_NOT_FOUND (unreadable), MISMATCH (content not trusted
 # for this path), or ERROR (no trust-store entry for the path, or a trust check failed).
 # `*expected_out` receives the hash to report (the matched entry's, else the first entry
-# registered for `path`, else ""). `s` is a VerifyScratch the caller owns.
-fn _sv_boot_component(sv, path, s, expected_out): i64 {
+# registered for `path`, else ""). `s` is a VerifyScratch the caller owns. Unless VERIFIED, the
+# reason is in *why (3.14.9): a constant C string, or 0 when it is the failed checks of the
+# VerificationResult in `s`.
+fn _sv_boot_component(sv, path, s, expected_out, why): i64 {
     store64(expected_out, "");
+    store64(why, "refused: no path");
     if (path == 0) { return MSTATUS_ERROR; }
     if (s == 0) { return MSTATUS_ERROR; }   # no VerifyScratch could be allocated: fail closed
+    store64(why, "refused: the file cannot be read");
     var store = load64(sv + 32);
 
     # Current content hash of the component, into the scratch hex slot.
@@ -2370,19 +2484,24 @@ fn _sv_boot_component(sv, path, s, expected_out): i64 {
         # Not the content of any trust-store version of THIS path (unknown content, or
         # content registered under a different path — a substitution).
         store64(expected_out, first);
+        store64(why, "refused: not in the trust store");
         if (strlen(first) == 0) { return MSTATUS_ERROR; }   # component unknown
+        store64(why, "refused: the content is not a trusted version of this path");
         return MSTATUS_MISMATCH;
     }
     store64(expected_out, shash);
     # A stored Revoked entry fails outright (sv_verify_artifact_into also refuses it since
     # 3.13.1; this early exit keeps the boot report's status explicit).
+    store64(why, "refused: revoked in the trust store");
     if (slevel == TRUST_REVOKED) { return MSTATUS_ERROR; }
 
     # Same check chain as sv_verify_artifact, with the stored entry's artifact type.
-    var vr = sv_verify_artifact_into(sv, path, stype, s);
+    var vr = _sv_verify_quiet(sv, path, stype, s);
     var a = vresult_artifact(vr);
+    store64(why, "refused: the file changed while it was verified");
     # The file was re-read: it must still be the matched version.
     if (streq(artifact_content_hash(a), shash) == 0) { return MSTATUS_MISMATCH; }
+    store64(why, 0);
     if (vresult_passed(vr) == 0) { return MSTATUS_ERROR; }
     if (artifact_trust_level(a) == TRUST_REVOKED) { return MSTATUS_ERROR; }
     # Every check must pass. The one exception is the signature check of an artifact
@@ -2449,10 +2568,11 @@ var _sv_nomem_meas[24];
 # Returns an empty report when the policy's verify_on_boot is off. If no VerifyScratch can be
 # allocated every component is reported as an error (3.14.1). Returns 0 if memory for the
 # report cannot be allocated; a failed component whose record cannot be is reported through a
-# shared static one (no path, MSTATUS_ERROR), never dropped (audit SWEEP-11).
+# shared static one (no path, MSTATUS_ERROR), never dropped (audit SWEEP-11). With sigil's log on
+# (3.14.9), each component that is not verified is one event with the reason.
 fn sv_verify_boot_chain(sv, components): i64 {
     var report = integrity_report_new();
-    if (report == 0) { return 0; }
+    if (report == 0) { return _sigil_log_error("sv_verify_boot_chain", "out of memory", 0); }
     var policy = load64(sv + 8);
     if (policy_verify_on_boot(policy) == 0) { return report; }
 
@@ -2464,10 +2584,14 @@ fn sv_verify_boot_chain(sv, components): i64 {
     var i = 0;
     while (i < clen) {
         var path = vec_get(components, i);
-        var st = _sv_boot_component(sv, path, s, &expected);
+        var why = 0;
+        var st = _sv_boot_component(sv, path, s, &expected, &why);
         if (st == MSTATUS_VERIFIED) {
             verified = verified + 1;
         } else {
+            if (s == 0) { _sigil_log_error("sv_verify_boot_chain", "refused: out of memory", path); }
+            elif (why == 0) { _sv_log_checks("sv_verify_boot_chain", path, s + _VSC_VR, 0); }
+            else { _sigil_log_warn("sv_verify_boot_chain", why, path); }
             var rm = measurement_new(path, expected);
             if (rm == 0) {
                 rm = &_sv_nomem_meas;

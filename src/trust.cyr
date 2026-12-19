@@ -1,6 +1,8 @@
 # trust.cyr — signing, verification, key management
 # Ed25519 (RFC 8032) for asymmetric signing, HMAC-SHA256 for symmetric.
 
+include "src/log.cyr"
+
 # ================================================================
 # KeyRole
 # ================================================================
@@ -601,28 +603,40 @@ fn _keyring_find_issuer(kr, issuer_id, child, now): i64 {
 # must be 0 or its own key_id; a Root's issuer_sig is not checked — within 10 keys, without
 # revisiting a key ID (cycle). An unknown key, missing or non-64-byte signature, forged or
 # stale signature (any signed field changed), missing or expired parent, or a chain topped by
-# a non-Root all return 0.
+# a non-Root all return 0. With sigil's log on (3.14.9), a 0 is one event with the reason and the
+# key ID asked about.
 fn keyring_validate_chain(kr, key_id): i64 {
-    if (key_id == 0) { return 0; }
+    var why = 0;
+    if (_keyring_key_chain_ok(kr, key_id, &why) == 1) { return 1; }
+    return _sigil_log_warn("keyring_validate_chain", why, key_id);
+}
+
+# Internal: keyring_validate_chain without the log. Returns 1, or 0 with the reason, a constant C
+# string, in *why.
+fn _keyring_key_chain_ok(kr, key_id, why): i64 {
+    if (key_id == 0) { return _sigil_why(why, "no key ID was given"); }
     var kv = keyring_get_current(kr, key_id);
-    if (kv == 0) { return 0; }
-    return _keyring_version_chain_ok(kr, kv, clock_epoch_secs());
+    if (kv == 0) { return _sigil_why(why, "the keyring has no currently valid version of the key"); }
+    return _keyring_version_chain_ok(kr, kv, clock_epoch_secs(), why);
 }
 
 # Internal: keyring_validate_chain's walk for one KeyVersion `start_kv` (non-null, valid at `now`),
 # whichever version of its key ID it is: the verify path asks about the version that verified a
 # signature, which inside a rotation's overlap is not the current one. Returns 1 if every link
-# verifies up to a Root, else 0. Safe from several threads while the keyring does not change.
-fn _keyring_version_chain_ok(kr, start_kv, now): i64 {
+# verifies up to a Root, else 0 with the reason, a constant C string, in *why. Safe from several
+# threads while the keyring does not change.
+fn _keyring_version_chain_ok(kr, start_kv, now, why): i64 {
     var kv = start_kv;
     var seen[80];                       # _KEYRING_MAX_CHAIN key-id pointers
     var depth = 0;
     while (depth < _KEYRING_MAX_CHAIN) {
         var kid = kv_key_id(kv);
-        if (kid == 0) { return 0; }
+        if (kid == 0) { return _sigil_why(why, "a key in the chain has no key ID"); }
         var j = 0;
         while (j < depth) {
-            if (streq(load64(&seen + j * 8), kid) == 1) { return 0; }   # cycle
+            if (streq(load64(&seen + j * 8), kid) == 1) {
+                return _sigil_why(why, "the issuance chain is a cycle");
+            }
             j = j + 1;
         }
         store64(&seen + depth * 8, kid);
@@ -630,16 +644,16 @@ fn _keyring_version_chain_ok(kr, start_kv, now): i64 {
         if (kv_role(kv) == KEY_ROLE_ROOT) {
             if (issuer == 0) { return 1; }
             if (streq(issuer, kid) == 1) { return 1; }
-            return 0;                   # a Root that names another issuer is no anchor
+            return _sigil_why(why, "the chain ends at a Root that names another issuer");
         }
-        if (issuer == 0) { return 0; }  # chain ends at a non-Root
-        if (streq(issuer, kid) == 1) { return 0; }  # self-issued non-Root
+        if (issuer == 0) { return _sigil_why(why, "the chain ends at a key that is not a Root"); }
+        if (streq(issuer, kid) == 1) { return _sigil_why(why, "a key that is not a Root issued itself"); }
         var parent = _keyring_find_issuer(kr, issuer, kv, now);
-        if (parent == 0) { return 0; }
+        if (parent == 0) { return _sigil_why(why, "no valid issuer signed a key in the chain"); }
         kv = parent;
         depth = depth + 1;
     }
-    return 0;
+    return _sigil_why(why, "the issuance chain is too long");
 }
 
 # Validate key_id as a safe filename:

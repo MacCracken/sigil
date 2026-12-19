@@ -1,5 +1,7 @@
 # integrity.cyr — file integrity measurement and verification
 
+include "src/log.cyr"
+
 # ================================================================
 # MeasurementStatus
 # ================================================================
@@ -205,12 +207,21 @@ fn iv_set_policy(v, policy): i64 {
     return v;
 }
 
+# Internal: logs measurement status `st` of the file at `path` as refused by `op` (3.14.9). Returns 0.
+fn _iv_log(op, st, path): i64 {
+    if (st == MSTATUS_MISMATCH) {
+        return _sigil_log_warn(op, "the content does not match the baseline hash", path);
+    }
+    return _sigil_log_warn(op, "the measured file is missing or cannot be read", path);
+}
+
 # Verifies the file at `path` against the first policy measurement for that path: returns
 # MSTATUS_VERIFIED when its SHA-256 matches, MSTATUS_MISMATCH when it does not,
 # MSTATUS_FILE_NOT_FOUND when it cannot be opened or read or is not a regular file (hash_file_into
 # refuses a FIFO or device without blocking; 3.14.1), or MSTATUS_ERROR when the policy has no
 # measurement for `path`. The policy's stored status is left as it was. Hashes into stack
 # buffers, so nothing is left on the heap (3.14.1, POLSYS-13: a 65-byte digest per call was).
+# With sigil's log on (3.14.9), a mismatch or a missing file is one event.
 fn iv_verify_file(v, path): i64 {
     var policy = load64(v);
     var measurements = load64(policy);
@@ -221,11 +232,15 @@ fn iv_verify_file(v, path): i64 {
     while (i < mlen) {
         var m = vec_get(measurements, i);
         if (streq(load64(m), path) == 1) {
-            if (hash_file_into(path, &hx, &hctx) == 0) { return MSTATUS_FILE_NOT_FOUND; }
+            if (hash_file_into(path, &hx, &hctx) == 0) {
+                _iv_log("iv_verify_file", MSTATUS_FILE_NOT_FOUND, path);
+                return MSTATUS_FILE_NOT_FOUND;
+            }
             var expected = load64(m + 8);
             if (ct_eq_bytes_lens(&hx, 64, expected, strlen(expected)) == 1) {
                 return MSTATUS_VERIFIED;
             }
+            _iv_log("iv_verify_file", MSTATUS_MISMATCH, path);
             return MSTATUS_MISMATCH;
         }
         i = i + 1;
@@ -251,13 +266,15 @@ fn _iv_notify(v, m): i64 {
 # violation copies are allocated per run, and a report the caller no longer holds is not freed.
 # Returns 0 (and the last report is 0) if memory for the report cannot be allocated; a
 # violation whose copy cannot be is still reported, through the policy's own measurement
-# (3.14.1, audit SWEEP-11) — never dropped, which would read as clean.
+# (3.14.1, audit SWEEP-11) — never dropped, which would read as clean. With sigil's log on (3.14.9),
+# each violation is one event.
 fn iv_verify_all(v): i64 {
     var policy = load64(v);
     var measurements = load64(policy);
     var mlen = vec_len(measurements);
     var report = integrity_report_new();
     if (report == 0) {
+        _sigil_log_error("iv_verify_all", "out of memory", 0);
         store64(v + 8, 0);
         return 0;
     }
@@ -278,6 +295,7 @@ fn iv_verify_all(v): i64 {
             if (rm == 0) { rm = m; }          # no copy: report the policy's own entry
             store64(rm + 16, MSTATUS_FILE_NOT_FOUND);
             vec_push(load64(report + 24), rm);
+            _iv_log("iv_verify_all", MSTATUS_FILE_NOT_FOUND, path);
             _iv_notify(v, rm);
         } else {
             var expected = load64(m + 8);
@@ -290,6 +308,7 @@ fn iv_verify_all(v): i64 {
                 if (rm == 0) { rm = m; }      # no copy: report the policy's own entry
                 store64(rm + 16, MSTATUS_MISMATCH);
                 vec_push(load64(report + 16), rm);
+                _iv_log("iv_verify_all", MSTATUS_MISMATCH, path);
                 _iv_notify(v, rm);
             }
         }
