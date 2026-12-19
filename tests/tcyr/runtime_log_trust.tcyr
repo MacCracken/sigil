@@ -328,6 +328,56 @@ fn rerr(t, v): i64 { return is_err_result(t); }
 # A 64-byte LUKS key, planted: it goes to the child's stdin and never to the log.
 var g_key = 0;
 
+# Non-zero bytes among the `n` at `p`.
+fn nonzero(p, n): i64 {
+    var c = 0;
+    var i = 0;
+    while (i < n) { if (load8(p + i) != 0) { c = c + 1; } i = i + 1; }
+    return c;
+}
+# A draw below 16 KB of this function's own frame, the stack lc_stack_needle may read.
+fn deep_random(tdir, out): i64 {
+    var pad[16384];
+    memset(&pad, 0x5a, 16384);
+    var gt, g = _tpm_get_random_in(tdir, out, 64);
+    return is_err_result(gt) + (load8(&pad) & 0) + (load8(&pad + 16383) & 0);
+}
+# The scan's own control: the needle in this frame.
+fn needle_control(): i64 {
+    var pad[16384];
+    memset(&pad, 0, 16384);
+    memcpy(&pad + 64, "5ca1ab1edeadbeef", 16);
+    return lc_stack_needle() + (load8(&pad + 16383) & 0);
+}
+
+# A tpm2 tool that prints part of a secret and then fails: the event comes after the wipe, so the
+# program's hook (or whoever reads the process while the log write blocks) finds none of it.
+fn run_tpm_secrets(tdir): i64 {
+    test_group("a TPM secret is wiped before its tool's failure is logged");
+    var failed = "tpm2 tool execution failed or timed out: exit status 1: ";
+    var ub = alloc(256);
+    memset(ub, 0x55, 256);
+    _lc_seen = 0;
+    _lc_watch = ub;
+    _lc_watch_n = 255;
+    var ut, u = _tpm_unseal_in(tdir, tpm_sealed_new(g_fa, "sha256:16"), ub, 255);
+    lc(rerr(ut, u), 1, SK_WARN, lc_msg(failed, lc_cat(tdir, "tpm2_unseal")), "an unseal that fails, a caller's context");
+    assert_eq(nonzero(ub, 255), 0, "  ...the buffer is wiped");
+    memset(ub, 0x55, 256);
+    var vt, v = _tpm_unseal_in(tdir, _tpm_sealed_new_dir(scratch_path("tools"), "sha256:16"), ub, 255);
+    lc(rerr(vt, v), 1, SK_WARN, lc_msg(failed, lc_cat(tdir, "tpm2_unseal")), "  ...a tpm_seal handle");
+    assert_eq(nonzero(ub, 255), 0, "  ...the buffer is wiped");
+    _lc_watch = 0;
+    _lc_watch_n = 0;
+    _lc_scan = 1;
+    var rnd[64];
+    lc(deep_random(tdir, &rnd), 1, SK_WARN, lc_msg(failed, lc_cat(tdir, "tpm2_getrandom")), "a random draw that fails");
+    _lc_scan = 0;
+    assert_eq(needle_control(), 1, "control: the stack scan finds the tool's digits where they are");
+    assert_eq(_lc_seen, 0, "  ...and every event found its secret already gone");
+    return 0;
+}
+
 fn run_tools(): i64 {
     #ifdef CYRIUS_TARGET_WIN
     test_group("no subprocess on Windows: the machine's failure");
@@ -414,6 +464,7 @@ fn run_tools(): i64 {
         put("tools/out", "  sha256:\n");
         var m4t, m4 = _tpm_verify_measured_boot_in(tdir, exp);
         lc(rerr(m4t, m4), 1, SK_WARN, "tpm_read_pcr: PCR missing from tpm2_pcrread output", "a PCR the tool did not print, once");
+        run_tpm_secrets(tdir);
     } else {
         assert_skip("the stand-in tpm2_pcrread: the scratch directory does not allow exec");
     }
@@ -491,6 +542,18 @@ fn main(): i64 {
     sys_chmod(scratch_path("tools/tpm2_pcrread"), 448);
     #endif
     put("tools/out", "");
+    # Both steps before the unseal succeed; the unseal and the draw print part of a secret and fail.
+    put("tools/tpm2_createprimary", "#!/bin/sh\nexit 0\n");
+    put("tools/tpm2_load", "#!/bin/sh\nexit 0\n");
+    put("tools/tpm2_unseal", "#!/bin/sh\nprintf TOPSECRET-HALF\nexit 1\n");
+    put("tools/tpm2_getrandom", lc_cat("#!/bin/sh\nprintf 5ca1ab1edeadbeef5ca1ab1edeadbeef",
+        "5ca1ab1edeadbeef5ca1ab1edeadbeef\nexit 1\n"));
+    #ifndef CYRIUS_TARGET_AGNOS
+    sys_chmod(scratch_path("tools/tpm2_createprimary"), 448);
+    sys_chmod(scratch_path("tools/tpm2_load"), 448);
+    sys_chmod(scratch_path("tools/tpm2_unseal"), 448);
+    sys_chmod(scratch_path("tools/tpm2_getrandom"), 448);
+    #endif
     var et, ev = agnosys_run_checked(argv3(scratch_path("tools/tpm2_pcrread"), 0, 0), "probe");
     if (is_err_result(et) == 0) { g_exec = 1; }
     if (sys_access("/usr/bin/setfattr", 1) == 0) {

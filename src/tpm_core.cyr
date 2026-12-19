@@ -154,6 +154,21 @@ fn tpm_run_capture(args, buf, buflen): i64 {
     return tpm_run_capture_timeout(args, buf, buflen, 0);
 }
 
+# Internal: tpm_run_capture for output that is a secret (3.14.9). A tool that fails may have written
+# part of it first, and the log runs the program's own hook or writes to its descriptor, so on Err
+# buf[0..buflen) is zeroed BEFORE the event.
+fn _tpm_run_capture_secret(args, buf, buflen): i64 {
+    var what = "tpm2 tool execution failed or timed out";
+    var st = 0;
+    var r_tag, r = _agnosys_run_capture_st(args, buf, buflen, 0, what, &st);
+    if (is_err_result(r_tag) == 1) {
+        memset(buf, 0, buflen);
+        _agnosys_log_run(what, args, st);
+        return Err(r);
+    }
+    return Ok(r);
+}
+
 # Run a tpm2 tool, checking exit status only. Returns Result.
 fn tpm_run_checked(args): i64 {
     return agnosys_run_checked(args, "tpm2 tool command failed");
@@ -901,11 +916,8 @@ fn _tpm_unseal_in(tool_dir, sealed, buf, buflen): i64 {
         }
         var largs = _tpm_unseal_args(t_un, ctx, parg);
         if (largs == 0) { return _tpm_err_nomem(); }
-        var l_tag, l_res = tpm_run_capture(largs, buf, buflen);
-        if (is_err_result(l_tag) == 1) {
-            memset(buf, 0, buflen);
-            return Err(l_res);
-        }
+        var l_tag, l_res = _tpm_run_capture_secret(largs, buf, buflen);
+        if (is_err_result(l_tag) == 1) { return Err(l_res); }
         return Ok(l_res);
     }
 
@@ -946,12 +958,9 @@ fn _tpm_unseal_in(tool_dir, sealed, buf, buflen): i64 {
         memset(buf, 0, buflen);
         return Err(ld_res);
     }
-    var un_tag, un_res = tpm_run_capture(un_args, buf, buflen);
+    var un_tag, un_res = _tpm_run_capture_secret(un_args, buf, buflen);
     _tpm_seal_dir_discard(u, primary, obj, 0, 0, 0);
-    if (is_err_result(un_tag) == 1) {
-        memset(buf, 0, buflen);
-        return Err(un_res);
-    }
+    if (is_err_result(un_tag) == 1) { return Err(un_res); }
     return Ok(un_res);
 }
 
@@ -1041,7 +1050,7 @@ fn _tpm_get_random_in(tool_dir, buf, count): i64 {
     # 2 * 4096 hex digits + room for a trailing newline. Per-call stack storage, inside the
     # frame budget; not zero-initialised, and only the captured bytes are read.
     var hexbuf[8200];
-    var cap_res_tag, cap_res = tpm_run_capture(args, &hexbuf, 8199);
+    var cap_res_tag, cap_res = _tpm_run_capture_secret(args, &hexbuf, 8199);
     if (is_err_result(cap_res_tag) == 1) {
         memset(&hexbuf, 0, 8200);
         memset(buf, 0, count);
