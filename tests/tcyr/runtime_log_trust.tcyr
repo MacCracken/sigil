@@ -225,6 +225,14 @@ fn run_verifier(): i64 {
         n = n - 3;
     }
 
+    lc(sv_verify_batch(sv, 0, 1 << 60), 0, SK_ERROR, "sv_verify_batch: out of memory", "a batch no memory could hold");
+    # With the size check out of the way, the result vec's 2^61 bytes are refused by the allocator.
+    var most = ALLOC_MAX;
+    ALLOC_MAX = 1 << 62;
+    var none_at_all = sv_verify_batch(sv, 0, 1 << 58);
+    ALLOC_MAX = most;
+    lc(none_at_all, 0, SK_ERROR, "sv_verify_batch: out of memory", "no memory for its result vec");
+
     test_group("sv_verify_boot_chain: one event per component that is not verified");
     var bsv = signed_sv(strict());
     lc_quiet(boot_bad(bsv, comps(g_fa, g_fb)), 0, "two verified components");
@@ -505,6 +513,21 @@ fn run_tools(): i64 {
         "secureboot_verify_module: compressed module: its signature is inside the compressed stream: ", gz), "a compressed one");
     var s3t, s3 = secureboot_verify_module(g_fa);
     lc_quiet(rerr(s3t, s3), 0, "a file with no signature is reported, not refused");
+    # With no kmodsign (a host that has one finds no memory for its path, and goes on as without it),
+    # the sign-file path is the first allocation that is refused.
+    var most = ALLOC_MAX;
+    ALLOC_MAX = 16;
+    var m1t, m1 = secureboot_sign_module(g_fa, g_fb, g_fc);
+    ALLOC_MAX = most;
+    lc(rerr(m1t, m1), 1, SK_ERROR, "secureboot_sign_module: out of memory", "no memory for the sign-file path");
+    lc(_sb_log_no_sign_file(argv3("/usr/bin/kmodsign", 0, 0), 1, "out of memory"), 0, SK_WARN,
+      "kernel module signing failed: exit status 1: /usr/bin/kmodsign", "  ...after a kmodsign that failed: its failure, once");
+    var n1t, n1 = _sb_err_nomem("secureboot_enroll_key", "certificate path operand");
+    lc(rerr(n1t, n1), 1, SK_ERROR, "secureboot_enroll_key: out of memory", "the other refused allocations");
+    # What no row here can force (it takes a mokutil, or efivars, and then a refused allocation) is held
+    # by count: a site that answers ENOMEM without its event changes one of these.
+    assert_eq(code_hits("src/secureboot_core.cyr", "_sb_err_nomem("), 9, "  ...eight of them, and its definition");
+    assert_eq(code_hits("src/secureboot_core.cyr", "_sb_log_no_sign_file("), 4, "  ...and three ways to find no sign-file");
     var i1t, i1 = ima_verify_file_integrity(g_gone);
     lc(rerr(i1t, i1), 1, SK_WARN, lc_msg("ima_verify_file_integrity: File not found: ", g_gone), "no file");
     var i2t, i2 = ima_verify_file_integrity(g_fa);

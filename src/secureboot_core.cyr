@@ -613,6 +613,12 @@ fn secureboot_parse_mokutil_list(output, outlen): i64 {
     return keys;
 }
 
+# Internal: the ENOMEM Err `what` of the public function `op`, logged as that function's ERROR.
+fn _sb_err_nomem(op, what): i64 {
+    _sigil_log_error(op, "out of memory", 0);
+    return sigil_err_io(ENOMEM, what);
+}
+
 # Capture buffer for the two tool listings below (mokutil --list-enrolled, ls of efivars):
 # 256 KiB, freed after each call. The capture refuses output past it rather than cut it.
 const _SB_LIST_CAP = 262144;
@@ -633,7 +639,7 @@ fn secureboot_list_enrolled_keys(): i64 {
     # on output past its buffer (3.14.1, audit POLSYS-5), so the buffer is sized for many keys
     # and freed after the parse (which copies every field out).
     var outbuf = fl_alloc(_SB_LIST_CAP + 1);
-    if (outbuf == 0) { return sigil_err_io(ENOMEM, "mokutil output buffer"); }
+    if (outbuf == 0) { return _sb_err_nomem("secureboot_list_enrolled_keys", "mokutil output buffer"); }
     var n = _agnosys_capture_as(args, outbuf, _SB_LIST_CAP, 0, "mokutil --list-enrolled failed");
     if (n < 0) {
         fl_free(outbuf);
@@ -643,7 +649,7 @@ fn secureboot_list_enrolled_keys(): i64 {
 
     var keys = secureboot_parse_mokutil_list(outbuf, n);
     fl_free(outbuf);
-    if (keys == 0) { return sigil_err_io(ENOMEM, "enrolled key list"); }
+    if (keys == 0) { return _sb_err_nomem("secureboot_list_enrolled_keys", "enrolled key list"); }
     return Ok(keys);
 }
 
@@ -677,7 +683,7 @@ fn secureboot_enroll_key(der_path): i64 {
     }
     var der_op = _sb_operand(der_path);
     if (der_op == 0) {
-        return sigil_err_io(ENOMEM, "certificate path operand");
+        return _sb_err_nomem("secureboot_enroll_key", "certificate path operand");
     }
     var args = vec_new();
     vec_push(args, mokutil);
@@ -697,6 +703,13 @@ fn secureboot_enroll_key(der_path): i64 {
 # ================================================================
 # Kernel module signing
 # ================================================================
+
+# Internal: logs why secureboot_sign_module gives up before it can try sign-file: a kmodsign that ran
+# and failed (`args`, its status `kst`) is the reason if there was one, else `reason`. One event.
+fn _sb_log_no_sign_file(args, kst, reason): i64 {
+    if (kst != 0) { return _agnosys_log_run("kernel module signing failed", args, kst); }
+    return _sigil_log_error("secureboot_sign_module", reason, 0);
+}
 
 # Sign a kernel module with a private key and certificate.
 # Uses kmodsign, falls back to sign-file from kernel headers.
@@ -730,7 +743,7 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     var key_op = _sb_operand(private_key);
     var crt_op = _sb_operand(certificate);
     if (mod_op == 0 || key_op == 0 || crt_op == 0) {
-        return sigil_err_io(ENOMEM, "module signing operands");
+        return _sb_err_nomem("secureboot_sign_module", "module signing operands");
     }
 
     # Try kmodsign first — only from the trusted dirs; absent, fall through to
@@ -765,6 +778,7 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     var uts[392];
     var ures_tag, ures = agnosys_uname(&uts);
     if (is_err_result(ures_tag) == 1) {
+        _sb_log_no_sign_file(args, kst, "uname(2) failed");
         return sigil_err_io(0, "sign-file fallback: uname(2) failed");
     }
     var release = uname_release(&uts);
@@ -776,7 +790,10 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
     var p1_suf_len = strlen(p1_suf);
     var p1_total = p1_pre_len + rlen + p1_suf_len + 1;
     var p1 = alloc(p1_total);
-    if (p1 == 0) { return sigil_err_io(ENOMEM, "sign-file path"); }
+    if (p1 == 0) {
+        _sb_log_no_sign_file(args, kst, "out of memory");
+        return sigil_err_io(ENOMEM, "sign-file path");
+    }
     memcpy(p1, p1_pre, p1_pre_len);
     memcpy(p1 + p1_pre_len, release, rlen);
     memcpy(p1 + p1_pre_len + rlen, p1_suf, p1_suf_len);
@@ -790,8 +807,7 @@ fn secureboot_sign_module(module_path, private_key, certificate): i64 {
         if (sys_access(p2, 0) == 0) { sign_file = p2; }
     }
     if (sign_file == 0) {
-        if (kst != 0) { _agnosys_log_run("kernel module signing failed", args, kst); }
-        else { _sigil_log_error("secureboot_sign_module", "kmodsign missing and sign-file not found", 0); }
+        _sb_log_no_sign_file(args, kst, "kmodsign missing and sign-file not found");
         return sigil_err_io(0, "module signing: kmodsign missing and sign-file not found");
     }
     var args2 = vec_new();
@@ -1249,7 +1265,7 @@ fn secureboot_list_efi_variables(): i64 {
     # The capture fails closed on output past its buffer (3.14.1, audit POLSYS-5), and a host
     # can hold hundreds of variables, so the listing gets the same generous, freed buffer.
     var outbuf = fl_alloc(_SB_LIST_CAP + 1);
-    if (outbuf == 0) { return sigil_err_io(ENOMEM, "EFI variable listing buffer"); }
+    if (outbuf == 0) { return _sb_err_nomem("secureboot_list_efi_variables", "EFI variable listing buffer"); }
     var n = _agnosys_capture_as(args, outbuf, _SB_LIST_CAP, 0, "failed to list EFI variables");
     if (n < 0) {
         fl_free(outbuf);
@@ -1280,7 +1296,10 @@ fn secureboot_list_efi_variables(): i64 {
 
         if (relevant == 1) {
             var name = alloc(linelen + 1);
-            if (name == 0) { fl_free(outbuf); return sigil_err_io(ENOMEM, "EFI variable name"); }
+            if (name == 0) {
+                fl_free(outbuf);
+                return _sb_err_nomem("secureboot_list_efi_variables", "EFI variable name");
+            }
             memcpy(name, outbuf + linestart, linelen);
             store8(name + linelen, 0);
 
@@ -1289,7 +1308,7 @@ fn secureboot_list_efi_variables(): i64 {
             var full_path = alloc(strlen(efivars_dir) + 1 + linelen + 1);
             if (full_path == 0) {
                 fl_free(outbuf);
-                return sigil_err_io(ENOMEM, "EFI variable path");
+                return _sb_err_nomem("secureboot_list_efi_variables", "EFI variable path");
             }
             memcpy(full_path, efivars_dir, strlen(efivars_dir));
             store8(full_path + strlen(efivars_dir), 47);  # '/'
@@ -1299,7 +1318,7 @@ fn secureboot_list_efi_variables(): i64 {
             if (size < 0) { size = 0; }
 
             var ev = secureboot_efi_var_new(name, size);
-            if (ev == 0) { fl_free(outbuf); return sigil_err_io(ENOMEM, "EFI variable"); }
+            if (ev == 0) { fl_free(outbuf); return _sb_err_nomem("secureboot_list_efi_variables", "EFI variable"); }
             vec_push(vars, ev);
         }
     }
