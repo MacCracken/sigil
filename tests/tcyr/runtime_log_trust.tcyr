@@ -328,6 +328,13 @@ fn rerr(t, v): i64 { return is_err_result(t); }
 # A 64-byte LUKS key, planted: it goes to the child's stdin and never to the log.
 var g_key = 0;
 
+# Occurrences of `pat` in the source file `path`, comment lines left out.
+fn code_hits(path, pat): i64 {
+    var n = 0;
+    var t = file_read_whole(path, &n);
+    if (t == 0) { return 0 - 1; }
+    return count_code(t, n, pat);
+}
 # Non-zero bytes among the `n` at `p`.
 fn nonzero(p, n): i64 {
     var c = 0;
@@ -441,6 +448,25 @@ fn run_tools(): i64 {
     var d4t, d4 = _dmverity_run_verify(argv3("/bin/sh", "-c", "sleep 5"), 60);
     lc(rerr(d4t, d4) + d4, 0, SK_ERROR, "veritysetup verify failed: not finished in time: /bin/sh",
       "one that could not be checked in time: Ok(0), and the log says which");
+    # dmverity_status and the Secure Boot state probe ask through _agnosys_capture_query.
+    lc_quiet(_agnosys_capture_query(argv3("/bin/sh", "-c", "exit 4"), &buf, 60, "the query failed"), 0 - 1,
+      "a volume that is not active: the tool's exit status is the answer");
+    lc_quiet(_agnosys_capture_query(argv3("/bin/sh", "-c", "exit 255"), &buf, 60, "the query failed"), 0 - 1,
+      "  ...whatever the status");
+    lc_quiet(_agnosys_capture_query(argv3("/bin/sh", "-c", "echo ok"), &buf, 60, "the query failed"), 3, "  ...or its output");
+    lc(_agnosys_capture_query(argv3("/no/such/tool", 0, 0), &buf, 60, "the query failed"), 0 - 1, SK_ERROR,
+      "the query failed: could not be started: /no/such/tool", "a tool that is not there answered nothing");
+    lc(_agnosys_capture_query(argv3("/bin/sh", "-c", "kill -9 $$"), &buf, 60, "the query failed"), 0 - 1, SK_ERROR,
+      "the query failed: ended by a signal: /bin/sh", "nor did one that was killed");
+    var q1t, q1 = dmverity_status("sigil-no-such-volume");
+    if (sys_access("/usr/sbin/veritysetup", 1) == 0) {
+        lc_quiet(rerr(q1t, q1), 0, "dmverity_status: an inactive volume, Ok and no event");
+    } else {
+        lc(rerr(q1t, q1), 0, SK_ERROR, "veritysetup status failed: could not be started: /usr/sbin/veritysetup",
+          "dmverity_status with no veritysetup: Ok(inactive), and the log says it never asked");
+    }
+    assert_eq(code_hits("src/dmverity.cyr", "_agnosys_capture_query("), 1, "dmverity_status is one of its callers");
+    assert_eq(code_hits("src/secureboot_core.cyr", "_agnosys_capture_query("), 1, "the Secure Boot probe the other");
     _lc_n = 0;
     dmverity_supported();
     lc_quiet(0, 0, "dmverity_supported: a probe logs nothing, whatever the host has");
