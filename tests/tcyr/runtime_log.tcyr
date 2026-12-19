@@ -263,6 +263,51 @@ fn patched(src, n, off, p, len): i64 {
     return b;
 }
 
+# The quote at `b` with other certification data: the `cl` bytes at `co` become the `pl` at `pem`, and
+# the u32 lengths that cover them, at co - 4, `o1` and `o2` (0 for none), follow. co + pl bytes.
+fn requote(b, co, cl, pem, pl, o1, o2): i64 {
+    var q = alloc(co + pl + 8);
+    memcpy(q, b, co);
+    if (pl > 0) { memcpy(q + co, pem, pl); }
+    store32(q + co - 4, pl);
+    store32(q + o1, load32(q + o1) + pl - cl);
+    if (o2 != 0) { store32(q + o2, load32(q + o2) + pl - cl); }
+    return q;
+}
+# The end-to-end verdict on the `n`-byte quote at `b`, or -1 if it does not even parse.
+fn quote_full(tdx, b, n, root, rn): i64 {
+    if (tdx == 1) {
+        var tq = tdx_quote_alloc();
+        if (tdx_quote_parse(b, n, tq) != 1) { return 0 - 1; }
+        return tdx_quote_verify_full(tq, root, rn, T_NOW);
+    }
+    var sq = sgx_quote_alloc();
+    if (sgx_quote_parse(b, n, sq) != 1) { return 0 - 1; }
+    return sgx_quote_verify_full(sq, root, rn, T_NOW);
+}
+# A PEM block whose content, an empty SEQUENCE, is no certificate.
+var NOT_A_CERT = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+
+# What is wrong with a quote's own certificate chain before any of it is verified.
+fn chain_rows(tdx, b, co, cl, o1, o2, root, rn): i64 {
+    var op = "sgx_quote_verify_full";
+    if (tdx == 1) { op = "tdx_quote_verify_full"; }
+    lc_quiet(quote_full(tdx, requote(b, co, cl, b + co, cl, o1, o2), co + cl, root, rn), 1,
+      "control: the quote rebuilt around its own chain verifies");
+    var other = requote(b, co, cl, b + co, cl, o1, o2);
+    store16(other + co - 6, 1);
+    lc(quote_full(tdx, other, co + cl, root, rn), 0, SK_WARN,
+      lc_cat(op, ": the quote carries no PCK certificate chain"), "certification data of another type");
+    lc(quote_full(tdx, requote(b, co, cl, 0, 0, o1, o2), co, root, rn), 0, SK_WARN,
+      lc_cat(op, ": the quote's PCK certificate chain is empty"), "an empty chain");
+    lc(quote_full(tdx, requote(b, co, cl, "not pem", 7, o1, o2), co + 7, root, rn), 0, SK_WARN,
+      lc_cat(op, ": the quote's PCK certificate chain does not decode"), "a chain that is not PEM");
+    var bl = strlen(NOT_A_CERT);
+    lc(quote_full(tdx, requote(b, co, cl, NOT_A_CERT, bl, o1, o2), co + bl, root, rn), 0, SK_WARN,
+      lc_cat(op, ": a certificate of the quote's PCK chain does not parse"), "PEM around something else");
+    return 0;
+}
+
 # The quote that verifies, handed to its `_into` verifier with every arena from 64 bytes up to the
 # first that is large enough: each refusal before that is the machine's, one ERROR, wherever the arena
 # ran out, and never a WARN about a certificate (3.14.9: a genuine chain read as malformed when the
@@ -349,6 +394,9 @@ fn run_tee(): i64 {
     lc(sgx_quote_verify_full_into(q, root, rn, T_NOW, arena_new(64)), 0, SK_ERROR,
       "sgx_quote_verify_full: out of memory", "an arena with no room: the machine's failure");
     arena_sweep(0, q, root, rn, 0, 0, "sgx_quote_verify_full: out of memory");
+    var p256 = sgx_quote_cert_data_ptr(q);                 # a chain under the same root, its leaf P-256
+    var p256n = sgx_quote_cert_data_len(q);
+    chain_rows(0, b, p256 - b, p256n, 432, 0, root, rn);
 
     test_group("tdx_quote_verify_*");
     b = hexb(TDX_QUOTE);
@@ -374,6 +422,13 @@ fn run_tee(): i64 {
     lc(tdx_quote_verify_full_into(q, root, rn, T_NOW, arena_new(64)), 0, SK_ERROR,
       "tdx_quote_verify_full: out of memory", "an arena with no room");
     arena_sweep(1, q, root, rn, 0, 0, "tdx_quote_verify_full: out of memory");
+    chain_rows(1, b, tdx_quote_cert_data_ptr(q) - b, tdx_quote_cert_data_len(q), 632, qe - 4, root, rn);
+    lc(tdx_quote_verify_full(tdx_quote_alloc(), root, rn, T_NOW), 0, SK_WARN,
+      "tdx_quote_verify_full: not a parsed quote", "an unparsed quote");
+    lc(tdx_quote_verify_full(q, root, 0, T_NOW), 0, SK_WARN,
+      "tdx_quote_verify_full: no root certificate was given", "no root");
+    lc(tdx_quote_verify_full(q, root, rn - 1, T_NOW), 0, SK_WARN,
+      "tdx_quote_verify_full: the root certificate does not parse", "a cut one");
 
     test_group("snp_report_verify*");
     b = hexb(SNP_REPORT);
@@ -400,6 +455,24 @@ fn run_tee(): i64 {
     lc(snp_report_verify_full(r, "not pem at all", 14, hexb(SNP_ROOT), hexn(SNP_ROOT), T_NOW), 0, SK_WARN,
       "snp_report_verify_full: the VCEK certificate chain does not decode", "no PEM in the chain");
     arena_sweep(2, r, hexb(SNP_ROOT), hexn(SNP_ROOT), ch, chn, "snp_report_verify_full: out of memory");
+    lc(snp_report_verify_full(r, ch, 0, hexb(SNP_ROOT), hexn(SNP_ROOT), T_NOW), 0, SK_WARN,
+      "snp_report_verify_full: no VCEK certificate chain was given", "no chain");
+    lc(snp_report_verify_full(r, ch, chn, hexb(SNP_ROOT), 0, T_NOW), 0, SK_WARN,
+      "snp_report_verify_full: no root certificate was given", "no root");
+    lc(snp_report_verify_full(r, ch, chn, hexb(SNP_ROOT), hexn(SNP_ROOT) - 1, T_NOW), 0, SK_WARN,
+      "snp_report_verify_full: the root certificate does not parse", "a cut one");
+    lc(snp_report_verify_full(r, NOT_A_CERT, strlen(NOT_A_CERT), hexb(SNP_ROOT), hexn(SNP_ROOT), T_NOW), 0, SK_WARN,
+      "snp_report_verify_full: a certificate of the VCEK chain does not parse", "PEM around something else");
+    # The VCEK's curve is checked by two lines; the second, its key length, has no row: no certificate
+    # x509_parse_into accepts is P-384 with a key of another length.
+    lc(snp_report_verify_full(r, p256, p256n, hexb(SNP_ROOT), hexn(SNP_ROOT), T_NOW), 0, SK_WARN,
+      "snp_report_verify_full: the VCEK is not a P-384 key", "a P-256 chain under the same root");
+    # snp_report_parse accepts one algorithm, so this takes a struct changed after it.
+    var ra = snp_report_alloc();
+    memcpy(ra, r, 256);
+    store64(ra + 48, 2);
+    lc(snp_report_verify_full(ra, ch, chn, hexb(SNP_ROOT), hexn(SNP_ROOT), T_NOW), 0, SK_WARN,
+      "snp_report_verify_full: the report is not signed with ECDSA P-384 and SHA-384", "another signature algorithm");
 
     test_group("x509_parse_into: no room and a bad certificate are both 0, as before 3.14.9");
     var cn = 0;
