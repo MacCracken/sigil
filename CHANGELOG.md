@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Sigil can say why it refused something (cyrius issue 2026-10-12-sigil-has-no-runtime-logging). Off by default: a program
+that calls nothing new prints exactly what it printed before. ⚠ `lib/sakshi.cyr` becomes a required leaf of
+`dist/sigil.cyr` and of seven profiles. The pin moves 6.7.21 -> 6.7.22.
+
+### Added
+
+- **A runtime log** (`src/log.cyr`, [ADR 0012](docs/adr/0012-log-refusals-only-when-asked.md)):
+  `sigil_observability_enable()`, `sigil_observability_disable()`, `sigil_observability_is_enabled()`. While it is on,
+  every refusal is one sakshi event with its reason, logged by the outermost public function and never by a primitive.
+  WARN is a refusal, ERROR a failure of the machine.
+  - **WARN**: `x509_verify_chain` (14 reasons), `cms_verify` and `cms_verify_signer` (each `CMS_VERR_*`; when no path
+    verified, why the last one tried did not), every `authenticode_pe_verify*` (each `AC_VERR_*`),
+    `sgx_quote_verify_with_pck`, `tdx_quote_verify_with_pck`, `snp_report_verify` and their `_verify_full(_into)` forms,
+    `sv_verify_artifact`, `sv_verify_fd`, `sv_verify_agent`, `sv_verify_package` and their `_into` forms,
+    `sv_verify_batch` (each refused artifact, on the calling thread, in input order), `sv_verify_boot_chain` (each
+    component that is not verified), `keyring_validate_chain`, `sv_load_trust_store`, `rl_load(_ex)` and `crl_load(_ex)`
+    (a refused file, or how many records were skipped), `certpin_verify_pin` (expired, mismatch), `iv_verify_file` and
+    `iv_verify_all`, `tpm_read_pcr*` and `tpm_verify_measured_boot`, `ima_verify_file_integrity`,
+    `secureboot_verify_module`, `dmverity_verify*`, `luks_format`, `luks_open`, and a tool any `agnosys_run_*` helper
+    ran that exited non-zero. An artifact a permissive or audit-only policy let through is a WARN that says so.
+  - **ERROR**: no random bytes, no memory, a tool that could not be started, was killed or ran out of time. Only
+    `argv[0]` of a tool is named.
+  - Not logged, being ordinary answers: a host with no pin, a file with no baseline or no `security.ima`, an inactive
+    dm-verity volume, `dmverity_supported` and the Secure Boot state probe on a host without the tool.
+  - No event holds key material, a nonce, a shared secret, plaintext, a MAC or a tag; the AEADs, hashes, MACs, KDFs,
+    curves, signers, key parsers and sealing code never call the log.
+- Rows: `tests/tcyr/runtime_log.tcyr` (412) and `tests/tcyr/runtime_log_trust.tcyr` (425) run the same refusals with
+  the log never enabled (stderr byte-empty), enabled (one event each, its level and whole text) and disabled again
+  (none), with the same answers each time; search every event for the keys, nonces, tags and secrets used; and read
+  `src/` to hold that no other file calls the log and no forked child does.
+
+### Changed
+
+- The pin is cyrius 6.7.22 (`cyrius.lock` re-locked, 41 rows).
+- ⚠ **`lib/sakshi.cyr` is a required leaf** of `dist/sigil.cyr` and of the ed25519, mldsa, x509, cms, authenticode,
+  secureboot and tpm profiles. Every bundle's Requires block includes it, so a consumer adds nothing; its global names
+  (22 of them unprefixed: `ERR_OK`, `ERR_UNKNOWN`, `ERR_INVALID`, `ERR_NOT_FOUND`, `ERR_PERMISSION`, `ERR_TIMEOUT`,
+  `ERR_OVERFLOW`, `ERR_BUSY`, nine `ERR_CAT_*`, `ErrCat`, `ErrCode`, `LogLevel`, `OutputTarget`, `SpanAction`) come into
+  scope. argon2, sha, hmac, hkdf, aes, chacha and ecdsa are unchanged.
+- No answer changes, and no signature of a public function.
+
 ## [3.14.8] - 2026-12-18
 
 One fix, found by cyrius 6.7.22's alloc lane by reading: in a build with the allocator's poison mode on

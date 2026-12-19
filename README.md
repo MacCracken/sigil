@@ -264,11 +264,12 @@ snapshot:
 ### AGNOS first-party libraries — no git deps
 
 [**sakshi**](https://github.com/MacCracken/sakshi) (structured tracing / spans)
-arrives with the toolchain snapshot as a `[deps].stdlib` entry — **2.5.2** in
-the snapshot sigil pins at 3.13.0. It moved there from a `[deps.sakshi]` git pin
-at 3.12.7, because that pin silently downgraded every consumer's `lib/sakshi.cyr`.
-Only `programs/smoke.cyr` and one test reference it; the `dist/sigil.cyr` bundle
-does not.
+arrives with the toolchain snapshot as a `[deps].stdlib` entry. It moved there from a
+`[deps.sakshi]` git pin at 3.12.7, because that pin silently downgraded every consumer's
+`lib/sakshi.cyr`. Since 3.14.9 sigil's [runtime log](#runtime-log-3149) writes through it, so
+`lib/sakshi.cyr` is a required leaf of `dist/sigil.cyr` and of the ed25519, mldsa, x509, cms,
+authenticode, secureboot and tpm profiles (each bundle's Requires block includes it); argon2,
+sha, hmac, hkdf, aes, chacha and ecdsa do not need it.
 
 > The former **agnosys** kernel-interface dep was **dropped at 3.8.1**: the
 > kernel-layer helpers it provided (the `agnosys_*` / `SYSE_*` surface) were
@@ -280,6 +281,32 @@ uses are now defined internally). Since 3.9.0 the bundle is no longer crypto-onl
 — it carries the full trust + kernel-integration surface too (TPM seal/unseal,
 IMA, Secure Boot, cert-pin, dm-verity, LUKS — internalized `*_core.cyr`), so a
 consumer gets the crypto **and** trust engine from the one bundle.
+
+## Runtime log (3.14.9)
+
+Sigil prints nothing. A program that wants to know why something was refused asks once:
+
+```cyrius
+sigil_observability_enable();     # _disable() turns it off, _is_enabled() says which
+```
+
+From then on every refusal is one sakshi event, at the outermost function called, with its reason:
+
+```
+[WARN] x509_verify_chain: a certificate's signature does not verify under its issuer's key
+[WARN] sv_load_trust_store: refused: its group or others can write it: /etc/agnos/trust.json
+[WARN] sv_verify_agent: refused: signature (Signature invalid), policy (Below minimum trust level): /bin/agent
+[ERROR] veritysetup verify failed: could not be started: /usr/sbin/veritysetup
+```
+
+WARN is a refusal; ERROR is the machine failing (no random bytes, no memory, a tool that did not
+start or finish). Where the events go, and from which level up, is sakshi's business
+(`sakshi_set_output`, `sakshi_set_level`, `SAKSHI_DISABLE_WARN`, ...). A verification that tries
+several candidates and succeeds logs nothing, and no event ever holds a key, nonce, tag, shared
+secret or plaintext. [ADR 0012](docs/adr/0012-log-refusals-only-when-asked.md) has the rules.
+
+Cyrius's native TLS walks certificate chains itself and reports its own `TLS_ERR_*` codes, so a
+refused native handshake is not logged by sigil.
 
 ## Usage — stdlib include order (3.6+)
 

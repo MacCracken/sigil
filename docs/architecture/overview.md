@@ -9,6 +9,8 @@ first, trust engine last.
 ```
 lib.cyr (entry point)
   │
+  ├── log.cyr           Runtime log over sakshi (3.14.9, ADR 0012): off until asked, one event per
+  │                       refusal at the outermost verdict; first, since the modules below call it
   ├── types.cyr         Enums, structs, constructors, accessors
   ├── error.cyr         SigilError codes, Result pattern
   ├── crypto_scratch.cyr Per-thread crypto-scratch banks (3.6 parallel verify)
