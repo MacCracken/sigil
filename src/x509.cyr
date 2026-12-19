@@ -60,6 +60,8 @@
 #   the validated boundary. See `docs/audit/2026-05-22-audit.md`
 #   for the 3.2.2 hardening review.
 
+include "src/log.cyr"
+
 # ================================================================
 # ASN.1 / DER tag constants
 # ================================================================
@@ -1713,6 +1715,12 @@ fn _x509_dn_eq(buf_a, off_a, len_a, buf_b, off_b, len_b): bool {
 # X509_NC_CHECK_MAX — because a peer that made the issuer too holds its key.)
 fn _x509_verify_link(child, issuer_cert): i64 {
     if (_x509_link_sig_ok(child, issuer_cert) != 1) { return 0; }
+    return _x509_link_nc_ok(child, issuer_cert);
+}
+
+# The second half of _x509_verify_link: 1 if `child`'s names fit `issuer_cert`'s nameConstraints (a
+# self-issued CA child exempt), else 0.
+fn _x509_link_nc_ok(child, issuer_cert): i64 {
     if (x509_cert_is_ca(child) == 1) {
         if (_x509_self_issued(child) == 0) {
             if (x509_name_constraints_check_ca(issuer_cert, child) == 0) { return 0; }
@@ -2488,36 +2496,58 @@ fn _x509_ku_cert_sign_ok(c): bool {
 # the module header always said. Until then a CA whose keyUsage allowed only digitalSignature or
 # cRLSign could issue a PCK / VCEK-shaped leaf, and a CA-flagged leaf verified. (OpenSSL 4.1.1
 # refuses the first and accepts the second.)
+#
+# With sigil's log on (3.14.9), a refused chain is one event with the reason.
 fn x509_verify_chain(leaf, intermediates, intermediates_len, root, now_unix): i64 {
+    var why = 0;
+    if (_x509_chain_ok(leaf, intermediates, intermediates_len, root, now_unix, &why) == 1) { return 1; }
+    return _sigil_log_warn("x509_verify_chain", why, 0);
+}
+
+# Internal: x509_verify_chain without the log. Returns 1, or 0 with the reason, a constant C string,
+# in *why. For a verifier that judges several candidate paths, or that reports the refusal as its own.
+fn _x509_chain_ok(leaf, intermediates, intermediates_len, root, now_unix, why): i64 {
     # 1. Validate the leaf is in its validity window, and an end-entity.
-    if (_x509_in_window(leaf, now_unix) == 0) { return 0; }
-    if (x509_cert_is_ca(leaf) != 0) { return 0; }
+    if (_x509_in_window(leaf, now_unix) == 0) { return _sigil_why(why, "the leaf has expired or is not valid yet"); }
+    if (x509_cert_is_ca(leaf) != 0) { return _sigil_why(why, "the leaf is a CA certificate"); }
 
     # 2. Walk intermediates, validating each is CA + allowed to sign certs + in-window.
     var i = 0;
     while (i < intermediates_len) {
         var inter = load64(intermediates + i * 8);
-        if (_x509_in_window(inter, now_unix) == 0) { return 0; }
-        if (x509_cert_is_ca(inter) != 1) { return 0; }
-        if (_x509_ku_cert_sign_ok(inter) == 0) { return 0; }
+        if (_x509_in_window(inter, now_unix) == 0) {
+            return _sigil_why(why, "an intermediate has expired or is not valid yet");
+        }
+        if (x509_cert_is_ca(inter) != 1) { return _sigil_why(why, "an intermediate is not a CA certificate"); }
+        if (_x509_ku_cert_sign_ok(inter) == 0) {
+            return _sigil_why(why, "an intermediate's keyUsage does not allow it to sign certificates");
+        }
         i = i + 1;
     }
-    if (_x509_in_window(root, now_unix) == 0) { return 0; }
-    if (x509_cert_is_ca(root) != 1) { return 0; }
-    if (_x509_ku_cert_sign_ok(root) == 0) { return 0; }
+    if (_x509_in_window(root, now_unix) == 0) {
+        return _sigil_why(why, "the root has expired or is not valid yet");
+    }
+    if (x509_cert_is_ca(root) != 1) { return _sigil_why(why, "the root is not a CA certificate"); }
+    if (_x509_ku_cert_sign_ok(root) == 0) {
+        return _sigil_why(why, "the root's keyUsage does not allow it to sign certificates");
+    }
 
     # 2b. pathLenConstraint (CYRIUS-2026-0002, RFC 5280 §4.2.1.9). A CA's pathLen bounds
     # how many intermediates may appear BELOW it toward the leaf; the leaf is an
     # end-entity and is not counted. pathLen == -1 means unset (no limit).
     if (x509_cert_path_len(root) != (0 - 1)) {
-        if (intermediates_len > x509_cert_path_len(root)) { return 0; }
+        if (intermediates_len > x509_cert_path_len(root)) {
+            return _sigil_why(why, "the path is longer than the root's pathLenConstraint allows");
+        }
     }
     var pj = 0;
     while (pj < intermediates_len) {
         var pcert = load64(intermediates + pj * 8);
         var below = intermediates_len - 1 - pj;
         if (x509_cert_path_len(pcert) != (0 - 1)) {
-            if (below > x509_cert_path_len(pcert)) { return 0; }
+            if (below > x509_cert_path_len(pcert)) {
+                return _sigil_why(why, "the path is longer than an intermediate's pathLenConstraint allows");
+            }
         }
         pj = pj + 1;
     }
@@ -2529,18 +2559,33 @@ fn x509_verify_chain(leaf, intermediates, intermediates_len, root, now_unix): i6
     i = 0;
     while (i < intermediates_len) {
         var child = load64(intermediates + i * 8);
-        if (_x509_issuer_matches(child, parent) == 0) { return 0; }
-        if (_x509_verify_link(child, parent) == 0) { return 0; }
+        if (_x509_path_link_ok(child, parent, why) == 0) { return 0; }
         parent = child;
         i = i + 1;
     }
     # Final link: parent signs leaf.
-    if (_x509_issuer_matches(leaf, parent) == 0) { return 0; }
-    if (_x509_verify_link(leaf, parent) == 0) { return 0; }
+    if (_x509_path_link_ok(leaf, parent, why) == 0) { return 0; }
 
     # 4. nameConstraints (CYRIUS-2026-0042, RFC 5280 §6.1.4(g)): each CA's constraints, the
     #    root's included, bind every certificate below it. Until 3.13.14 they were never read.
-    if (_x509_nc_path_ok(root, intermediates, intermediates_len, leaf) == 0) { return 0; }
+    if (_x509_nc_path_ok(root, intermediates, intermediates_len, leaf) == 0) {
+        return _sigil_why(why, "a name is outside a CA's nameConstraints");
+    }
 
+    return 1;
+}
+
+# Internal: one link of _x509_chain_ok: `parent`'s subject is `child`'s issuer, and _x509_verify_link's
+# two checks, the signature before the constraints. Returns 1, or 0 with the reason in *why.
+fn _x509_path_link_ok(child, parent, why): i64 {
+    if (_x509_issuer_matches(child, parent) == 0) {
+        return _sigil_why(why, "a certificate's issuer is not the next certificate's subject");
+    }
+    if (_x509_link_sig_ok(child, parent) != 1) {
+        return _sigil_why(why, "a certificate's signature does not verify under its issuer's key");
+    }
+    if (_x509_link_nc_ok(child, parent) == 0) {
+        return _sigil_why(why, "a name is outside a CA's nameConstraints");
+    }
     return 1;
 }

@@ -82,6 +82,8 @@
 #     qe_cert_data_type (u16 LE)      — 5 (PCK chain, PEM)
 #     qe_cert_data_size (u32 LE) + qe_cert_data
 
+include "src/log.cyr"
+
 # ================================================================
 # Format constants
 # ================================================================
@@ -617,18 +619,35 @@ const TDX_QE_REPORT_OFF_REPORT_DATA = 320;
 # caller had to ask for that itself): the PCK certifies any enclave with PROVISIONKEY, so the
 # signatures alone say nothing about who made the AK. Returns 1 iff all pass, else 0.
 # Thread-safe: all scratch is per-call stack and the lazy SHA / ECDSA tables are once-guarded.
+# With sigil's log on (3.14.9), a refusal is one event with the reason.
 fn tdx_quote_verify_with_pck(quote, pck_pk): i64 {
+    var why = 0;
+    if (_tdx_quote_pck_ok(quote, pck_pk, &why) == 1) { return 1; }
+    return _sigil_log_warn("tdx_quote_verify_with_pck", why, 0);
+}
+
+# Internal: tdx_quote_verify_with_pck without the log (3.14.9). Returns 1, or 0 with the reason, a
+# constant C string, in *why.
+fn _tdx_quote_pck_ok(quote, pck_pk, why): i64 {
     # A struct that tdx_quote_parse never filled has no buffer: every accessor below would
     # dereference an address near 0 (3.13.1).
-    if (tdx_quote_buf(quote) == 0) { return 0; }
-    if (tdx_quote_qe_identity_is_intel(quote) != 1) { return 0; }
-    return _tdx_quote_sigs_ok(quote, pck_pk);
+    if (tdx_quote_buf(quote) == 0) { return _sigil_why(why, "not a parsed quote"); }
+    if (tdx_quote_qe_identity_is_intel(quote) != 1) {
+        return _sigil_why(why, "the QE report is not from Intel's quoting enclave");
+    }
+    return _tdx_quote_sigs_why(quote, pck_pk, why);
 }
 
 # Internal: the three signature checks of tdx_quote_verify_with_pck for a parsed `quote`, whatever
 # enclave its QE report names. Returns 1 iff all three pass, else 0. Never a verdict on a quote by
 # itself.
 fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
+    var why = 0;
+    return _tdx_quote_sigs_why(quote, pck_pk, &why);
+}
+
+# _tdx_quote_sigs_ok with the reason for a 0, a constant C string, in *why.
+fn _tdx_quote_sigs_why(quote, pck_pk, why): i64 {
     var att_key_type = tdx_quote_att_key_type(quote);
 
     # Step 1 — PCK signs the QE report (384 B SGX enclave report shape).
@@ -636,7 +655,7 @@ fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
     var qe_report = tdx_quote_qe_report_ptr(quote);
     var qe_report_sig = tdx_quote_qe_report_sig_ptr(quote);
     if (ecdsa_p256_verify(pck_pk, qe_report, 384, qe_report_sig) != 1) {
-        return 0;
+        return _sigil_why(why, "the PCK does not verify the QE report's signature");
     }
 
     # Step 2 — AK binding via H(AK || qe_auth_data) in qe_report.report_data.
@@ -648,8 +667,10 @@ fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
     var ak_w = tdx_quote_ak_size(quote);
     var aux = tdx_quote_qe_auth_data_ptr(quote);
     var aux_len = tdx_quote_qe_auth_data_len(quote);
-    if (aux_len < 0) { return 0; }
-    if (aux_len > 65536) { return 0; }   # u16 length field; sanity bound
+    if (aux_len < 0) { return _sigil_why(why, "malformed QE authentication data"); }
+    if (aux_len > 65536) {                # u16 length field; sanity bound
+        return _sigil_why(why, "malformed QE authentication data");
+    }
 
     # Streamed H(AK || qe_auth_data) — no concatenation buffer. The
     # context is sized for SHA-384 (208 B), which also covers SHA-256's
@@ -683,7 +704,7 @@ fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
         diff = diff | (load8(rd + i) & 0xFF);
         i = i + 1;
     }
-    if (diff != 0) { return 0; }
+    if (diff != 0) { return _sigil_why(why, "the attestation key is not the one the QE report binds"); }
 
     # Step 3 — AK signs the quote body: header || TD body (632 B) in v4,
     # header || body descriptor || TD body in v5. tdx_quote_parse recorded
@@ -696,13 +717,13 @@ fn _tdx_quote_sigs_ok(quote, pck_pk): i64 {
         if (ecdsa_p384_verify(ak, buf,
             load64(quote + 144),
             ecdsa_sig) != 1) {
-            return 0;
+            return _sigil_why(why, "the attestation key does not verify the quote's signature");
         }
     } else {
         if (ecdsa_p256_verify(ak, buf,
             load64(quote + 144),
             ecdsa_sig) != 1) {
-            return 0;
+            return _sigil_why(why, "the attestation key does not verify the quote's signature");
         }
     }
 
@@ -747,6 +768,9 @@ fn _tdx_cert_is_self_issued(c): bool {
     return _x509_dn_eq(buf, iss_off, iss_len, buf, sub_off, sub_len);
 }
 
+# Internal: logs `reason` as tdx_quote_verify_full's refusal (3.14.9) and returns 0.
+fn _tdx_refuse(reason): i64 { return _sigil_log_warn("tdx_quote_verify_full", reason, 0); }
+
 # tdx_quote_verify_full_into with `arena` 0: per-call scratch comes from the global bump heap
 # and stays there, so a loop uses the `_into` form. Thread-safe (the bump allocator is locked).
 # Returns 1 iff the quote verifies, as `tdx_quote_verify_full_into`.
@@ -762,31 +786,36 @@ fn tdx_quote_verify_full(quote, root_ca_der, root_ca_der_len, now_unix): i64 {
 # checked — the caller's job: TCB Info for the PCK certificate and TEE_TCB_SVN, the TD-QE's
 # ISVSVN TCB level, the PCK and Root CA CRLs, and the TD policy (MRTD / RTMRs / TDATTRIBUTES
 # DEBUG). Scratch comes from `arena` (`arena_reset` between calls; 0 = global bump heap).
-# Thread-safe with one arena per thread.
+# Thread-safe with one arena per thread. With sigil's log on (3.14.9), a refusal is one event with
+# the reason.
 fn tdx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, arena): i64 {
     # A struct tdx_quote_parse never filled, or refused, has no buffer.
-    if (tdx_quote_buf(quote) == 0) { return 0; }
+    if (tdx_quote_buf(quote) == 0) { return _tdx_refuse("not a parsed quote"); }
     # Step 0 — the QE report must be Intel's TD quoting enclave. The PCK signs the report of
     # any enclave with PROVISIONKEY, so without this a host-launched enclave could vouch for an
     # AK of its choosing (TEE-1, 3.14.1). Every step must pass, so the order is not a matter
     # of safety.
-    if (tdx_quote_qe_identity_is_intel(quote) != 1) { return 0; }
+    if (tdx_quote_qe_identity_is_intel(quote) != 1) {
+        return _tdx_refuse("the QE report is not from Intel's quoting enclave");
+    }
 
     # Step 1 — cert_data_type must be PEM PCK chain.
-    if (tdx_quote_cert_data_type(quote) != TDX_CERT_TYPE_PCK_PEM) { return 0; }
+    if (tdx_quote_cert_data_type(quote) != TDX_CERT_TYPE_PCK_PEM) {
+        return _tdx_refuse("the quote carries no PCK certificate chain");
+    }
 
     var cert_data = tdx_quote_cert_data_ptr(quote);
     var cert_data_len = tdx_quote_cert_data_len(quote);
-    if (cert_data_len <= 0) { return 0; }
+    if (cert_data_len <= 0) { return _tdx_refuse("the quote's PCK certificate chain is empty"); }
 
     # Step 2 — decode in-quote PEM cert blob into arena (or bump) scratch.
     var chain[64];
     memset(&chain, 0, 64);
     var der_pool = _x509_scratch(arena, cert_data_len);
-    if (der_pool == 0) { return 0; }
+    if (der_pool == 0) { return _sigil_log_error("tdx_quote_verify_full", "out of memory", 0); }
     var n = pem_decode_certs_into(cert_data, cert_data_len,
       &chain, TDX_VERIFY_FULL_MAX_CERTS, der_pool, cert_data_len);
-    if (n < 1) { return 0; }
+    if (n < 1) { return _tdx_refuse("the quote's PCK certificate chain does not decode"); }
 
     # Step 3 — parse each in-quote cert + caller's root.
     # 4 cert-pointer slots (was [4]=8B=1 slot → store64(&parsed+i*8)
@@ -795,17 +824,21 @@ fn tdx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, are
     var i = 0;
     while (i < n) {
         var c = x509_cert_alloc_into(arena);
-        if (c == 0) { return 0; }
+        if (c == 0) { return _sigil_log_error("tdx_quote_verify_full", "out of memory", 0); }
         var ptr = load64(&chain + i * 16);
         var len = load64(&chain + i * 16 + 8);
-        if (x509_parse_into(ptr, len, c, arena) != 1) { return 0; }
+        if (x509_parse_into(ptr, len, c, arena) != 1) {
+            return _tdx_refuse("a certificate of the quote's PCK chain does not parse");
+        }
         store64(&parsed + i * 8, c);
         i = i + 1;
     }
-    if (root_ca_der_len <= 0) { return 0; }
+    if (root_ca_der_len <= 0) { return _tdx_refuse("no root certificate was given"); }
     var root = x509_cert_alloc_into(arena);
-    if (root == 0) { return 0; }
-    if (x509_parse_into(root_ca_der, root_ca_der_len, root, arena) != 1) { return 0; }
+    if (root == 0) { return _sigil_log_error("tdx_quote_verify_full", "out of memory", 0); }
+    if (x509_parse_into(root_ca_der, root_ca_der_len, root, arena) != 1) {
+        return _tdx_refuse("the root certificate does not parse");
+    }
 
     # Step 4 — assemble (leaf, intermediates, root). Drop self-issued
     # top-of-chain if present (the in-quote root copy).
@@ -827,12 +860,14 @@ fn tdx_quote_verify_full_into(quote, root_ca_der, root_ca_der_len, now_unix, are
     }
 
     # Step 5 — chain walk anchored on caller's root.
-    if (x509_verify_chain(leaf, &inters, inters_n, root, now_unix) != 1) {
-        return 0;
+    var why = 0;
+    if (_x509_chain_ok(leaf, &inters, inters_n, root, now_unix, &why) != 1) {
+        return _sigil_log_warn("tdx_quote_verify_full", "the PCK chain does not verify", why);
     }
 
     # Step 6 — verify quote against leaf pubkey (dispatches internally
     # on att_key_type for the P-256 vs P-384 AK path).
     var leaf_pk = x509_cert_pubkey(leaf);
-    return tdx_quote_verify_with_pck(quote, leaf_pk);
+    if (_tdx_quote_pck_ok(quote, leaf_pk, &why) == 1) { return 1; }
+    return _tdx_refuse(why);
 }

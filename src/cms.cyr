@@ -44,6 +44,8 @@
 # call works in its own stack frame, so calls may run concurrently on one parsed message.
 # The bytes of a message are not an identifier: unsigned parts can be changed without breaking it.
 
+include "src/log.cyr"
+
 # ================================================================
 # Limits and codes
 # ================================================================
@@ -73,6 +75,17 @@ const CMS_VERR_ATTRS = 4;                # the signed attributes do not match th
 const CMS_VERR_SIGNATURE = 5;            # the signature does not verify
 const CMS_VERR_PURPOSE = 6;              # the certificate or message is not for `purpose`
 const CMS_VERR_TRUST = 7;                # no valid path to the root
+
+# Internal: the text of CMS_VERR_* reason `e`, for the log (3.14.9).
+fn _cms_verr_str(e): i64 {
+    if (e == CMS_VERR_SIGNER_CERT) { return "no usable certificate for the signer"; }
+    if (e == CMS_VERR_CONTENT) { return "the content is not what was signed"; }
+    if (e == CMS_VERR_ATTRS) { return "the signed attributes do not match the signer"; }
+    if (e == CMS_VERR_SIGNATURE) { return "the signature does not verify"; }
+    if (e == CMS_VERR_PURPOSE) { return "the certificate or message is not for timestamping"; }
+    if (e == CMS_VERR_TRUST) { return "no valid certificate path to the root"; }
+    return "not a parsed message, or its content was given or missing wrongly";
+}
 
 # ================================================================
 # The parsed message (CMS_SIZE bytes): offsets into the caller's DER, which must outlive it
@@ -761,11 +774,13 @@ fn _cms_content(m, content, clen, out_p, out_l): i64 {
 # cert_len), which the caller already trusts for this: no path, validity date or purpose is
 # checked. The certificate must be the one the SignerInfo names. A message that carries its
 # content takes `content` 0 and `content_len` 0; a detached one takes the content. Returns 1, or
-# 0 with a CMS_VERR_* reason through `out_reason` (which may be 0).
+# 0 with a CMS_VERR_* reason through `out_reason` (which may be 0). With sigil's log on (3.14.9), a
+# refusal is one event with that reason.
 fn cms_verify_signer(m, content, content_len, cert_der, cert_len, out_reason): i64 {
     var why = CMS_VERR_INPUT;
     var r = _cms_verify_signer_in(m, content, content_len, cert_der, cert_len, &why);
     if (out_reason != 0) { store64(out_reason, why); }
+    if (r != 1) { _sigil_log_warn("cms_verify_signer", _cms_verr_str(why), 0); }
     return r;
 }
 
@@ -818,10 +833,11 @@ fn _cms_timestamping_ok(m, c): i64 {
 
 # Looks for a path from `leaf` to `root` through the `n` parsed certificates certs[0 .. n), which
 # come in any order and may hold strangers, duplicates and cross-signed twins. Names alone decide
-# the candidates (depth first); each complete path is judged by x509_verify_chain, which checks
+# the candidates (depth first); each complete path is judged by x509_verify_chain's rules, which check
 # every signature, date, CA bit, path length and name constraint. At most _CMS_MAX_TRIES paths are
-# judged and _CMS_MAX_STEPS candidates looked at. Returns 1 if a path verifies, else 0.
-fn _cms_path_ok(leaf, certs, n, root, now_unix): i64 {
+# judged and _CMS_MAX_STEPS candidates looked at. Returns 1 if a path verifies, else 0. A refused
+# candidate is normal here (3.14.9): it is not logged, only its reason kept in *why, the last one's.
+fn _cms_path_ok(leaf, certs, n, root, now_unix, why): i64 {
     var path: i64[CMS_MAX_PATH];                 # path[0] issued the leaf, path[k] issued path[k - 1]
     var next: i64[CMS_MAX_PATH + 1];             # the next candidate to try at each depth
     var inters: i64[CMS_MAX_PATH];
@@ -837,7 +853,7 @@ fn _cms_path_ok(leaf, certs, n, root, now_unix): i64 {
             if (_x509_issuer_matches(cur, root) == 1) {
                 var k = 0;
                 while (k < depth) { inters[k] = path[depth - 1 - k]; k = k + 1; }   # root end first
-                if (x509_verify_chain(leaf, &inters, depth, root, now_unix) == 1) { return 1; }
+                if (_x509_chain_ok(leaf, &inters, depth, root, now_unix, why) == 1) { return 1; }
                 tries = tries + 1;
                 if (tries >= _CMS_MAX_TRIES) { return 0; }
             }
@@ -913,16 +929,22 @@ const _CMS_ARENA_BYTES = 32768;
 # timestamp is.
 #
 # Returns 1, or 0 with a CMS_VERR_* reason through `out_reason` (which may be 0). Revocation is not
-# checked. Uses about 54 KB of stack.
+# checked. Uses about 54 KB of stack. With sigil's log on (3.14.9), a refusal is one event with the
+# reason, and when no path to the root verified, why the last one tried did not.
 fn cms_verify(m, content, content_len, extra, extra_n, root_der, root_len, now_unix, purpose, out_reason): i64 {
     var why = CMS_VERR_INPUT;
+    var path_why = 0;
     var r = _cms_verify_in(m, content, content_len, extra, extra_n, root_der, root_len, now_unix,
-      purpose, &why);
+      purpose, &why, &path_why);
     if (out_reason != 0) { store64(out_reason, why); }
+    if (r != 1) { _sigil_log_warn("cms_verify", _cms_verr_str(why), path_why); }
     return r;
 }
 
-fn _cms_verify_in(m, content, content_len, extra, extra_n, root_der, root_len, now_unix, purpose, why): i64 {
+# Internal: cms_verify without the log. Returns 1, or 0 with the CMS_VERR_* reason in *why; when
+# complete paths were judged and none verified, *path_why is why the last of them was refused.
+fn _cms_verify_in(m, content, content_len, extra, extra_n, root_der, root_len, now_unix, purpose, why,
+  path_why): i64 {
     var p = 0;
     var n = 0;
     if (_cms_content(m, content, content_len, &p, &n) == 0) { return 0; }
@@ -984,7 +1006,7 @@ fn _cms_verify_in(m, content, content_len, extra, extra_n, root_der, root_len, n
         if (_cms_timestamping_ok(m, leaf) != 1) { return 0; }
     }
     store64(why, CMS_VERR_TRUST);
-    if (_cms_path_ok(leaf, &certs, cn, root, now_unix) != 1) { return 0; }
+    if (_cms_path_ok(leaf, &certs, cn, root, now_unix, path_why) != 1) { return 0; }
     store64(why, CMS_VOK);
     return 1;
 }

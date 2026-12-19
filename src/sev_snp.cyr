@@ -48,6 +48,8 @@
 #       — 1 if the VCEK certificate's AMD extensions name this
 #         report's REPORTED_TCB (the eight SPLs) and CHIP_ID (hwID).
 
+include "src/log.cyr"
+
 # ================================================================
 # Format constants
 # ================================================================
@@ -250,13 +252,21 @@ fn _snp_reverse_bytes(dst, src, len): i64 {
 # Returns 1 iff valid, else 0. It does not tie the key to the report's TCB or chip: with the
 # VCEK certificate, also require `snp_report_matches_vcek` (`snp_report_verify_full` does).
 # Thread-safe: all scratch is per-call stack and the lazy SHA-512 / ECDSA P-384 tables are
-# once-guarded.
+# once-guarded. With sigil's log on (3.14.9), a refusal is one event with the reason.
 fn snp_report_verify(report, vcek_pk): i64 {
+    var why = 0;
+    if (_snp_report_sig_ok(report, vcek_pk, &why) == 1) { return 1; }
+    return _sigil_log_warn("snp_report_verify", why, 0);
+}
+
+# Internal: snp_report_verify without the log (3.14.9). Returns 1, or 0 with the reason, a constant
+# C string, in *why.
+fn _snp_report_sig_ok(report, vcek_pk, why): i64 {
     # Re-check the signature algorithm — defense in depth (the
     # parser already gated this, but a caller could mutate the
     # struct between parse and verify).
     if (snp_report_signature_algo(report) != SNP_SIG_ECDSA_P384_SHA384) {
-        return 0;
+        return _sigil_why(why, "the report is not signed with ECDSA P-384 and SHA-384");
     }
 
     var buf = snp_report_buf(report);
@@ -269,8 +279,8 @@ fn snp_report_verify(report, vcek_pk): i64 {
     # signature in a non-strict verifier.
     var i = SNP_P384_FIELD_BYTES;
     while (i < SNP_SIG_PADDED_R_LEN) {
-        if ((load8(sig_r_le + i) & 0xFF) != 0) { return 0; }
-        if ((load8(sig_s_le + i) & 0xFF) != 0) { return 0; }
+        if ((load8(sig_r_le + i) & 0xFF) != 0) { return _sigil_why(why, "the signature's padding is not zero"); }
+        if ((load8(sig_s_le + i) & 0xFF) != 0) { return _sigil_why(why, "the signature's padding is not zero"); }
         i = i + 1;
     }
 
@@ -279,7 +289,8 @@ fn snp_report_verify(report, vcek_pk): i64 {
     _snp_reverse_bytes(&sig_be + 0, sig_r_le, SNP_P384_FIELD_BYTES);
     _snp_reverse_bytes(&sig_be + 48, sig_s_le, SNP_P384_FIELD_BYTES);
 
-    return ecdsa_p384_verify(vcek_pk, buf, SNP_REPORT_BODY_SIZE, &sig_be);
+    if (ecdsa_p384_verify(vcek_pk, buf, SNP_REPORT_BODY_SIZE, &sig_be) == 1) { return 1; }
+    return _sigil_why(why, "the VCEK does not verify the report's signature");
 }
 
 # ================================================================
@@ -521,6 +532,9 @@ fn _snp_cert_is_self_issued(c): bool {
     return _x509_dn_eq(buf, iss_off, iss_len, buf, sub_off, sub_len);
 }
 
+# Internal: logs `reason` as snp_report_verify_full's refusal (3.14.9) and returns 0.
+fn _snp_refuse(reason): i64 { return _sigil_log_warn("snp_report_verify_full", reason, 0); }
+
 # snp_report_verify_full_into with `arena` 0: per-call scratch comes from the global bump heap
 # and stays there, so a loop uses the `_into` form. Thread-safe (the bump allocator is locked).
 # Returns 1 iff the report verifies, as `snp_report_verify_full_into`.
@@ -537,28 +551,28 @@ fn snp_report_verify_full(report, vcek_chain_pem, vcek_chain_pem_len,
 # the validity windows. NOT checked — the caller's job: a minimum TCB, AMD's CRL, the guest
 # policy. Real AMD KDS chains are RSASSA-PSS, which x509.cyr does not verify (see the header).
 # Scratch comes from `arena` (`arena_reset` between calls; 0 = global bump heap). Thread-safe
-# with one arena per thread.
+# with one arena per thread. With sigil's log on (3.14.9), a refusal is one event with the reason.
 fn snp_report_verify_full_into(report, vcek_chain_pem, vcek_chain_pem_len,
   ark_root_der, ark_root_der_len, now_unix, arena): i64 {
     # Cert chain must be non-empty.
-    if (vcek_chain_pem_len <= 0) { return 0; }
-    if (ark_root_der_len <= 0) { return 0; }
+    if (vcek_chain_pem_len <= 0) { return _snp_refuse("no VCEK certificate chain was given"); }
+    if (ark_root_der_len <= 0) { return _snp_refuse("no root certificate was given"); }
 
     # Re-check the report's signature_algo gate — defence in
     # depth; snp_report_verify also gates this, but a malformed
     # report mutated between parse and verify must not slip
     # through verify_full either.
     if (snp_report_signature_algo(report) != SNP_SIG_ECDSA_P384_SHA384) {
-        return 0;
+        return _snp_refuse("the report is not signed with ECDSA P-384 and SHA-384");
     }
 
     var chain[64];
     memset(&chain, 0, 64);
     var der_pool = _x509_scratch(arena, vcek_chain_pem_len);
-    if (der_pool == 0) { return 0; }
+    if (der_pool == 0) { return _sigil_log_error("snp_report_verify_full", "out of memory", 0); }
     var n = pem_decode_certs_into(vcek_chain_pem, vcek_chain_pem_len,
       &chain, SNP_VERIFY_FULL_MAX_CERTS, der_pool, vcek_chain_pem_len);
-    if (n < 1) { return 0; }
+    if (n < 1) { return _snp_refuse("the VCEK certificate chain does not decode"); }
 
     # 4 cert-pointer slots (was [4]=8B=1 slot → store64(&parsed+i*8)
     # OOB); i64[N] slot spelling, cyrius >=6.2.1
@@ -566,17 +580,21 @@ fn snp_report_verify_full_into(report, vcek_chain_pem, vcek_chain_pem_len,
     var i = 0;
     while (i < n) {
         var c = x509_cert_alloc_into(arena);
-        if (c == 0) { return 0; }
+        if (c == 0) { return _sigil_log_error("snp_report_verify_full", "out of memory", 0); }
         var ptr = load64(&chain + i * 16);
         var len = load64(&chain + i * 16 + 8);
-        if (x509_parse_into(ptr, len, c, arena) != 1) { return 0; }
+        if (x509_parse_into(ptr, len, c, arena) != 1) {
+            return _snp_refuse("a certificate of the VCEK chain does not parse");
+        }
         store64(&parsed + i * 8, c);
         i = i + 1;
     }
 
     var root = x509_cert_alloc_into(arena);
-    if (root == 0) { return 0; }
-    if (x509_parse_into(ark_root_der, ark_root_der_len, root, arena) != 1) { return 0; }
+    if (root == 0) { return _sigil_log_error("snp_report_verify_full", "out of memory", 0); }
+    if (x509_parse_into(ark_root_der, ark_root_der_len, root, arena) != 1) {
+        return _snp_refuse("the root certificate does not parse");
+    }
 
     # Leaf at chain[0]; drop self-issued top (embedded ARK copy).
     var leaf = load64(&parsed + 0);
@@ -596,8 +614,9 @@ fn snp_report_verify_full_into(report, vcek_chain_pem, vcek_chain_pem_len,
         i = i - 1;
     }
 
-    if (x509_verify_chain(leaf, &inters, inters_n, root, now_unix) != 1) {
-        return 0;
+    var why = 0;
+    if (_x509_chain_ok(leaf, &inters, inters_n, root, now_unix, &why) != 1) {
+        return _sigil_log_warn("snp_report_verify_full", "the VCEK chain does not verify", why);
     }
 
     # VCEK leaf must be P-384 — `snp_report_verify` needs a
@@ -605,14 +624,17 @@ fn snp_report_verify_full_into(report, vcek_chain_pem, vcek_chain_pem_len,
     # leaf would parse cleanly but would silently misalign
     # downstream (only the lower 64 bytes of the pubkey slot
     # hold data); reject explicitly.
-    if (x509_cert_curve(leaf) != X509_CURVE_P384) { return 0; }
-    if (x509_cert_pubkey_len(leaf) != 96) { return 0; }
+    if (x509_cert_curve(leaf) != X509_CURVE_P384) { return _snp_refuse("the VCEK is not a P-384 key"); }
+    if (x509_cert_pubkey_len(leaf) != 96) { return _snp_refuse("the VCEK is not a P-384 key"); }
 
     # The VCEK is one chip's key at one TCB, and its certificate names both: the report must
     # claim the same REPORTED_TCB and CHIP_ID (SWEEP-2, 3.14.1). Without this a VCEK AMD issued
     # for an old, vulnerable TCB signs a report claiming a current one.
-    if (snp_report_matches_vcek(report, load64(leaf + 0), load64(leaf + 8)) != 1) { return 0; }
+    if (snp_report_matches_vcek(report, load64(leaf + 0), load64(leaf + 8)) != 1) {
+        return _snp_refuse("the report's TCB or chip is not the one the VCEK is for");
+    }
 
     var vcek_pk = x509_cert_pubkey(leaf);
-    return snp_report_verify(report, vcek_pk);
+    if (_snp_report_sig_ok(report, vcek_pk, &why) == 1) { return 1; }
+    return _snp_refuse(why);
 }

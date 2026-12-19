@@ -24,6 +24,8 @@
 # (3.14.1, AUTH-7).
 # ================================================================
 
+include "src/log.cyr"
+
 # A "dv" is a 16-byte {ptr, len} DER-value handle. `dv_new` boxes a byte
 # span; `dv_ptr` / `dv_len` read its pointer and length back out. Returns 0
 # if the 16-byte handle cannot be allocated.
@@ -800,6 +802,22 @@ const AC_VERR_SIGNATURE = 10;   # signature verify failed
 const AC_VERR_TRUST = 11;   # signer cert not trusted (or, chain mode, unfit for code signing)
 const AC_VERR_EXPIRED = 12;   # signer cert outside its validity window
 
+# Internal: the text of AC_VERR_* reason `e`, for the log (3.14.9).
+fn _ac_verr_str(e): i64 {
+    if (e == AC_VERR_NO_SIG) { return "the image is not signed"; }
+    if (e == AC_VERR_CERTTAB) { return "the certificate table is out of bounds or unaligned"; }
+    if (e == AC_VERR_WINCERT) { return "the WIN_CERTIFICATE header is malformed"; }
+    if (e == AC_VERR_PKCS7) { return "the PKCS#7 signature is malformed"; }
+    if (e == AC_VERR_CONTENT) { return "the signed content is malformed"; }
+    if (e == AC_VERR_IMAGE_HASH) { return "the image hash is not the signed one"; }
+    if (e == AC_VERR_SIGNER) { return "no usable certificate for the signer"; }
+    if (e == AC_VERR_ATTRS) { return "the signed attributes are malformed or do not match"; }
+    if (e == AC_VERR_SIGNATURE) { return "the signature does not verify"; }
+    if (e == AC_VERR_TRUST) { return "the signer's certificate is not trusted"; }
+    if (e == AC_VERR_EXPIRED) { return "the signer's certificate has expired or is not valid yet"; }
+    return "the PE headers are malformed";
+}
+
 # Parsed-PKCS#7 descriptor layout. All offsets are relative to the start of
 # the PKCS#7 blob. Note the deliberate asymmetry, which exists so the
 # issuerAndSerialNumber match can compare like with like against x509.cyr's
@@ -1384,8 +1402,8 @@ fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
 # `trust_len` is the trust anchor; `mode` is 0 for anchor-equality (the signer
 # cert must BE the anchor) or 1 for chain verification (the signer cert must
 # chain to the anchor as root). Returns 1 / 0 and always writes an AC_VERR_*
-# (AC_VOK on success).
-fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out_reason): i64 {
+# (AC_VOK on success); for AC_VERR_TRUST in chain mode, *detail says why in words (for the log).
+fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out_reason, detail): i64 {
     store64(out_reason, AC_VERR_PE);
     if (pe_len < 0x40) { return 0; }
     if (trust_len < 1) { store64(out_reason, AC_VERR_TRUST); return 0; }
@@ -1445,11 +1463,12 @@ fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out
         if (x509_parse_into(trust_der, trust_len, root, arena) != 1) {
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
-        if (x509_verify_chain(c, 0, 0, root, now_unix) != 1) {
+        if (_x509_chain_ok(c, 0, 0, root, now_unix, detail) != 1) {
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
         # The chain is sound; the leaf must also be FOR code signing (AUTH-4).
         if (_ac_leaf_fit_for_code(p7 + cert_off, cert_len, x509_cert_key_usage(c)) != 1) {
+            _sigil_why(detail, "its certificate is not for code signing");
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
     }
@@ -1472,18 +1491,21 @@ fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out
 # Shared verify core: builds this call's arena on its own stack, runs
 # `_ac_pe_verify_in` over it, and releases it — the single exit path, so the
 # release runs whatever the verdict. Every buffer the verify touches is in
-# this frame or the inner one; nothing is shared between calls or threads.
+# this frame or the inner one; nothing is shared between calls or threads. Every
+# authenticode_pe_verify* ends here, so this is where a refusal is logged (3.14.9): one event.
 fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reason): i64 {
     var ahdr[_AC_ARENA_HDR_BYTES];
     var abuf[8208];                               # AC_ARENA_BYTES + 16 for alignment
     var a = _ac_arena_on(&ahdr, &abuf, AC_ARENA_BYTES + 16);
     var r = 0;
+    var detail = 0;
     if (a == 0) {
         store64(out_reason, AC_VERR_SIGNER);
     } else {
-        r = _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, a, out_reason);
+        r = _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, a, out_reason, &detail);
         arena_free(a);
     }
+    if (r != 1) { _sigil_log_warn("authenticode_pe_verify", _ac_verr_str(load64(out_reason)), detail); }
     return r;
 }
 
