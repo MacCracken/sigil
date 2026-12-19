@@ -1,0 +1,198 @@
+# tests/logcap.cyr — sigil's log, captured for the runtime_log tests (3.14.9).
+#
+# A test writes its refusals once, in one function, and runs it three times:
+#   logcap_off_begin(file) ... logcap_off_end()   nothing called: every byte of stderr goes to `file`,
+#                                                 which must stay empty (Linux, macOS; on the targets
+#                                                 with no dup2 the events are counted instead)
+#   logcap_on()                                   the log enabled: each lc() wants one event
+#   logcap_disabled()                             disabled again: each lc() wants none
+# lc() checks the function's answer every time, so the three runs also show that the log changes none.
+#
+# Every captured message is kept, for lc_never(): no line may hold a planted secret, raw or in hex.
+# Include after src/log.cyr's users and lib/assert.cyr.
+
+include "lib/sakshi.cyr"
+
+const LC_OFF = 0;
+const LC_ON = 1;
+const LC_DISABLED = 2;
+var _lc_mode = 0;
+var _lc_n = 0;                 # events since the last lc()
+var _lc_level = 0;             # the first one's level, text and length
+var _lc_text[64];              # 512 bytes
+var _lc_len = 0;
+var _lc_all = 0;               # every message ever captured, NUL after each
+var _lc_all_n = 0;
+const _LC_ALL_MAX = 1048576;
+var _lc_total = 0;
+var _lc_saved_fd = 0 - 1;
+var _lc_file = 0;
+
+fn _lc_hook(ts, level, category, msg, msg_len, sixth): i64 {
+    if (_lc_n == 0) {
+        _lc_level = level;
+        _lc_len = msg_len;
+        var k = msg_len;
+        if (k > 511) { k = 511; }
+        memcpy(&_lc_text, msg, k);
+        store8(&_lc_text + k, 0);
+    }
+    _lc_n = _lc_n + 1;
+    _lc_total = _lc_total + 1;
+    if (_lc_all_n + msg_len + 1 <= _LC_ALL_MAX) {
+        memcpy(_lc_all + _lc_all_n, msg, msg_len);
+        store8(_lc_all + _lc_all_n + msg_len, 0);
+        _lc_all_n = _lc_all_n + msg_len + 1;
+    }
+    return 0;
+}
+
+fn _lc_hook_on(): i64 {
+    if (_lc_all == 0) { _lc_all = fl_alloc(_LC_ALL_MAX); }
+    sakshi_set_emit_hook(&_lc_hook);
+    _lc_n = 0;
+    return 0;
+}
+
+# fd `from` onto `to`, or -1 where there is no dup2 (Windows; agnos, which has no such call at all).
+fn _lc_dup2(from, to): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_dup2(from, to);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    return sys_dup2(from, to);
+    #endif
+    return 0 - 1;
+}
+
+# Run 1: stderr goes to the file at `path` until logcap_off_end. sakshi keeps its own default, stderr.
+fn logcap_off_begin(path): i64 {
+    _lc_mode = LC_OFF;
+    _lc_file = path;
+    #ifdef CYRIUS_TARGET_LINUX
+    _lc_saved_fd = sys_dup(2);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    _lc_saved_fd = sys_dup(2);
+    #endif
+    if (_lc_saved_fd < 0) { return _lc_hook_on(); }
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 384);
+    _lc_dup2(fd, 2);
+    file_close(fd);
+    return 0;
+}
+
+# Ends run 1. Returns the number of bytes written to stderr meanwhile (or of events, where fd 2
+# could not be moved), and shows them on stdout: a failed assertion of the run is among them.
+fn logcap_off_end(): i64 {
+    if (_lc_saved_fd < 0) { return _lc_total; }
+    _lc_dup2(_lc_saved_fd, 2);
+    sys_close(_lc_saved_fd);
+    _lc_saved_fd = 0 - 1;
+    var fd = file_open(_lc_file, O_RDONLY, 0);
+    var size = xlseek(fd, 0, 2);
+    file_close(fd);
+    if (size > 0) {
+        var n = 0;
+        var t = file_read_whole(_lc_file, &n);
+        sys_write(1, t, n);
+    }
+    return size;
+}
+
+fn logcap_on(): i64 {
+    _lc_hook_on();
+    sigil_observability_enable();
+    _lc_mode = LC_ON;
+    return 0;
+}
+
+fn logcap_disabled(): i64 {
+    sigil_observability_disable();
+    _lc_n = 0;
+    _lc_mode = LC_DISABLED;
+    return 0;
+}
+
+# One refusal (`level` SK_WARN or SK_ERROR) or one quiet answer (`level` -1): `ans` must be `want`
+# in every run, and with the log on there is exactly one event, at `level`, whose text is `text`;
+# otherwise none.
+fn lc(ans, want, level, text, what): i64 {
+    var n = _lc_n;
+    _lc_n = 0;
+    assert_eq(ans, want, what);
+    var wn = 0;
+    if (_lc_mode == LC_ON) { if (level >= 0) { wn = 1; } }
+    if (n != wn) {
+        assert_eq(n, wn, "  ...events logged");
+        if (n > 0) { println("  first event:"); println(&_lc_text); }
+        return 0;
+    }
+    if (n == 0) { return 0; }
+    assert_eq(_lc_level, level, "  ...at its level");
+    assert_streq(&_lc_text, text, "  ...with its reason");
+    if (streq(&_lc_text, text) == 0) { println("  logged:"); println(&_lc_text); }
+    return 0;
+}
+
+# lc for an answer that logs nothing in any run.
+fn lc_quiet(ans, want, what): i64 { return lc(ans, want, 0 - 1, 0, what); }
+
+# 1 if the `n` bytes at `pat` occur in any message captured so far, else 0.
+fn _lc_holds(pat, n): i64 {
+    var i = 0;
+    while (i + n <= _lc_all_n) {
+        if (load8(_lc_all + i) == load8(pat)) {
+            if (memeq(_lc_all + i, pat, n) == 1) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# No captured message holds any 6 consecutive bytes of the `n`-byte secret at `p`, nor their 12 hex
+# digits in either case. `p` must not be all one byte.
+fn lc_never(p, n, what): i64 {
+    var hit = 0;
+    var i = 0;
+    while (i + 6 <= n) {
+        if (_lc_holds(p + i, 6) == 1) { hit = 1; }
+        var lo[16];
+        var up[16];
+        var j = 0;
+        while (j < 6) {
+            var b = load8(p + i + j) & 0xFF;
+            store8(&lo + j * 2, load8("0123456789abcdef" + (b >> 4)));
+            store8(&lo + j * 2 + 1, load8("0123456789abcdef" + (b & 15)));
+            store8(&up + j * 2, load8("0123456789ABCDEF" + (b >> 4)));
+            store8(&up + j * 2 + 1, load8("0123456789ABCDEF" + (b & 15)));
+            j = j + 1;
+        }
+        if (_lc_holds(&lo, 12) == 1) { hit = 1; }
+        if (_lc_holds(&up, 12) == 1) { hit = 1; }
+        i = i + 1;
+    }
+    assert_eq(hit, 0, what);
+    return 0;
+}
+
+# "<a><b>" as a fresh C string: an expected message that names a path.
+fn lc_cat(a, b): i64 {
+    var al = strlen(a);
+    var bl = strlen(b);
+    var p = alloc(al + bl + 1);
+    memcpy(p, a, al);
+    memcpy(p + al, b, bl);
+    store8(p + al + bl, 0);
+    return p;
+}
+
+# The message that begins `head` and names `path` last, as src/log.cyr bounds it: 220 bytes, a path
+# with no room for all of it keeping its end behind "...". Test paths are ASCII and their length is
+# the host's $TMPDIR's, so a row says what it wants through this.
+fn lc_msg(head, path): i64 {
+    var room = 220 - strlen(head);
+    var n = strlen(path);
+    if (n <= room) { return lc_cat(head, path); }
+    return lc_cat(lc_cat(head, "..."), path + n - (room - 3));
+}

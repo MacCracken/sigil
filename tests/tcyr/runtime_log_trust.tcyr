@@ -1,0 +1,535 @@
+#define SIGIL_TEST_HOOKS
+# runtime_log_trust.tcyr — sigil's runtime log (3.14.9, src/log.cyr, ADR 0012), part 2: the trust
+# engine, trust files, file integrity, and the tools sigil runs. Part 1, runtime_log.tcyr, has the
+# module, the certificate-side verifiers and the source census.
+#
+# The same three runs (tests/logcap.cyr): nothing called writes no byte to stderr; with the log on
+# each refusal is one event with its reason, WARN for a refusal and ERROR for a failure of the
+# machine; off again, none; and every answer is the same in all three.
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+include "tests/logcap.cyr"
+
+fn put(name, s): i64 {
+    var p = scratch_path(name);
+    file_write_all(p, s, strlen(s));
+    return p;
+}
+fn argv3(a, b, c): i64 {
+    var v = vec_new();
+    vec_push(v, a);
+    if (b != 0) { vec_push(v, b); }
+    if (c != 0) { vec_push(v, c); }
+    return v;
+}
+
+# ---------------------------------------------------------------- keys
+var g_skr = 0; var g_kidr = 0; var g_hexr = 0;
+var g_ski = 0; var g_kidi = 0; var g_hexi = 0;
+var g_skp = 0; var g_kidp = 0; var g_hexp = 0;
+
+fn mkkv(kid, hex, role, issuer): i64 {
+    var kv = key_version_new(kid, hex);
+    kv_set_role(kv, role);
+    kv_set_issued_by(kv, issuer);
+    kv_set_valid_from(kv, clock_epoch_secs() - 100);
+    return kv;
+}
+fn kr_of(a, b, c): i64 {
+    var kr = keyring_new(0);
+    if (a != 0) { keyring_add_key(kr, a); }
+    if (b != 0) { keyring_add_key(kr, b); }
+    if (c != 0) { keyring_add_key(kr, c); }
+    return kr;
+}
+# P <- I <- R, every link signed.
+fn good_ring(): i64 {
+    var i = mkkv(g_kidi, g_hexi, KEY_ROLE_INTERMEDIATE, g_kidr);
+    var p = mkkv(g_kidp, g_hexp, KEY_ROLE_PUBLISHER, g_kidi);
+    keyring_sign_issuance(g_skr, i);
+    keyring_sign_issuance(g_ski, p);
+    return kr_of(mkkv(g_kidr, g_hexr, KEY_ROLE_ROOT, 0), i, p);
+}
+
+fn run_keyring(): i64 {
+    test_group("keyring_validate_chain");
+    lc_quiet(keyring_validate_chain(good_ring(), g_kidp), 1, "a chain that verifies");
+    lc(keyring_validate_chain(good_ring(), "nobody"), 0, SK_WARN,
+      "keyring_validate_chain: the keyring has no currently valid version of the key: nobody", "an unknown key");
+    lc(keyring_validate_chain(good_ring(), 0), 0, SK_WARN,
+      "keyring_validate_chain: no key ID was given", "no key");
+    var lone = mkkv(g_kidp, g_hexp, KEY_ROLE_PUBLISHER, 0);
+    lc(keyring_validate_chain(kr_of(lone, 0, 0), g_kidp), 0, SK_WARN,
+      lc_msg("keyring_validate_chain: the chain ends at a key that is not a Root: ", g_kidp), "a lone publisher");
+    var self = mkkv(g_kidi, g_hexi, KEY_ROLE_INTERMEDIATE, g_kidi);
+    keyring_sign_issuance(g_ski, self);
+    lc(keyring_validate_chain(kr_of(self, 0, 0), g_kidi), 0, SK_WARN,
+      lc_msg("keyring_validate_chain: a key that is not a Root issued itself: ", g_kidi), "a self-issued one");
+    lc(keyring_validate_chain(kr_of(mkkv(g_kidr, g_hexr, KEY_ROLE_ROOT, "elsewhere"), 0, 0), g_kidr), 0, SK_WARN,
+      lc_msg("keyring_validate_chain: the chain ends at a Root that names another issuer: ", g_kidr), "a Root issued elsewhere");
+    var unsigned = mkkv(g_kidp, g_hexp, KEY_ROLE_PUBLISHER, g_kidr);
+    lc(keyring_validate_chain(kr_of(mkkv(g_kidr, g_hexr, KEY_ROLE_ROOT, 0), unsigned, 0), g_kidp), 0, SK_WARN,
+      lc_msg("keyring_validate_chain: no valid issuer signed a key in the chain: ", g_kidp), "an unsigned link");
+    var ca = mkkv(g_kidi, g_hexi, KEY_ROLE_INTERMEDIATE, g_kidp);
+    var cb = mkkv(g_kidp, g_hexp, KEY_ROLE_INTERMEDIATE, g_kidi);
+    keyring_sign_issuance(g_skp, ca);
+    keyring_sign_issuance(g_ski, cb);
+    lc(keyring_validate_chain(kr_of(ca, cb, 0), g_kidi), 0, SK_WARN,
+      lc_msg("keyring_validate_chain: the issuance chain is a cycle: ", g_kidi), "two keys that issued each other");
+    # k0 <- k1 <- ... <- k10, all with one key pair: an eleventh key is past the bound of ten.
+    var long = keyring_new(0);
+    var j = 0;
+    while (j < 11) {
+        var kv = mkkv(g_ids + j * 8, g_hexi, KEY_ROLE_INTERMEDIATE, g_ids + (j + 1) * 8);
+        keyring_sign_issuance(g_ski, kv);
+        keyring_add_key(long, kv);
+        j = j + 1;
+    }
+    keyring_add_key(long, mkkv(g_ids + 88, g_hexi, KEY_ROLE_ROOT, 0));
+    lc(keyring_validate_chain(long, g_ids), 0, SK_WARN,
+      "keyring_validate_chain: the issuance chain is too long: k0", "eleven links");
+    return 0;
+}
+var g_ids = 0;
+
+# ---------------------------------------------------------------- the verifier
+var g_fa = 0; var g_fb = 0; var g_fc = 0; var g_fd = 0; var g_gone = 0;
+
+fn passed(vr): i64 {
+    var p = vresult_passed(vr);
+    verify_result_free(vr);
+    return p;
+}
+fn strict(): i64 { return trust_policy_new(); }
+fn chain_policy(): i64 {
+    var p = trust_policy_new();
+    policy_set_require_issuer_chain(p, 1);
+    return p;
+}
+# A verifier over the good ring with `g_fa` and `g_fb` signed by P.
+fn signed_sv(policy): i64 {
+    var sv = sigil_verifier_new(good_ring(), policy);
+    sv_sign_artifact(sv, g_fa, g_skp, g_kidp, ARTIFACT_CONFIG);
+    sv_sign_artifact(sv, g_fb, g_skp, g_kidp, ARTIFACT_CONFIG);
+    return sv;
+}
+fn comps(a, b): i64 {
+    var v = vec_new();
+    vec_push(v, a);
+    if (b != 0) { vec_push(v, b); }
+    return v;
+}
+fn boot_bad(sv, v): i64 {
+    var r = sv_verify_boot_chain(sv, v);
+    return vec_len(ireport_mismatches(r)) + vec_len(ireport_errors(r));
+}
+
+fn run_verifier(): i64 {
+    test_group("sv_verify_artifact");
+    var sv = signed_sv(strict());
+    lc_quiet(passed(sv_verify_artifact(sv, g_fa, ARTIFACT_CONFIG)), 1, "a signed artifact");
+    lc(passed(sv_verify_artifact(sv, g_gone, ARTIFACT_CONFIG)), 0, SK_WARN,
+      lc_msg("sv_verify_artifact: refused: the file cannot be read: ", g_gone), "a missing file");
+    # What each entry point says of a file nobody registered, after its own name.
+    var none = lc_cat(": refused: trust_store (Not in trust store), signature (Not in trust store), ",
+      "policy (Below minimum trust level): ");
+    lc(passed(sv_verify_artifact(sv, g_fc, ARTIFACT_CONFIG)), 0, SK_WARN, lc_msg(lc_cat("sv_verify_artifact", none), g_fc),
+      "a file nobody registered: every failed check, one event");
+    # A signature by a key the keyring does not hold.
+    var other = sigil_verifier_new(kr_of(mkkv(g_kidr, g_hexr, KEY_ROLE_ROOT, 0), 0, 0), strict());
+    sv_sign_artifact(other, g_fa, g_skp, g_kidp, ARTIFACT_CONFIG);
+    lc(passed(sv_verify_artifact(other, g_fa, ARTIFACT_CONFIG)), 0, SK_WARN, lc_msg(
+        "sv_verify_artifact: refused: signature (Signer key not in keyring), policy (Below minimum trust level): ", g_fa),
+      "a signer that is not in the keyring");
+    var pol = chain_policy();
+    var broken = mkkv(g_kidp, g_hexp, KEY_ROLE_PUBLISHER, g_kidr);
+    var csv = sigil_verifier_new(kr_of(broken, 0, 0), pol);
+    sv_sign_artifact(csv, g_fa, g_skp, g_kidp, ARTIFACT_CONFIG);
+    lc(passed(sv_verify_artifact(csv, g_fa, ARTIFACT_CONFIG)), 0, SK_WARN, lc_msg(
+        "sv_verify_artifact: refused: issuer_chain (Signer's issuance chain does not verify), policy (Below minimum trust level): ",
+        g_fa), "an issuance chain that does not verify: the artifact's event, not the keyring's too");
+    var rep = sv_compliance_report(csv);
+    lc_quiet(creport_violation_count(rep), 1, "a compliance report finds the same and refuses nothing");
+    lc_quiet(passed(sv_verify_artifact(signed_sv(pol), g_fa, ARTIFACT_CONFIG)), 1, "  ...and one that verifies");
+    var rsv = signed_sv(strict());
+    sv_add_revocation(rsv, revocation_entry_new(g_kidp, 0, "lost", "test"));
+    _lc_n = 0;
+    lc(passed(sv_verify_artifact(rsv, g_fa, ARTIFACT_CONFIG)), 0, SK_WARN, lc_msg(
+        "sv_verify_artifact: refused: revocation (Signer key revoked), policy (Below minimum trust level): ", g_fa),
+      "a revoked signer");
+    var perm = strict();
+    policy_set_enforcement(perm, ENFORCE_PERMISSIVE);
+    lc(passed(sv_verify_artifact(signed_sv(perm), g_fc, ARTIFACT_CONFIG)), 1, SK_WARN, lc_msg(lc_cat(
+          "sv_verify_artifact: let through by the policy's enforcement mode: trust_store (Not in trust store), ",
+          "signature (Not in trust store), policy (Below minimum (permissive)): "), g_fc), "a permissive policy says what it let through");
+    var loose = strict();
+    policy_set_allow_unsigned(loose, 1);
+    policy_set_min_trust(loose, TRUST_UNVERIFIED);
+    lc_quiet(passed(sv_verify_artifact(signed_sv(loose), g_fc, ARTIFACT_CONFIG)), 1,
+      "an unsigned file a policy allows is not refused");
+
+    test_group("the other entry points: one event each");
+    var s = verify_scratch_new();
+    lc(vresult_passed(sv_verify_artifact_into(sv, g_fc, ARTIFACT_CONFIG, s)), 0, SK_WARN,
+      lc_msg(lc_cat("sv_verify_artifact", none), g_fc), "sv_verify_artifact_into");
+    lc(vresult_passed(sv_verify_agent_into(sv, g_fc, s)), 0, SK_WARN, lc_msg(lc_cat("sv_verify_agent: refused: ",
+          "trust_store (Not in trust store), signature (Not in trust store), policy (Below minimum trust level), unsigned_agent: "),
+        g_fc), "sv_verify_agent_into names every failed check, the last without room for its detail");
+    lc(vresult_passed(sv_verify_package_into(sv, g_fa, "00", s)), 0, SK_WARN,
+      lc_msg("sv_verify_package: refused: expected_hash (Hash mismatch): ", g_fa), "sv_verify_package_into, another hash");
+    lc(passed(sv_verify_agent(sv, g_gone)), 0, SK_WARN, lc_msg("sv_verify_agent: refused: the file cannot be read: ",
+        g_gone), "sv_verify_agent of a missing file: that is the reason, not the agent check after it");
+    lc(passed(sv_verify_package(sv, g_gone, "00")), 0, SK_WARN, lc_msg(
+        "sv_verify_package: refused: the file cannot be read: ", g_gone), "  ...nor the package's hash check");
+    lc(passed(sv_verify_package(sv, g_fa, "00")), 0, SK_WARN,
+      lc_msg("sv_verify_package: refused: expected_hash (Hash mismatch): ", g_fa), "sv_verify_package");
+    verify_result_free(s + _VSC_VR);
+    var fd = file_open(g_fc, O_RDONLY, 0);
+    lc(passed(sv_verify_fd(sv, fd, g_fc, ARTIFACT_CONFIG)), 0, SK_WARN, lc_msg(lc_cat("sv_verify_fd", none), g_fc), "sv_verify_fd");
+    file_close(fd);
+    _sv_test_scratch_refuse = 1;
+    lc(passed(sv_verify_artifact(sv, g_fa, ARTIFACT_CONFIG)), 0, SK_ERROR,
+      lc_msg("sv_verify_artifact: refused: out of memory: ", g_fa), "no memory is the machine's failure");
+
+    test_group("sv_verify_batch: one event per refused artifact, in order, parallel and serial");
+    var n = 6;
+    while (n >= 3) {
+        var recs = alloc(n * 16);
+        var i = 0;
+        while (i < n) {
+            store64(recs + i * 16, g_fa);
+            store64(recs + i * 16 + 8, ARTIFACT_CONFIG);
+            i = i + 1;
+        }
+        store64(recs + 16, g_fc);
+        store64(recs + (n - 1) * 16, g_gone);
+        _lc_n = 0;
+        var mark = _lc_all_n;
+        var res = sv_verify_batch(sv, recs, n);
+        var bad = 0;
+        i = 0;
+        while (i < n) { if (vresult_passed(vec_get(res, i)) != 1) { bad = bad + 1; } i = i + 1; }
+        sv_verify_batch_free(res);
+        assert_eq(bad, 2, "two of the batch are refused");
+        var want = 0;
+        if (_lc_mode == LC_ON) { want = 2; }
+        assert_eq(_lc_n, want, "  ...two events with the log on, none with it off");
+        if (want == 2) {
+            var t1 = _lc_all + mark;
+            assert_streq(t1, lc_msg(lc_cat("sv_verify_artifact", none), g_fc), "  ...the second artifact's first");
+            assert_streq(t1 + strlen(t1) + 1, lc_msg("sv_verify_artifact: refused: the file cannot be read: ", g_gone),
+              "  ...the last one's last");
+        }
+        _lc_n = 0;
+        n = n - 3;
+    }
+
+    test_group("sv_verify_boot_chain: one event per component that is not verified");
+    var bsv = signed_sv(strict());
+    lc_quiet(boot_bad(bsv, comps(g_fa, g_fb)), 0, "two verified components");
+    lc(boot_bad(bsv, comps(g_fa, g_fc)), 1, SK_WARN,
+      lc_msg("sv_verify_boot_chain: refused: not in the trust store: ", g_fc), "one nobody registered");
+    lc(boot_bad(bsv, comps(g_gone, 0)), 1, SK_WARN,
+      lc_msg("sv_verify_boot_chain: refused: the file cannot be read: ", g_gone), "one that is gone");
+    sv_sign_artifact(bsv, g_fd, g_skp, g_kidp, ARTIFACT_CONFIG);
+    put("d.bin", "component d, changed");
+    lc(boot_bad(bsv, comps(g_fd, 0)), 1, SK_WARN, lc_msg(
+        "sv_verify_boot_chain: refused: the content is not a trusted version of this path: ", g_fd), "a changed one");
+    put("d.bin", "component d");
+    var lax = strict();
+    policy_set_enforcement(lax, ENFORCE_PERMISSIVE);
+    var lsv = sigil_verifier_new(kr_of(mkkv(g_kidr, g_hexr, KEY_ROLE_ROOT, 0), 0, 0), lax);
+    sv_sign_artifact(lsv, g_fa, g_skp, g_kidp, ARTIFACT_CONFIG);
+    lc(boot_bad(lsv, comps(g_fa, 0)), 1, SK_WARN, lc_msg(
+        "sv_verify_boot_chain: refused: signature (Signer key not in keyring), policy (Below minimum (permissive)): ", g_fa),
+      "a failed check under a permissive policy still refuses a boot component");
+    sv_add_revocation(bsv, revocation_entry_new(g_kidp, 0, "lost", "test"));
+    lc(boot_bad(bsv, comps(g_fa, 0)), 1, SK_WARN, lc_msg(
+        "sv_verify_boot_chain: refused: revocation (Signer key revoked), policy (Below minimum trust level): ", g_fa),
+      "a revoked signer");
+    _sv_test_scratch_refuse = 1;
+    lc(boot_bad(bsv, comps(g_fa, 0)), 1, SK_ERROR,
+      lc_msg("sv_verify_boot_chain: refused: out of memory: ", g_fa), "no memory");
+    return 0;
+}
+
+# ---------------------------------------------------------------- trust files
+fn run_files(): i64 {
+    test_group("sv_load_trust_store");
+    var sv = signed_sv(strict());
+    var st = scratch_path("store.json");
+    xunlink(st);
+    assert_eq(sv_save_trust_store(sv, st), SIGIL_ERR_NONE, "a saved store");
+    var dst = sigil_verifier_new(good_ring(), strict());
+    lc_quiet(sv_load_trust_store(dst, st), 2, "it loads whole");
+    lc(sv_load_trust_store(dst, g_gone), 0, SK_WARN, lc_msg(
+        "sv_load_trust_store: refused: it cannot be opened, or is not a regular file: ", g_gone), "a missing store");
+    var part = put("partial.json", "[{\"hash\":\"aa\",\"path\":\"/x\",\"type\":2,\"trust\":1},{\"hash\":\"bb\"},{\"hash\":\"cc\",\"path\":\"/y\"");
+    lc(sv_load_trust_store(dst, part), 1, SK_WARN, lc_msg(
+        "sv_load_trust_store: malformed or incomplete records skipped: 2: ", part), "a store with two bad records");
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    sys_chmod(st, 438);
+    lc(sv_load_trust_store(dst, st), 0, SK_WARN, lc_msg(
+        "sv_load_trust_store: refused: its group or others can write it: ", st), "a world-writable store");
+    sys_chmod(st, 420);
+    lc(sv_load_trust_store(dst, scratch_dir()), 0, SK_WARN, lc_msg(
+        "sv_load_trust_store: refused: it is not a regular file: ", scratch_dir()), "a directory");
+    #endif
+    #endif
+
+    test_group("rl_load, crl_load");
+    var l1 = "{\"key_id\":\"k1\",\"reason\":\"lost\",\"revoked_at\":1,\"revoked_by\":\"t\"}\n";
+    var good = put("good.rl", l1);
+    lc_quiet(rl_len(rl_load(good)), 1, "a revocation list");
+    lc(rl_load(g_gone), 0, SK_WARN, lc_msg(
+        "rl_load: refused: it cannot be opened, or is not a regular file: ", g_gone), "a missing one");
+    var torn = put("torn.rl", lc_cat(l1, "{\"key_id\":\"k2\n"));
+    var bad = 9;
+    lc(rl_len(rl_load_ex(torn, &bad)), 1, SK_WARN, lc_msg(
+        "rl_load: malformed or incomplete records skipped: 1: ", torn), "a torn last line: a revocation is missing");
+    assert_eq(bad, 1, "  ...the count the caller gets is as before");
+    var hdr = "{\"version\":1,\"issuer\":\"ca\",\"issued_at\":1,\"next_update\":0}\n";
+    var gcrl = put("good.crl", lc_cat(hdr, l1));
+    lc_quiet(crl_load(gcrl) != 0, 1, "a CRL");
+    var ncrl = put("nohdr.crl", "{\"issuer\":7}\n");
+    lc(crl_load(ncrl), 0, SK_WARN, lc_msg(
+        "crl_load: refused: its header line is missing or malformed: ", ncrl), "a CRL with a bad header");
+    var tcrl = put("torn.crl", lc_cat(hdr, "{\"key_id\":\n"));
+    lc(crl_load_ex(tcrl, &bad) != 0, 1, SK_WARN, lc_msg(
+        "crl_load: malformed or incomplete records skipped: 1: ", tcrl), "one with a torn entry");
+    lc(crl_load(g_gone), 0, SK_WARN, lc_msg(
+        "crl_load: refused: it cannot be opened, or is not a regular file: ", g_gone), "a missing one");
+
+    test_group("iv_verify_file, iv_verify_all");
+    var v = integrity_verifier_new(integrity_policy_new());
+    iv_add_baseline(v, g_fa);
+    iv_add_baseline(v, g_fb);
+    lc_quiet(iv_verify_file(v, g_fa), MSTATUS_VERIFIED, "a file as measured");
+    lc_quiet(iv_verify_file(v, g_fc), MSTATUS_ERROR, "a file with no baseline is not refused");
+    lc_quiet(ireport_is_clean(iv_verify_all(v)), 1, "all as measured");
+    ipolicy_add(iv_policy(v), g_fc, "00");
+    lc(iv_verify_file(v, g_fc), MSTATUS_MISMATCH, SK_WARN, lc_msg(
+        "iv_verify_file: the content does not match the baseline hash: ", g_fc), "another content");
+    lc(ireport_verified(iv_verify_all(v)), 2, SK_WARN, lc_msg(
+        "iv_verify_all: the content does not match the baseline hash: ", g_fc), "  ...in the whole run, once");
+    ipolicy_remove(iv_policy(v), g_fc);
+    ipolicy_add(iv_policy(v), g_gone, "00");
+    lc(iv_verify_file(v, g_gone), MSTATUS_FILE_NOT_FOUND, SK_WARN, lc_msg(
+        "iv_verify_file: the measured file is missing or cannot be read: ", g_gone), "a measured file that is gone");
+    lc(vec_len(ireport_errors(iv_verify_all(v))), 1, SK_WARN, lc_msg(
+        "iv_verify_all: the measured file is missing or cannot be read: ", g_gone), "  ...in the whole run");
+    return 0;
+}
+
+# ---------------------------------------------------------------- tools
+fn rerr(t, v): i64 { return is_err_result(t); }
+# A 64-byte LUKS key, planted: it goes to the child's stdin and never to the log.
+var g_key = 0;
+
+fn run_tools(): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    test_group("no subprocess on Windows: the machine's failure");
+    var wt, wv = agnosys_run_checked(argv3("/bin/true", 0, 0), "probe failed");
+    lc(is_err_result(wt), 1, SK_ERROR,
+      "probe failed: could not be started: no subprocess on this system: /bin/true", "agnosys_run_checked");
+    lc_quiet(dmverity_supported(), 0, "a capability probe logs nothing");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var buf[64];
+    test_group("agnosys_run_*: one event, its level by what failed");
+    var t0, v0 = agnosys_run_checked(argv3("/bin/sh", "-c", "exit 0"), "the tool failed");
+    lc_quiet(rerr(t0, v0), 0, "a tool that exits 0");
+    var t1, v1 = agnosys_run_checked(argv3("/bin/sh", "-c", "exit 3"), "the tool failed");
+    lc(rerr(t1, v1), 1, SK_WARN, "the tool failed: exit status 3: /bin/sh", "one that exits 3");
+    var t2, v2 = agnosys_run_checked(argv3("/no/such/tool", "--key=abc", 0), "the tool failed");
+    lc(rerr(t2, v2), 1, SK_ERROR, "the tool failed: could not be started: /no/such/tool",
+      "one that is not there: argv[0] alone is named");
+    var t3, v3 = agnosys_run_checked_timeout(argv3("/bin/sh", "-c", "sleep 5"), 60, "the tool failed");
+    lc(rerr(t3, v3), 1, SK_ERROR, "the tool failed: not finished in time: /bin/sh", "one that hangs");
+    var t4, v4 = agnosys_run_checked(argv3("/bin/sh", "-c", "kill -9 $$"), "the tool failed");
+    lc(rerr(t4, v4), 1, SK_ERROR, "the tool failed: ended by a signal: /bin/sh", "one that is killed");
+    var t5, v5 = agnosys_run_capture(argv3("/bin/sh", "-c", "echo 0123456789"), &buf, 4, "the capture failed");
+    lc(rerr(t5, v5), 1, SK_WARN, "the capture failed: output larger than its buffer: /bin/sh", "too much output");
+    var t6, v6 = agnosys_run_capture_timeout(argv3("/bin/sh", "-c", "sleep 5"), &buf, 60, 60, "the capture failed");
+    lc(rerr(t6, v6), 1, SK_ERROR, "the capture failed: not finished in time: /bin/sh", "a capture that hangs");
+    var t7, v7 = agnosys_run_checked(vec_new(), "the tool failed");
+    lc(rerr(t7, v7), 1, SK_WARN, "the tool failed: refused before it ran", "no argv");
+    lc(agnosys_capture_n(argv3("/bin/sh", "-c", "exit 1"), &buf, 60, 0), 0 - 1, SK_WARN,
+      "capture failed: exit status 1: /bin/sh", "agnosys_capture_n");
+    var t8, v8 = agnosys_run_checked_stdin(argv3("/bin/sh", "-c", "exit 2"), g_key, 64, 0, "the tool failed");
+    lc(rerr(t8, v8), 1, SK_WARN, "the tool failed: exit status 2: /bin/sh", "agnosys_run_checked_stdin");
+    var t9, v9 = agnosys_run_checked_stdin(argv3("/bin/sh", 0, 0), g_key, 5000, 0, "the tool failed");
+    lc(rerr(t9, v9), 1, SK_WARN, "the tool failed: refused before it ran: /bin/sh", "  ...too much stdin");
+    # A vec header that claims 70,000 arguments: the runner's argv copy is refused before any is read.
+    var many: i64[3];
+    many[0] = load64(argv3("/bin/true", 0, 0));
+    many[1] = 70000;
+    many[2] = 70000;
+    var t10, v10 = agnosys_run_checked(&many, "the tool failed");
+    lc(rerr(t10, v10), 1, SK_ERROR, "the tool failed: out of memory: /bin/true", "no memory for its argv");
+
+    test_group("LUKS and dm-verity");
+    var c = luks_config_default("vol", "relative/path", "/mnt");
+    var l1t, l1 = luks_open(c, g_key, 64);
+    lc(rerr(l1t, l1), 1, SK_WARN, "luks_open: LUKS backing path must be an absolute path", "luks_open, a bad config");
+    var l2t, l2 = luks_format(c, g_key, 64);
+    lc(rerr(l2t, l2), 1, SK_WARN, "luks_format: LUKS backing path must be an absolute path", "luks_format too");
+    c = luks_config_default("vol", "/nonexistent-sigil-dir/x.img", "/mnt");
+    var l3t, l3 = luks_open(c, g_key, 0);
+    lc(rerr(l3t, l3), 1, SK_WARN, "luks_open: LUKS key cannot be empty", "no key");
+    var l4t, l4 = _luks_run_keyed(argv3("/bin/sh", "-c", "/bin/cat > /dev/null; exit 2"), g_key, 64);
+    lc(rerr(l4t, l4), 1, SK_WARN, "cryptsetup failed: exit status 2: /bin/sh", "cryptsetup says no");
+    var d1t, d1 = dmverity_verify(g_gone, g_fa, "00");
+    lc(rerr(d1t, d1), 1, SK_WARN, lc_msg("dmverity_verify: Data device not found: ", g_gone), "no data device");
+    var d2t, d2 = dmverity_verify(g_fa, g_fb, "xyz");
+    lc(rerr(d2t, d2), 1, SK_WARN, lc_msg("dmverity_verify: Invalid root hash: ", g_fa), "no root hash");
+    var d3t, d3 = _dmverity_run_verify(argv3("/bin/sh", "-c", "exit 1"), 0);
+    lc(rerr(d3t, d3) + d3, 0, SK_WARN, "veritysetup verify failed: exit status 1: /bin/sh",
+      "an image that does not match: Ok(0), one event");
+    var d4t, d4 = _dmverity_run_verify(argv3("/bin/sh", "-c", "sleep 5"), 60);
+    lc(rerr(d4t, d4) + d4, 0, SK_ERROR, "veritysetup verify failed: not finished in time: /bin/sh",
+      "one that could not be checked in time: Ok(0), and the log says which");
+    _lc_n = 0;
+    dmverity_supported();
+    lc_quiet(0, 0, "dmverity_supported: a probe logs nothing, whatever the host has");
+
+    test_group("TPM measured boot");
+    var tdir = lc_cat(scratch_path("tools"), "/");
+    var exp = vec_new();
+    vec_push(exp, tpm_pcr_value_new(7, TPM_SHA256, "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90"));
+    var m0t, m0 = _tpm_verify_measured_boot_in("/no/such/dir/", exp);
+    lc(rerr(m0t, m0), 1, SK_ERROR,
+      "tpm2 tool execution failed or timed out: could not be started: /no/such/dir/tpm2_pcrread", "no tpm2_pcrread");
+    var m1t, m1 = _tpm_verify_measured_boot_in(tdir, vec_new());
+    lc(rerr(m1t, m1), 1, SK_WARN, "tpm_verify_measured_boot: Baseline has no expected PCR values", "no baseline");
+    if (g_exec == 1) {
+        put("tools/out", "  sha256:\n    7 : 0xA1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90\n");
+        var m2t, m2 = _tpm_verify_measured_boot_in(tdir, exp);
+        lc_quiet(m2, 1, "PCR 7 as expected");
+        put("tools/out", "  sha256:\n    7 : 0xA1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F91\n");
+        var m3t, m3 = _tpm_verify_measured_boot_in(tdir, exp);
+        lc(m3, 0, SK_WARN, "tpm_verify_measured_boot: a PCR does not match the expected baseline", "another PCR 7: Ok(0)");
+        put("tools/out", "  sha256:\n");
+        var m4t, m4 = _tpm_verify_measured_boot_in(tdir, exp);
+        lc(rerr(m4t, m4), 1, SK_WARN, "tpm_read_pcr: PCR missing from tpm2_pcrread output", "a PCR the tool did not print, once");
+    } else {
+        assert_skip("the stand-in tpm2_pcrread: the scratch directory does not allow exec");
+    }
+
+    test_group("Secure Boot module report, IMA");
+    var s1t, s1 = secureboot_verify_module(g_gone);
+    lc(rerr(s1t, s1), 1, SK_WARN, lc_msg("secureboot_verify_module: module file not found: ", g_gone), "no module");
+    var gz = scratch_path("m.ko.gz");
+    file_write_all(gz, "\x1f\x8b\x08\x00gzip", 8);
+    var s2t, s2 = secureboot_verify_module(gz);
+    lc(rerr(s2t, s2), 1, SK_WARN, lc_msg(
+        "secureboot_verify_module: compressed module: its signature is inside the compressed stream: ", gz), "a compressed one");
+    var s3t, s3 = secureboot_verify_module(g_fa);
+    lc_quiet(rerr(s3t, s3), 0, "a file with no signature is reported, not refused");
+    var i1t, i1 = ima_verify_file_integrity(g_gone);
+    lc(rerr(i1t, i1), 1, SK_WARN, lc_msg("ima_verify_file_integrity: File not found: ", g_gone), "no file");
+    var i2t, i2 = ima_verify_file_integrity(g_fa);
+    if (sys_access("/usr/bin/getfattr", 1) == 0) {
+        lc_quiet(rerr(i2t, i2), 1, "a file with no security.ima: the ordinary answer, an Err and no event");
+    } else {
+        lc(rerr(i2t, i2), 1, SK_ERROR, "getfattr failed: could not be started: /usr/bin/getfattr", "no getfattr");
+    }
+    if (g_xattr == 1) {
+        var i3t, i3 = _ima_verify_xattr(g_fb, "user.ima");
+        lc(i3, 0, SK_WARN, lc_msg("ima_verify_file_integrity: the file does not match its security.ima digest: ", g_fb),
+          "a digest that differs: Ok(0)");
+        var i4t, i4 = _ima_verify_xattr(g_fd, "user.ima");
+        lc(rerr(i4t, i4), 1, SK_WARN, lc_msg(
+            "ima_verify_file_integrity: malformed security.ima value: ", g_fd), "a malformed value");
+    } else {
+        assert_skip("the security.ima digest rows: no setfattr, or no user xattrs on the scratch filesystem");
+    }
+    #endif
+    return 0;
+}
+var g_exec = 0; var g_xattr = 0;
+
+fn run_all(): i64 {
+    run_keyring();
+    run_verifier();
+    run_files();
+    run_tools();
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (scratch_init("runtime_log_trust") == 0) {
+        assert(0, "a private per-run scratch directory under $TMPDIR");
+        return assert_summary();
+    }
+    var spk[32];
+    g_skr = alloc(64); g_kidr = generate_keypair(g_skr, &spk); g_hexr = hex_encode(&spk, 32);
+    g_ski = alloc(64); g_kidi = generate_keypair(g_ski, &spk); g_hexi = hex_encode(&spk, 32);
+    g_skp = alloc(64); g_kidp = generate_keypair(g_skp, &spk); g_hexp = hex_encode(&spk, 32);
+    g_key = alloc(64);
+    random_bytes(g_key, 64);
+    g_ids = alloc(96);
+    var i = 0;
+    while (i < 12) {
+        store8(g_ids + i * 8, 107);              # "k0" .. "k;"
+        store8(g_ids + i * 8 + 1, 48 + i);
+        store8(g_ids + i * 8 + 2, 0);
+        i = i + 1;
+    }
+    g_fa = put("a.bin", "component a");
+    g_fb = put("b.bin", "component b");
+    g_fc = put("c.bin", "component c");
+    g_fd = put("d.bin", "component d");
+    g_gone = scratch_path("gone.bin");
+    #ifndef CYRIUS_TARGET_WIN
+    xmkdir(scratch_path("tools"), 448);
+    put("tools/tpm2_pcrread", lc_cat("#!/bin/sh\n/bin/cat ", lc_cat(scratch_path("tools"), "/out\n")));
+    #ifndef CYRIUS_TARGET_AGNOS
+    sys_chmod(scratch_path("tools/tpm2_pcrread"), 448);
+    #endif
+    put("tools/out", "");
+    var et, ev = agnosys_run_checked(argv3(scratch_path("tools/tpm2_pcrread"), 0, 0), "probe");
+    if (is_err_result(et) == 0) { g_exec = 1; }
+    if (sys_access("/usr/bin/setfattr", 1) == 0) {
+        var a = vec_new();
+        vec_push(a, "/usr/bin/setfattr"); vec_push(a, "-n"); vec_push(a, "user.ima"); vec_push(a, "-v");
+        vec_push(a, "0x04040000000000000000000000000000000000000000000000000000000000000000"); vec_push(a, g_fb);
+        var xt, xv = agnosys_run_checked(a, "setfattr");
+        a = vec_new();
+        vec_push(a, "/usr/bin/setfattr"); vec_push(a, "-n"); vec_push(a, "user.ima"); vec_push(a, "-v");
+        vec_push(a, "0x0404ff"); vec_push(a, g_fd);
+        var yt, yv = agnosys_run_checked(a, "setfattr");
+        if (is_err_result(xt) == 0) { if (is_err_result(yt) == 0) { g_xattr = 1; } }
+    }
+    #endif
+
+    logcap_off_begin(scratch_path("stderr.txt"));
+    run_all();
+    var wrote = logcap_off_end();
+    test_group("nothing called: silent");
+    assert_eq(wrote, 0, "not one byte on stderr over every refusal above");
+
+    logcap_on();
+    run_all();
+    test_group("no secret in any message");
+    # 73 where the tools run, 44 on Windows, which starts none (counted 2026-12-19).
+    assert(_lc_total > 30, "the second run's events were captured");
+    lc_never(g_skr, 32, "the Root's secret key");
+    lc_never(g_ski, 32, "the Intermediate's");
+    lc_never(g_skp, 32, "the Publisher's");
+    lc_never(g_key, 64, "the LUKS key");
+
+    logcap_disabled();
+    var before = _lc_total;
+    run_all();
+    test_group("disabled again");
+    assert_eq(_lc_total, before, "no event over the same refusals");
+    scratch_cleanup();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
