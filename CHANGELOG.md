@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.14.9] - 2026-12-19
 
 Sigil can say why it refused something (cyrius issue 2026-10-12-sigil-has-no-runtime-logging). Off by default: a program
 that calls nothing new prints exactly what it printed before. ⚠ `lib/sakshi.cyr` becomes a required leaf of
@@ -26,17 +26,23 @@ that calls nothing new prints exactly what it printed before. ⚠ `lib/sakshi.cy
     (a refused file, or how many records were skipped), `certpin_verify_pin` (expired, mismatch), `iv_verify_file` and
     `iv_verify_all`, `tpm_read_pcr*` and `tpm_verify_measured_boot`, `ima_verify_file_integrity`,
     `secureboot_verify_module`, `dmverity_verify*`, `luks_format`, `luks_open`, and a tool any `agnosys_run_*` helper
-    ran that exited non-zero. An artifact a permissive or audit-only policy let through is a WARN that says so.
+    ran that exited non-zero. `sv_load_trust_store` also refuses by name a file that holds text but no record, which
+    still loads as 0 artifacts. An artifact a permissive or audit-only policy let through is a WARN that says so.
   - **ERROR**: no random bytes, no memory, a tool that could not be started, was killed or ran out of time. Only
-    `argv[0]` of a tool is named.
+    `argv[0]` of a tool is named. A caller's arena with no room for a certificate in the sgx, tdx and snp `_into`
+    verifies is one of these, "out of memory", not a certificate that does not parse.
   - Not logged, being ordinary answers: a host with no pin, a file with no baseline or no `security.ima`, an inactive
-    dm-verity volume, `dmverity_supported` and the Secure Boot state probe on a host without the tool.
+    dm-verity volume, `dmverity_supported` and the Secure Boot state probe on a host without the tool. A tool that
+    `dmverity_status` or that probe asks, and that does not start, is killed or does not finish, is an ERROR; the
+    answer (inactive, not supported) is as before.
   - No event holds key material, a nonce, a shared secret, plaintext, a MAC or a tag; the AEADs, hashes, MACs, KDFs,
-    curves, signers, key parsers and sealing code never call the log.
-- Rows: `tests/tcyr/runtime_log.tcyr` (412) and `tests/tcyr/runtime_log_trust.tcyr` (425) run the same refusals with
+    curves, signers, key parsers and sealing code never call the log. A TPM unseal or random draw whose tool failed
+    wipes its buffer before the event, since an event runs the program's own hook.
+- Rows: `tests/tcyr/runtime_log.tcyr` (548) and `tests/tcyr/runtime_log_trust.tcyr` (533) run the same refusals with
   the log never enabled (stderr byte-empty), enabled (one event each, its level and whole text) and disabled again
-  (none), with the same answers each time; search every event for the keys, nonces, tags and secrets used; and read
-  `src/` to hold that no other file calls the log and no forked child does.
+  (none), with the same answers each time; search every event for the keys, nonces, tags and secrets used; hand the
+  three quote verifiers every arena size up to the first that is enough; and read `src/` to hold that no other file
+  calls the log and no forked child does.
 
 ### Changed
 
@@ -46,24 +52,25 @@ that calls nothing new prints exactly what it printed before. ⚠ `lib/sakshi.cy
   (22 of them unprefixed: `ERR_OK`, `ERR_UNKNOWN`, `ERR_INVALID`, `ERR_NOT_FOUND`, `ERR_PERMISSION`, `ERR_TIMEOUT`,
   `ERR_OVERFLOW`, `ERR_BUSY`, nine `ERR_CAT_*`, `ErrCat`, `ErrCode`, `LogLevel`, `OutputTarget`, `SpanAction`) come into
   scope. argon2, sha, hmac, hkdf, aes, chacha and ecdsa are unchanged.
-- No answer changes, and no signature of a public function.
+- No answer changes, and no signature of a public function. (`x509_parse_into`'s body is now an internal function
+  that tells a refused allocation from a malformed certificate; both are still its 0.)
 - `snp_report_verify_full_into`'s comment still said x509.cyr does not verify AMD's RSASSA-PSS chains; it has since
   3.14.1 (`tests/tcyr/x509_rsa_pss.tcyr`).
 - `cyrius.cyml` and `ci.yml` counted 68 bundle modules since 3.14.0: 3.14.3's `cms.cyr` made it 69, `log.cyr` makes 70.
 
 ### Performance
 
-Counted in user-space instructions or bytes, not time (the host was shared, load average about 50); x86_64, cyrius 6.7.22,
+Counted in user-space instructions or bytes, not time (the host was shared, load average about 45); x86_64, cyrius 6.7.22,
 3.14.8's sources at the same pin against these.
 
-- **Run time with the log off**: a verifying P-256 `x509_verify_chain` 30,726,163 -> 30,726,220 instructions (+58); one
+- **Run time with the log off**: a verifying P-256 `x509_verify_chain` 30,726,163 -> 30,726,220 instructions (+57); one
   refused at its first check 113 -> 192. With the log on and stderr at `/dev/null`, that refusal is 4,493.
 - **Size**, a program whose manifest names no stdlib module and that includes one bundle and calls nothing: the full
-  bundle 773,024 -> 819,024 B (+46,000, of which `lib/sakshi.cyr` is about 25,000); ed25519 +25,008, authenticode
-  +26,208, mldsa +29,104, tpm +29,432, secureboot +29,544, x509 +29,784, cms +30,104; sha and ecdsa +0. With
-  `CYRIUS_DCE=1` all of them +0 but secureboot (+4,096, one page); a program that calls `x509_verify_chain` 141,776 ->
-  154,824 B (+13,048).
-- **Compile**, the same full-bundle program: 2,436.5 M -> 2,579.4 M instructions (+5.9%).
+  bundle 773,024 -> 819,096 B (+46,072, of which `lib/sakshi.cyr` is about 25,000); ed25519 +25,008, authenticode
+  +26,208, mldsa +29,104, tpm +29,432, x509 +29,784, cms +30,104, secureboot +33,656; sha and ecdsa +0. With
+  `CYRIUS_DCE=1` all of them +0 but secureboot (+4,096, one page); a program that calls `x509_verify_chain` once
+  137,680 -> 150,728 B (+13,048).
+- **Compile**, the same full-bundle program: 2,436.6 M -> 2,585.0 M instructions (+6.1%).
 
 ## [3.14.8] - 2026-12-18
 
