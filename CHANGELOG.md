@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.14.10] - 2026-12-20
+
+One fix, found by cyrius 6.8.0's float-register lane: on Windows, sigil's asm blocks handed their caller back changed
+registers that Win64 makes the callee keep. The System V build (Linux, macOS, agnos) is byte-identical to 3.14.9's; no
+answer, no signature and no bundle requirement changes. The pin moves 6.7.22 -> 6.7.24.
+
+### Fixed
+
+- **On PE, a caller's xmm6, xmm7, rdi and rsi came back changed from sigil's asm** (cyrius issue
+  2026-12-20-fold-sigil-sha-ni-block-writes-win64-nonvolatile-registers). Win64 is not System V: a callee returns
+  xmm6-xmm15, rbx, rbp, rdi, rsi and r12-r15 unchanged, and every block was written for System V, where rdi, rsi and
+  every xmm are the callee's to use. So a C or Windows caller (a callback, a host program) of a cyrius function that
+  reached one of them got its own registers back changed:
+  - the SHA-NI compress (`_sha_ni_compress_one`: sha256, hmac_sha256, hkdf, every SHA-256 on a SHA-NI CPU) and the
+    PCLMULQDQ GHASH multiply (`_ghash_clmul_absorb`: AES-GCM) wrote xmm6, xmm7, rdi and rsi;
+  - the AES-NI block encrypts (`aes256_encrypt_block_ni`, `aes128_encrypt_block_ni`) and `_nmul64` (the 64 x 64
+    multiply under Ed25519, the u256 helpers and the EC engine) wrote rdi and rsi;
+  - the three CPUID probes (`_sha_ni_cpuid_max_basic`, `_sha_ni_cpuid_probe`, `_aes_ni_cpuid_probe`) wrote rdi.
+
+  Under `#ifdef CYRIUS_TARGET_WIN` each block now pushes the general registers it writes and keeps all 128 bits of xmm6
+  and xmm7 in 32 bytes below them, and puts them back last: after the blocks' scrubs, so they hold the caller's values,
+  never a digest or H. `_nmul64` carries its two output pointers in r8 / r9 there instead, volatile on both ABIs, so
+  the hot path gains no stack traffic. The other two blocks write none of these (`_nmul64_hi`: rax, rcx, rdx; the
+  rdfsbase read, Linux only: rax) and are unchanged.
+- Rows: `tests/tcyr/win64_nonvolatile.tcyr` (new, 30 on PE). Between two asm calls that mark a caller's xmm6-xmm15,
+  rbx, rsi, rdi and r12-r15 and read them back, each block runs alone, and so do `sha256`, `hmac_sha256` and
+  `aes_gcm_encrypt`; a control row runs the same sequence round a plain function. With 3.14.9's blocks 11 rows are red,
+  under wine on an AMD CPU and on Windows (a Celeron J4125), both with SHA-NI, AES-NI and PCLMULQDQ: the SHA-NI and
+  GHASH paths lose xmm6, xmm7, rsi and rdi, the AES blocks and `_nmul64` rsi and rdi, the CPUID probes rdi. Every
+  value is checked against its published vector on every target; a register row whose block cannot run on the CPU is
+  a named skip.
+
+### Changed
+
+- The pin is cyrius 6.7.24 (`cyrius.lock` re-locked, 41 rows; six stdlib files changed).
+- `programs/smoke.cyr` built with `CYRIUS_DCE=0` is byte-identical before and after the fix for x86_64 and aarch64
+  Linux, and so is a program on `dist/sigil.cyr` for x86_64 and arm64 macOS; only the PE build gains the saves.
+  Architecture note 002 states the Win64 register discipline.
+
 ## [3.14.9] - 2026-12-19
 
 Sigil can say why it refused something (cyrius issue 2026-10-12-sigil-has-no-runtime-logging). Off by default: a program
