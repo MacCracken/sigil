@@ -79,13 +79,21 @@ signature. If you change that function, keep the gate.
 rax = a   (MUL's implicit multiplicand; the LOW half on exit)
 rcx = b   (the explicit operand)
 rdx       (clobbered by MUL; receives the HIGH half)
-rsi/rdi = out_lo / out_hi   (_nmul64 only)
+rsi/rdi = out_lo / out_hi   (_nmul64 only; r8/r9 on Win64)
 ```
 
 All five are **caller-saved** in SysV x86-64. Nothing callee-saved (`rbx`,
 `rbp`, `r12`–`r15`) is touched, so — unlike the CPUID probes in `sha_ni.cyr` /
 `aes_ni.cyr`, which must `push rbx` — no push/pop is needed. Both blocks are
 straight-line with no calls.
+
+Win64 is not SysV (3.14.10): there `rsi` and `rdi` are **nonvolatile**, so
+through 3.14.9 a Windows or C caller of a cyrius function that reached
+`_nmul64` on PE got both back changed. Under `#ifdef CYRIUS_TARGET_WIN` the
+block carries the two output pointers in `r8` / `r9` instead (volatile on both
+ABIs: no push / pop on this hot path); the SysV build is byte-identical.
+`tests/tcyr/win64_nonvolatile.tcyr` holds it, with every other asm block in
+`src/`.
 
 In `_nmul64`, **both pointer parameters are loaded before the `MUL`**, so the
 `rdx` clobber cannot eat one. That ordering is load-bearing; do not reorder

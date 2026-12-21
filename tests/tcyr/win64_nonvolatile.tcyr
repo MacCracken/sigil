@@ -1,0 +1,411 @@
+# win64_nonvolatile.tcyr — on Windows a caller's nonvolatile registers survive every asm block
+# in sigil (3.14.10).
+#
+# WHY. Win64 is not System V: a callee hands xmm6-xmm15, rbx, rbp, rdi, rsi and r12-r15 back to
+# its caller unchanged (rdi, rsi and xmm6+ are volatile in System V, which is what every block was
+# written for). Through 3.14.9 the SHA-NI compress and the PCLMULQDQ GHASH multiply wrote xmm6,
+# xmm7, rdi and rsi, the AES-NI blocks and `_nmul64` rdi and rsi, and the three CPUID probes rdi,
+# with nothing put back — so a C or Windows caller of a cyrius function that hashed, MACed or
+# sealed on PE got its own registers back changed (cyrius issue
+# 2026-12-20-fold-sigil-sha-ni-block-writes-win64-nonvolatile-registers). Since 3.14.10 each
+# block saves what it writes under `#ifdef CYRIUS_TARGET_WIN` (`_nmul64` uses r8 / r9 there);
+# the System V build is byte-identical.
+#
+# HOW. `_nv_set` keeps the caller's own xmm6-xmm15, rbx, rsi, rdi and r12-r15 in NB and loads a
+# mark into each (both halves of an xmm); the call under test is the very next statement;
+# `_nv_get` reads the seventeen registers back and puts the caller's own in place again. A row is
+# the set of registers that came back changed: bit j (0..9) is xmm(6 + j), bits 10..16 are rbx,
+# rsi, rdi, r12, r13, r14, r15 — 0 is none. The row functions keep no local (a local the register
+# picker gave rbx would overwrite the mark between the two calls). The CONTROL row runs the same
+# sequence round a plain integer function, so a harness or code-generator change that loses a
+# register is red there, not blamed on a block. Measured with 3.14.9's blocks, under wine on an
+# AMD CPU and on cass (Windows, a Celeron J4125), both with SHA-NI, AES-NI and PCLMULQDQ: 11 rows
+# red — sha256, hmac_sha256, the SHA-NI compress, the GHASH multiply and aes_gcm_encrypt 0x1803
+# (xmm6, xmm7, rsi, rdi), the two AES blocks and `_nmul64` 0x1800 (rsi, rdi), the three CPUID
+# probes 0x1000 (rdi); the control green. 3.14.10: all green.
+#
+# The register rows are PE-only and need the CPU feature of their block (SHA-NI, AES-NI,
+# PCLMULQDQ): a row whose block cannot run here is a named SKIP, never a silent pass. Every
+# target checks each function's VALUE against its published vector.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha_ni.cyr"
+include "src/sha256.cyr"
+include "src/sha512.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/aes_ni.cyr"
+include "src/aes_gcm.cyr"
+
+fn bytes_hex_eq(p, hex, n): i64 {
+    var want[64];
+    _aes_decode_hex(&want, hex, n);
+    var d = 0;
+    var i = 0;
+    while (i < n) { d = d | ((load8(p + i) ^ load8(&want + i)) & 0xFF); i = i + 1; }
+    if (d == 0) { return 1; }
+    return 0;
+}
+
+# ── the inputs and outputs the calls under test use (globals: the rows keep no local) ──
+var MSG: u8[64];     # "abc", and RFC 4231 case 2's message
+var KEY: u8[32];
+var PT: u8[16];
+var OUT: u8[64];
+var RK: u8[240];
+var Y: u8[16];
+var Z: u8[16];
+var H: u8[16];
+var IV: u8[12];
+var TAG: u8[16];
+var W: i64[2];
+var LO: i64[1];
+var HI: i64[1];
+
+# The published values: FIPS 180-4 B.1, RFC 4231 case 2, GCM spec cases 14 and 2, FIPS 197 C.3 and C.1.
+var V_SHA_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+var V_HMAC2 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+var V_GCM14_C = "cea7403d4d606b6e074ec5d3baf39d18";
+var V_GCM14_T = "d0d1c8a799996bf0265b98b5d48ab919";
+var V_AES256 = "8ea2b7ca516745bfeafc49904b496089";
+var V_AES128 = "69c4e0d86a7b0430d8cdb78070b4c55a";
+var V_GHASH2 = "5e2ec746917062882c85b0685353deb7";
+
+fn plain(n: i64): i64 { var s = 0; var i = 0; while (i < n) { s = s + i * 3; i = i + 1; } return s; }
+
+fn set_abc(): i64 { memset(&MSG, 0, 64); store8(&MSG, 0x61); store8(&MSG + 1, 0x62); store8(&MSG + 2, 0x63); return 0; }
+fn set_aes256(): i64 {
+    var i = 0;
+    while (i < 32) { store8(&KEY + i, i); i = i + 1; }
+    i = 0;
+    while (i < 16) { store8(&PT + i, (i * 17) & 0xFF); i = i + 1; }
+    memset(&RK, 0, 240);
+    aes256_key_expand(&KEY, &RK);
+    return 0;
+}
+fn set_aes128(): i64 {
+    var i = 0;
+    while (i < 16) { store8(&KEY + i, i); i = i + 1; }
+    i = 0;
+    while (i < 16) { store8(&PT + i, (i * 17) & 0xFF); i = i + 1; }
+    memset(&RK, 0, 240);
+    aes_128_key_expand(&KEY, &RK);
+    return 0;
+}
+# McGrew-Viega GCM spec Test Case 2: C * H.
+fn set_ghash(): i64 {
+    memset(&Z, 0, 16);
+    _aes_decode_hex(&H, "66e94bd4ef8a2c3b884cfa59ca342b2e", 16);
+    _aes_decode_hex(&Y, "0388dace60b6a392f328c2b971b2fe78", 16);
+    return 0;
+}
+# GCM spec Test Case 14: AES-256, a zero key, IV and 16-byte plaintext.
+fn set_gcm(): i64 { memset(&KEY, 0, 32); memset(&IV, 0, 12); memset(&PT, 0, 16); return 0; }
+# RFC 4231 case 2: key "Jefe", message "what do ya want for nothing?".
+fn set_hmac(): i64 {
+    _aes_decode_hex(&KEY, "4a656665", 4);
+    _aes_decode_hex(&MSG, "7768617420646f2079612077616e7420666f72206e6f7468696e673f", 28);
+    return 0;
+}
+
+test_group("each block's value (every target)");
+alloc_init();
+set_abc();
+sha256(&MSG, 3, &OUT);
+assert_eq(bytes_hex_eq(&OUT, V_SHA_ABC, 32), 1, "sha256(\"abc\")");
+set_hmac();
+hmac_sha256(&KEY, 4, &MSG, 28, &OUT);
+assert_eq(bytes_hex_eq(&OUT, V_HMAC2, 32), 1, "hmac_sha256: RFC 4231 case 2");
+set_gcm();
+aes_gcm_encrypt(&KEY, &IV, 0, 0, &PT, 16, &OUT, &TAG);
+assert_eq(bytes_hex_eq(&OUT, V_GCM14_C, 16), 1, "aes_gcm_encrypt: GCM case 14, the ciphertext");
+assert_eq(bytes_hex_eq(&TAG, V_GCM14_T, 16), 1, "aes_gcm_encrypt: GCM case 14, the tag");
+_nmul64(0 - 1, 0 - 1, &LO, &HI);
+assert_eq(LO[0], 1, "_nmul64: (2^64 - 1)^2, the low word");
+assert_eq(HI[0], 0 - 2, "_nmul64: (2^64 - 1)^2, the high word");
+if (aes_ni_available() == 1) {
+    set_aes256();
+    aes256_encrypt_block_ni(&RK, &PT, &OUT);
+    assert_eq(bytes_hex_eq(&OUT, V_AES256, 16), 1, "aes256_encrypt_block_ni: FIPS 197 C.3");
+    set_aes128();
+    aes128_encrypt_block_ni(&RK, &PT, &OUT);
+    assert_eq(bytes_hex_eq(&OUT, V_AES128, 16), 1, "aes128_encrypt_block_ni: FIPS 197 C.1");
+} else {
+    assert_skip("no AES-NI here: the AES-NI blocks do not run");
+}
+if (_ghash_clmul_available() == 1) {
+    set_ghash();
+    _ghash_clmul_absorb(&Y, &Z, &H);
+    assert_eq(bytes_hex_eq(&Y, V_GHASH2, 16), 1, "_ghash_clmul_absorb: GCM case 2, C * H");
+} else {
+    assert_skip("no PCLMULQDQ here: the GHASH block does not run");
+}
+
+test_group("Win64: a caller's nonvolatile registers survive each asm block");
+#ifndef CYRIUS_TARGET_WIN
+assert_skip("not PE: System V's xmm6-xmm15, rdi and rsi are volatile, a callee may change them");
+#endif
+#ifdef CYRIUS_TARGET_WIN
+# NB: the marks [0, 216), what came back [216, 432), the caller's own [432, 648) — bytes.
+var NB: i64[81];
+fn _nv_set(buf): i64 {
+    asm {
+        param_load(rax, 0);
+        0xF3; 0x0F; 0x7F; 0xB0; 0xB0; 0x01; 0x00; 0x00;                   # movdqu [rax+432], xmm6   the caller's own
+        0xF3; 0x0F; 0x7F; 0xB8; 0xC0; 0x01; 0x00; 0x00;                   # movdqu [rax+448], xmm7   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0x80; 0xD0; 0x01; 0x00; 0x00;             # movdqu [rax+464], xmm8   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0x88; 0xE0; 0x01; 0x00; 0x00;             # movdqu [rax+480], xmm9   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0x90; 0xF0; 0x01; 0x00; 0x00;             # movdqu [rax+496], xmm10   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0x98; 0x00; 0x02; 0x00; 0x00;             # movdqu [rax+512], xmm11   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0xA0; 0x10; 0x02; 0x00; 0x00;             # movdqu [rax+528], xmm12   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0xA8; 0x20; 0x02; 0x00; 0x00;             # movdqu [rax+544], xmm13   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0xB0; 0x30; 0x02; 0x00; 0x00;             # movdqu [rax+560], xmm14   the caller's own
+        0xF3; 0x44; 0x0F; 0x7F; 0xB8; 0x40; 0x02; 0x00; 0x00;             # movdqu [rax+576], xmm15   the caller's own
+        0x48; 0x89; 0x98; 0x50; 0x02; 0x00; 0x00;                         # mov [rax+592], rbx   the caller's own
+        0x48; 0x89; 0xB0; 0x58; 0x02; 0x00; 0x00;                         # mov [rax+600], rsi   the caller's own
+        0x48; 0x89; 0xB8; 0x60; 0x02; 0x00; 0x00;                         # mov [rax+608], rdi   the caller's own
+        0x4C; 0x89; 0xA0; 0x68; 0x02; 0x00; 0x00;                         # mov [rax+616], r12   the caller's own
+        0x4C; 0x89; 0xA8; 0x70; 0x02; 0x00; 0x00;                         # mov [rax+624], r13   the caller's own
+        0x4C; 0x89; 0xB0; 0x78; 0x02; 0x00; 0x00;                         # mov [rax+632], r14   the caller's own
+        0x4C; 0x89; 0xB8; 0x80; 0x02; 0x00; 0x00;                         # mov [rax+640], r15   the caller's own
+        0xF3; 0x0F; 0x6F; 0xB0; 0x00; 0x00; 0x00; 0x00;                   # movdqu xmm6, [rax+0]   the mark
+        0xF3; 0x0F; 0x6F; 0xB8; 0x10; 0x00; 0x00; 0x00;                   # movdqu xmm7, [rax+16]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0x80; 0x20; 0x00; 0x00; 0x00;             # movdqu xmm8, [rax+32]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0x88; 0x30; 0x00; 0x00; 0x00;             # movdqu xmm9, [rax+48]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0x90; 0x40; 0x00; 0x00; 0x00;             # movdqu xmm10, [rax+64]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0x98; 0x50; 0x00; 0x00; 0x00;             # movdqu xmm11, [rax+80]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0xA0; 0x60; 0x00; 0x00; 0x00;             # movdqu xmm12, [rax+96]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0xA8; 0x70; 0x00; 0x00; 0x00;             # movdqu xmm13, [rax+112]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0xB0; 0x80; 0x00; 0x00; 0x00;             # movdqu xmm14, [rax+128]   the mark
+        0xF3; 0x44; 0x0F; 0x6F; 0xB8; 0x90; 0x00; 0x00; 0x00;             # movdqu xmm15, [rax+144]   the mark
+        0x48; 0x8B; 0x98; 0xA0; 0x00; 0x00; 0x00;                         # mov rbx, [rax+160]   the mark
+        0x48; 0x8B; 0xB0; 0xA8; 0x00; 0x00; 0x00;                         # mov rsi, [rax+168]   the mark
+        0x48; 0x8B; 0xB8; 0xB0; 0x00; 0x00; 0x00;                         # mov rdi, [rax+176]   the mark
+        0x4C; 0x8B; 0xA0; 0xB8; 0x00; 0x00; 0x00;                         # mov r12, [rax+184]   the mark
+        0x4C; 0x8B; 0xA8; 0xC0; 0x00; 0x00; 0x00;                         # mov r13, [rax+192]   the mark
+        0x4C; 0x8B; 0xB0; 0xC8; 0x00; 0x00; 0x00;                         # mov r14, [rax+200]   the mark
+        0x4C; 0x8B; 0xB8; 0xD0; 0x00; 0x00; 0x00;                         # mov r15, [rax+208]   the mark
+    }
+    return 0;
+}
+fn _nv_get(buf): i64 {
+    asm {
+        param_load(rax, 0);
+        0xF3; 0x0F; 0x7F; 0xB0; 0xD8; 0x00; 0x00; 0x00;                   # movdqu [rax+216], xmm6   what came back
+        0xF3; 0x0F; 0x7F; 0xB8; 0xE8; 0x00; 0x00; 0x00;                   # movdqu [rax+232], xmm7   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0x80; 0xF8; 0x00; 0x00; 0x00;             # movdqu [rax+248], xmm8   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0x88; 0x08; 0x01; 0x00; 0x00;             # movdqu [rax+264], xmm9   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0x90; 0x18; 0x01; 0x00; 0x00;             # movdqu [rax+280], xmm10   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0x98; 0x28; 0x01; 0x00; 0x00;             # movdqu [rax+296], xmm11   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0xA0; 0x38; 0x01; 0x00; 0x00;             # movdqu [rax+312], xmm12   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0xA8; 0x48; 0x01; 0x00; 0x00;             # movdqu [rax+328], xmm13   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0xB0; 0x58; 0x01; 0x00; 0x00;             # movdqu [rax+344], xmm14   what came back
+        0xF3; 0x44; 0x0F; 0x7F; 0xB8; 0x68; 0x01; 0x00; 0x00;             # movdqu [rax+360], xmm15   what came back
+        0x48; 0x89; 0x98; 0x78; 0x01; 0x00; 0x00;                         # mov [rax+376], rbx   what came back
+        0x48; 0x89; 0xB0; 0x80; 0x01; 0x00; 0x00;                         # mov [rax+384], rsi   what came back
+        0x48; 0x89; 0xB8; 0x88; 0x01; 0x00; 0x00;                         # mov [rax+392], rdi   what came back
+        0x4C; 0x89; 0xA0; 0x90; 0x01; 0x00; 0x00;                         # mov [rax+400], r12   what came back
+        0x4C; 0x89; 0xA8; 0x98; 0x01; 0x00; 0x00;                         # mov [rax+408], r13   what came back
+        0x4C; 0x89; 0xB0; 0xA0; 0x01; 0x00; 0x00;                         # mov [rax+416], r14   what came back
+        0x4C; 0x89; 0xB8; 0xA8; 0x01; 0x00; 0x00;                         # mov [rax+424], r15   what came back
+        0xF3; 0x0F; 0x6F; 0xB0; 0xB0; 0x01; 0x00; 0x00;                   # movdqu xmm6, [rax+432]   the caller's again
+        0xF3; 0x0F; 0x6F; 0xB8; 0xC0; 0x01; 0x00; 0x00;                   # movdqu xmm7, [rax+448]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0x80; 0xD0; 0x01; 0x00; 0x00;             # movdqu xmm8, [rax+464]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0x88; 0xE0; 0x01; 0x00; 0x00;             # movdqu xmm9, [rax+480]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0x90; 0xF0; 0x01; 0x00; 0x00;             # movdqu xmm10, [rax+496]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0x98; 0x00; 0x02; 0x00; 0x00;             # movdqu xmm11, [rax+512]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0xA0; 0x10; 0x02; 0x00; 0x00;             # movdqu xmm12, [rax+528]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0xA8; 0x20; 0x02; 0x00; 0x00;             # movdqu xmm13, [rax+544]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0xB0; 0x30; 0x02; 0x00; 0x00;             # movdqu xmm14, [rax+560]   the caller's again
+        0xF3; 0x44; 0x0F; 0x6F; 0xB8; 0x40; 0x02; 0x00; 0x00;             # movdqu xmm15, [rax+576]   the caller's again
+        0x48; 0x8B; 0x98; 0x50; 0x02; 0x00; 0x00;                         # mov rbx, [rax+592]   the caller's again
+        0x48; 0x8B; 0xB0; 0x58; 0x02; 0x00; 0x00;                         # mov rsi, [rax+600]   the caller's again
+        0x48; 0x8B; 0xB8; 0x60; 0x02; 0x00; 0x00;                         # mov rdi, [rax+608]   the caller's again
+        0x4C; 0x8B; 0xA0; 0x68; 0x02; 0x00; 0x00;                         # mov r12, [rax+616]   the caller's again
+        0x4C; 0x8B; 0xA8; 0x70; 0x02; 0x00; 0x00;                         # mov r13, [rax+624]   the caller's again
+        0x4C; 0x8B; 0xB0; 0x78; 0x02; 0x00; 0x00;                         # mov r14, [rax+632]   the caller's again
+        0x4C; 0x8B; 0xB8; 0x80; 0x02; 0x00; 0x00;                         # mov r15, [rax+640]   the caller's again
+    }
+    return 0;
+}
+fn _nv_marks(): i64 {
+    var j = 0;
+    while (j < 10) {
+        NB[j * 2] = 0x5A00000000000060 + j;
+        NB[j * 2 + 1] = 0x00A5000000006000 + j * 0x100;
+        NB[27 + j * 2] = 0;
+        NB[28 + j * 2] = 0;
+        j = j + 1;
+    }
+    var k = 0;
+    while (k < 7) {
+        NB[20 + k] = 0x3C000000000000C3 + k * 0x1010100;
+        NB[47 + k] = 0;
+        k = k + 1;
+    }
+    return 0;
+}
+# Bit j set: xmm(6 + j) came back changed (either half); bits 10..16: rbx, rsi, rdi, r12, r13, r14, r15.
+fn _nv_lost(): i64 {
+    var m = 0;
+    var j = 0;
+    while (j < 10) {
+        if (NB[27 + j * 2] != NB[j * 2] || NB[28 + j * 2] != NB[j * 2 + 1]) { m = m | (1 << j); }
+        j = j + 1;
+    }
+    var k = 0;
+    while (k < 7) {
+        if (NB[47 + k] != NB[20 + k]) { m = m | (1 << (10 + k)); }
+        k = k + 1;
+    }
+    return m;
+}
+var XR = 0;
+fn row_control(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    XR = plain(9);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_sha_cpuid_max(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    _sha_ni_cpuid_max_basic(&W);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_sha_cpuid_leaf7(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    _sha_ni_cpuid_probe(&W);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_aes_cpuid(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    _aes_ni_cpuid_probe(&W);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_nmul64(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    _nmul64(0 - 1, 0 - 1, &LO, &HI);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_sha256(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    sha256(&MSG, 3, &OUT);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_sha_compress(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    _sha_ni_blocks(&OUT, &MSG, 1);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_hmac(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    hmac_sha256(&KEY, 4, &MSG, 28, &OUT);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_aes256(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    aes256_encrypt_block_ni(&RK, &PT, &OUT);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_aes128(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    aes128_encrypt_block_ni(&RK, &PT, &OUT);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_ghash(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    _ghash_clmul_absorb(&Y, &Z, &H);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+fn row_gcm(): i64 {
+    _nv_marks();
+    _nv_set(&NB);
+    aes_gcm_encrypt(&KEY, &IV, 0, 0, &PT, 16, &OUT, &TAG);
+    _nv_get(&NB);
+    return _nv_lost();
+}
+
+# bit j: xmm(6 + j); bits 10..16: rbx rsi rdi r12 r13 r14 r15
+assert_eq(row_control(), 0, "control: the harness keeps every register round an integer fn");
+assert_eq(XR, 108, "control: plain ran");
+assert_eq(row_sha_cpuid_max(), 0, "_sha_ni_cpuid_max_basic keeps them (3.14.9: rdi)");
+assert_eq(row_sha_cpuid_leaf7(), 0, "_sha_ni_cpuid_probe keeps them (3.14.9: rdi)");
+assert_eq(row_aes_cpuid(), 0, "_aes_ni_cpuid_probe keeps them (3.14.9: rdi)");
+assert_eq(row_nmul64(), 0, "_nmul64 keeps them (3.14.9: rsi, rdi)");
+assert_eq(LO[0], 1, "_nmul64 under the harness: the low word");
+assert_eq(HI[0], 0 - 2, "_nmul64 under the harness: the high word");
+set_hmac();
+assert_eq(row_hmac(), 0, "hmac_sha256 keeps them (3.14.9 with SHA-NI: xmm6, xmm7, rsi, rdi)");
+assert_eq(bytes_hex_eq(&OUT, V_HMAC2, 32), 1, "hmac_sha256 under the harness: its value");
+set_gcm();
+assert_eq(row_gcm(), 0, "aes_gcm_encrypt keeps them (3.14.9 with AES-NI and PCLMULQDQ: xmm6, xmm7, rsi, rdi)");
+assert_eq(bytes_hex_eq(&TAG, V_GCM14_T, 16), 1, "aes_gcm_encrypt under the harness: the tag");
+if (sha_ni_available() == 1) {
+    set_abc();
+    assert_eq(row_sha256(), 0, "sha256 keeps them (3.14.9: xmm6, xmm7, rsi, rdi)");
+    assert_eq(bytes_hex_eq(&OUT, V_SHA_ABC, 32), 1, "sha256 under the harness: its value");
+    # The compress itself, on a state of zeros: the block alone between the marks.
+    memset(&OUT, 0, 64);
+    assert_eq(row_sha_compress(), 0, "_sha_ni_compress_one keeps them (3.14.9: xmm6, xmm7, rsi, rdi)");
+} else {
+    assert_skip("no SHA-NI here: the SHA-NI compress does not run (sha256 and hmac took the software path)");
+}
+if (aes_ni_available() == 1) {
+    set_aes256();
+    assert_eq(row_aes256(), 0, "aes256_encrypt_block_ni keeps them (3.14.9: rsi, rdi)");
+    assert_eq(bytes_hex_eq(&OUT, V_AES256, 16), 1, "aes256_encrypt_block_ni under the harness: its value");
+    set_aes128();
+    assert_eq(row_aes128(), 0, "aes128_encrypt_block_ni keeps them (3.14.9: rsi, rdi)");
+    assert_eq(bytes_hex_eq(&OUT, V_AES128, 16), 1, "aes128_encrypt_block_ni under the harness: its value");
+} else {
+    assert_skip("no AES-NI here: the AES-NI blocks do not run");
+}
+if (_ghash_clmul_available() == 1) {
+    set_ghash();
+    assert_eq(row_ghash(), 0, "_ghash_clmul_absorb keeps them (3.14.9: xmm6, xmm7, rsi, rdi)");
+    assert_eq(bytes_hex_eq(&Y, V_GHASH2, 16), 1, "_ghash_clmul_absorb under the harness: its value");
+} else {
+    assert_skip("no PCLMULQDQ here: the GHASH block does not run");
+}
+#endif
+
+var exit_code = assert_summary();
+sys_exit(exit_code);
