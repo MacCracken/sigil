@@ -3,7 +3,7 @@
 What is still open, by version, and nothing else. Shipped work is in [CHANGELOG.md](../../CHANGELOG.md) (per version),
 [state.md](state.md) ("Recently shipped") and the closed-cycle documents ([3.0](3.0-scope.md), [3.2](3.2-scope.md),
 [3.2 TEE arc](3.2-tee-arc.md)). Grouped by version after 3.14.11 (2026-12-21), each item checked against the source,
-cyrius 6.8.0 and the consumers' repositories.
+cyrius 6.8.0 and the consumers' repositories. 3.15.x is finished: 3.15.1 closed the last of it.
 
 **The version order is a plan, not a schedule**, approved by the maintainer on 2026-12-21. Nothing starts, moves or drops
 without their approval (CLAUDE.md). In each version, *Decide* needs a yes or no before its work can start, *Build* is ready,
@@ -12,7 +12,6 @@ and *Run* is a check on a host the dev machine is not. IDs in brackets are findi
 
 | Version | Theme | Why there |
 |---|---|---|
-| [3.15.x](#315x--tighten-and-tidy) | Tighten and tidy | Security answers first, then work cyrius unblocked |
 | [3.16.x](#316x--certificates-signatures-and-keys) | Certificates, signatures and keys | Stricter parsing, on fixtures that 3.18.x needs too |
 | [3.17.x](#317x--operating-system-integrity) | Operating-system integrity | TPM, IMA, LUKS, Secure Boot: mostly needs real hosts |
 | [3.18.x](#318x--tee-attestation) | TEE attestation | New collateral and report versions |
@@ -23,34 +22,6 @@ and *Run* is a check on a host the dev machine is not. IDs in brackets are findi
 
 Not tied to a version: [waiting on cyrius](#waiting-on-cyrius), [consumers](#consumers),
 [accepted residuals](#accepted-residuals).
-
-## 3.15.x — Tighten and tidy
-
-3.15.0 shipped the public changes and the cleanups (CHANGELOG). What is left:
-
-**Decide**
-
-- [ ] **Should Authenticode chain mode accept a CA certificate that is itself the anchor?** [AUTH-4] The decision of 2026-12-21,
-      "refuse a CA signer unless it is the anchor", rested on a wrong sentence in this file: chain mode has refused every CA
-      signer, the anchor included, since 3.14.1. So only the exception is new, and it would accept what is refused today. Direct
-      mode (`authenticode_pe_verify`) already accepts that exact certificate. 3.15.0 changed nothing here and has rows for it.
-- [ ] **Remove three more public functions nothing calls?** `agnosys_json_emit_cstr_or_null` (since 3.15.0's derived JSON),
-      `der_set` and `agnosys_cstr_starts_with`: no caller in sigil, cyrius or the 19 consumers looked at.
-
-**Build: small**
-
-- [ ] **CI greps** for an allocation inside a once-claim, and for `privkey.cyr` calling the table decoder.
-- [ ] **A length-checked Argon2 arena entry.**
-- [ ] **Two checks nothing makes today.** A CI build of `secureboot_core` with `--no-deps`, the only one that fails if its own
-      `include "lib/sys.cyr"` is lost (the manifest supplies that module here). And a row in `rooted_paths.tcyr` for
-      `secureboot_sign_module`: its Windows guard could go and the test on cass would stay green.
-
-**Run**
-
-- [ ] **The whole suite natively on pi and ecb (aarch64) and ach (macOS).** The 3.14.1 suite ran under qemu and as a compile check
-      only; also the 3.13.11 tests (`secret_epilogue`, `sha_oneshot_wipe`). At 3.14.11 five tests ran on pi.
-- [ ] **cass (Windows), since the 6.6.6 pin:** `alog_save()` twice must grow the file; a smaller trust store saved over a larger one
-      leaves no tail; `file_read_whole` works on a read-only volume. Also a native run of the entropy probe (green under wine).
 
 ## 3.16.x — Certificates, signatures and keys
 
@@ -165,8 +136,9 @@ Checked against 6.8.0. Each is picked up by whichever version is open when cyriu
 ## Consumers
 
 - [ ] **cyrius**, when it next folds sigil: its `removed_symbol_census` gate wants a row in `docs/retired-symbols.allow` for each
-      public function 3.15.0 removed (`mldsa_power2round`, `mldsa_decompose`, `der_ctx`, `der_int_bytes`,
-      `agnosys_read_fd_to_str`, `agnosys_uname`). None has a caller there.
+      public function 3.15.x removed: `mldsa_power2round`, `mldsa_decompose`, `der_ctx`, `der_int_bytes`,
+      `agnosys_read_fd_to_str` and `agnosys_uname` (3.15.0); `der_set`, `agnosys_cstr_starts_with` and
+      `agnosys_json_emit_cstr_or_null` (3.15.1). None has a caller there.
 - [ ] **libro** pins `[deps.sigil]`, `[deps.sigil_tpm]` (3.13.15) and `[deps.sigil_tsa]` (3.14.8) to one tag, 3.14.11 or
       later. That gives its TPM build 3.14.1's repairs, and FreeTSA's tokens verify. `dist/sigil-cms.cyr` can replace its
       eight source modules.

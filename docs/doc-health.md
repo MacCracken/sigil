@@ -6,7 +6,11 @@ type: state
 
 # Documentation Health — sigil
 
-> **Last refresh**: 2026-12-22 (**3.15.0 — stricter parsers, removals, cache timing in scope**). Rows refreshed: `README.md`,
+> **Last refresh**: 2026-12-22 (**3.15.1 — the rest of 3.15.x**). Rows refreshed: `README.md` and `CLAUDE.md` (one sentence each),
+> `CHANGELOG.md`, `VERSION`, architecture note 006, `roadmap.md` (3.15.x closed), `state.md`, and the new audit. The rest were
+> **not** re-inventoried.
+>
+> **Prior refresh**: 2026-12-22 (**3.15.0 — stricter parsers, removals, cache timing in scope**). Rows refreshed: `README.md`,
 > `SECURITY.md` (scope, threat model, the list of timing exceptions), `CHANGELOG.md`, `VERSION`, `cyrius.cyml`,
 > `docs/sources.md`, `overview.md`, architecture note 006, ADR 0011, `CLAUDE.md` (one line), `roadmap.md`, `state.md`, and the new audit. The rest were **not** re-inventoried.
 >
@@ -293,14 +297,14 @@ citation index for every crypto primitive.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `README.md` | 2026-12-22 | ✅ Fresh | 3.15.0: the TDX line, the cyrius 6.7.23 requirement. 3.14.11: SHA-512 in the X.509 line. 3.14.1: sharing a verifier between threads, ML-DSA return conventions, what TEE `verify_full` covers, the release paragraph. |
-| `CHANGELOG.md` | 2026-12-22 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.15.0** (3.15.0's Breaking: RSA-2048 in certificates, TDX key type 3, removals; 3.14.1's Breaking: Authenticode digest, TEE quotes, fail-closed policies and parsers; 3.14.11's: `ima_get_status` on an unreadable count). |
-| `CLAUDE.md` | 2026-12-22 | ✅ Fresh | 3.15.0: the RSA trace runs in CI (one line). agnosticos `example_claude.md` template; durable rules only. 2026-12-18: its toolchain facts re-tested on cyrius 6.7.21 (x86_64, aarch64, PE) and the outdated ones corrected — the fixup cap (quirk #5), array alignment (#6, x86_64 only), the reserved-word message (#4), the preprocessor cap (#8), the state hook, `distlib --all`, `[deps]`; the no-`defer` rule stands, its first condition now met. 3.14.5: process-lifetime memory stays off the bump heap (Key Principles, quirk #2). 3.14.1: the banking text retired (Key Principles, quirks #1 and #9). |
+| `README.md` | 2026-12-22 | ✅ Fresh | 3.15.1: which releases ran the whole suite on other machines. 3.15.0: the TDX line, the cyrius 6.7.23 requirement. 3.14.11: SHA-512 in the X.509 line. 3.14.1: sharing a verifier between threads, ML-DSA return conventions, what TEE `verify_full` covers, the release paragraph. |
+| `CHANGELOG.md` | 2026-12-22 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.15.1** (3.15.1's Breaking: three unused functions removed; 3.15.0's: RSA-2048 in certificates, TDX key type 3, removals; 3.14.1's Breaking: Authenticode digest, TEE quotes, fail-closed policies and parsers; 3.14.11's: `ima_get_status` on an unreadable count). |
+| `CLAUDE.md` | 2026-12-22 | ✅ Fresh | 3.15.1: what the two Windows runs catch. 3.15.0: the RSA trace runs in CI (one line). agnosticos `example_claude.md` template; durable rules only. 2026-12-18: its toolchain facts re-tested on cyrius 6.7.21 (x86_64, aarch64, PE) and the outdated ones corrected — the fixup cap (quirk #5), array alignment (#6, x86_64 only), the reserved-word message (#4), the preprocessor cap (#8), the state hook, `distlib --all`, `[deps]`; the no-`defer` rule stands, its first condition now met. 3.14.5: process-lifetime memory stays off the bump heap (Key Principles, quirk #2). 3.14.1: the banking text retired (Key Principles, quirks #1 and #9). |
 | `CONTRIBUTING.md` | 2026-12-10 | ✅ Fresh | Cyrius work loop + commit/hook rules. 3.14.5: the table-memory rule. 3.14.0: the array-local rule now states the per-call / frame-budget truth (quirk #1 revised) and the banked-scratch rule is gone with the lanes. |
 | `SECURITY.md` | 2026-12-22 | 🟡 Partly stale | 3.15.0: cache timing in scope, with the known exceptions and the two fixed. 3.14.11: SHA-512 in the X.509 line. 3.14.0 touched one line (the 3.12.2 F2 history, now noting the lanes are retired). 3.15.0 also corrected the supported-versions table. |
 | `CODE_OF_CONDUCT.md` | (per upstream) | 🔵 Evergreen | Standard contributor covenant. |
 | `LICENSE` | (per upstream) | 🔵 Evergreen | GPL-3.0-only. |
-| `VERSION` | 2026-12-22 | ✅ Fresh | **`3.15.0`**. Bumped every release. |
+| `VERSION` | 2026-12-22 | ✅ Fresh | **`3.15.1`**. Bumped every release. |
 | `cyrius.cyml` | 2026-12-21 | ✅ Fresh | Pin **6.8.0**; `[lib].modules` lists **69** modules (`src/log.cyr` first, in seven profiles too, ADR 0012). 3.14.1: profile module counts corrected, the authenticode profile in `[lib]` order (checked by `scripts/check-profile-order.sh`). |
 | `dist/sigil.deps` + `cyrius distlib` | 2026-07-30 | ✅ Fresh | **@3.9.5+**: the bash `scripts/regen-dist.sh` retired — the sovereign `cyrius distlib` (≥6.2.48) folds `dist/sigil.cyr` AND emits the `dist/sigil.deps` sidecar (stdlib leaves, captured from the modules + the `src/lib.cyr` umbrella). `dist/` now holds **14 `.cyr` bundles + 14 `.deps` sidecars**: the full `sigil.cyr` plus the 13 `[lib.*]` profile cuts (`argon2`, `sha`, `hmac`, `hkdf`, `aes`, `chacha`, `ed25519`, `ecdsa`, `mldsa`, `x509`, `authenticode`, `secureboot`, `tpm`). Re-run `cyrius distlib` after a `[lib].modules` or VERSION change. |
 | `dist/sigil.cyr` | 2026-07-30 | ✅ Fresh | Regenerated every release (last, after the VERSION bump — CI has a stale-dist gate). Header reads **`# Version: 3.12.2`**; carries the 3.7.8 NI `param_load` migration, the 3.7.15 `src/random.cyr` entropy boundary, the agnosys-drop internalized trust modules, the 3.9.x full concurrent-crypto banking, and the 3.10–3.12 `authenticode` / `efi_sigdb` / `blake2b` / `argon2` / `mul64` surfaces incl. the `authenticode_pe_sign` pad-in-hash security fix. |
@@ -318,7 +322,7 @@ citation index for every crypto primitive.
 | `003-global-arrays-are-eight-bytes-per-element.md` | 2026-08-14 | ✅ Fresh | A banked global `var X[N]` costs 8N bytes. (Row added 3.13.8; the note existed but this ledger and the README index did not list it.) |
 | `004-secret-ec-scalars-run-on-ec-ct.md` | 2026-12-10 | ✅ Fresh | The verify modules borrow the engine's field operations, on public data (both curves' point arithmetic since 3.14.4). |
 | `005-secret-var-epilogue-spills-registers.md` | 2026-10-08 | ✅ Fresh | New at 3.13.8; **LIFTED at 3.13.11** (cyrius 6.6.15 clears the defer walker's save area; `tests/tcyr/secret_epilogue.tcyr` proves it under the 6.7.5 pin). The defect's record is kept; an "After the lift" section says what happened to its three rules — the plain-wrapper burns and vector-register clears stay, and the zeroisation tests now spill registers explicitly (`tests/regdump.cyr`). CLAUDE.md quirk #10. |
-| `006-curve25519-and-rsa-secrets-are-branch-free.md` | 2026-12-22 | ✅ Fresh | New at 3.14.1: which Curve25519, RSA and PEM code may see a secret, and how constant time is checked. 3.15.0: the census counts, and what the RSA trace compares. |
+| `006-curve25519-and-rsa-secrets-are-branch-free.md` | 2026-12-22 | ✅ Fresh | New at 3.14.1: which Curve25519, RSA and PEM code may see a secret, and how constant time is checked. 3.15.1: the census over RSA signing from the public functions down and what is outside it, the RSA trace by blocks with a fifth pair, and what each still misses. |
 | `007-constants-shared-by-bundles-are-enum-members.md` | 2026-12-21 | ✅ Fresh | New at 3.14.11: why a constant in a module that two bundles carry is an enum member, what that costs, and the gate. |
 | `overview.md` | 2026-12-21 | 🟡 Stale | 3.15.0 corrected the TDX lines. 3.14.1 corrected the X.509 and TEE entries; the rest of the module map was not re-inventoried. |
 
@@ -395,6 +399,7 @@ finding closes).
 | `2026-10-08-3.13.11-w2-pin-privkey-residue-audit.md` | 2026-10-08 | 🔵 Dated artifact (3.13.11 — the cyrius W2 pin to 6.7.5: F1 MEDIUM the decoded private key left in the heap, F2–F4 LOW, R1 the zeroisation tests' register spill; all fixed. Not a full pass.) |
 | `2026-10-11-3.13.12-hash-file-read-buffer-audit.md` | 2026-10-11 | 🔵 Dated artifact (3.13.12 — the pin to 6.7.9; F1 LOW, `hash_file_into`'s banked read buffer made static by the compiler, which warned on every build that included sigil; fixed. Not a full pass.) |
 | `2026-10-19-3.13.13-subprocess-redirect-audit.md` | 2026-10-19 | 🔵 Dated artifact (3.13.13 — F1 LOW, the four subprocess verbs closed the std fd their child redirect had just made when the caller started with a std fd closed; fixed. Not a full pass.) |
+| `2026-12-22-3.15.1-audit.md` | 2026-12-22 | 🔵 Dated artifact (3.15.1 — one new length check and three removals in `src/`, sixteen planted leaks against the two constant-time gates, and the whole suite on four real machines. Not a full pass.) |
 | `2026-12-21-3.15.0-audit.md` | 2026-12-22 | 🔵 Dated artifact (3.15.0 — every place timing depends on a secret, behind SECURITY.md's exceptions: four new, all LOW, two fixed and two listed; the two stricter parsers, the derived JSON writers and the removals. Not a full pass.) |
 
 > **Table complete through 3.12.2** — all **38** dated audit artifacts under
@@ -432,8 +437,8 @@ reserved for the first cycle of a day.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `roadmap.md` | 2026-12-21 | ✅ Fresh | **Rewritten after 3.14.11**: open work only, grouped by version (3.15.x to 3.20.x, on demand, 4.0), then cyrius, consumers and accepted residuals; closed cycles live in the CHANGELOG. |
-| `state.md` | 2026-12-21 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh --write --count` for the counted fields, prose by hand (3.14.1). |
+| `roadmap.md` | 2026-12-22 | ✅ Fresh | 3.15.1 closed 3.15.x. **Rewritten after 3.14.11**: open work only, grouped by version (3.16.x to 3.20.x now, on demand, 4.0), then cyrius, consumers and accepted residuals; closed cycles live in the CHANGELOG. |
+| `state.md` | 2026-12-22 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh --write --count` for the counted fields, prose by hand (3.14.1). |
 | `3.0-handoff-2026-04-22.md` | 2026-04-22 | 📦 Archive | Frozen by design — closed-cycle handoff doc. |
 | `3.0-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |
 | `3.2-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |

@@ -90,7 +90,7 @@ fn main() {
     # (0) Ordinary inputs: output stays byte-identical to the pre-fix writer.
     # ============================================================
     test_group("audit ordinary bytes");
-    var p0 = test_scratch("sigil_audit_plain.jsonl");
+    var p0 = scratch_path("sigil_audit_plain.jsonl");
     xunlink(p0);
     var lg0 = audit_log_new();
     var e0 = audit_artifact_verified("/bin/ls", ARTIFACT_SYSTEM_BINARY, TRUST_VERIFIED, 1,
@@ -117,6 +117,21 @@ fn main() {
     assert(b0 != 0, "plain file readable");
     assert_eq(l0, strlen(want0), "plain file length unchanged");
     assert_eq(_t_same(b0, want0), 1, "plain file bytes unchanged");
+
+    # A second save appends (3.15.1): O_APPEND is a different access right on Windows, and one lost
+    # there would write over the first save or cut it off.
+    test_group("audit save appends");
+    var lg1 = audit_log_new();
+    alog_record(lg1, e1);
+    assert_eq(alog_save(lg1, p0), SIGIL_ERR_NONE, "another log saved to the same file");
+    want0 = _t_cat(want0, _t_cat(
+        "{\"type\":\"artifact_signed\",\"timestamp\":0,\"path\":\"/bin/cat\",",
+        "\"key_id\":\"key_root\",\"content_hash\":\"hash_cat\"}\n"));
+    var l00 = 0;
+    var b00 = _t_slurp(p0, &l00);
+    assert_eq(l00, strlen(want0), "the file holds both saves");
+    if (b00 != 0) { assert_eq(_t_same(b00, want0), 1, "byte for byte, the first one first"); }
+    assert_eq(alog_load(audit_log_new(), p0), 4, "and loads as four events");
     xunlink(p0);
 
     # ============================================================
@@ -144,7 +159,7 @@ fn main() {
     store8(special + sp, 92); sp = sp + 1;     # trailing backslash
     store8(special + sp, 0);
     var kinj = "k\\\",\"passed\":false,\"z\":\"";
-    var pa = test_scratch("sigil_audit_inject.jsonl");
+    var pa = scratch_path("sigil_audit_inject.jsonl");
     xunlink(pa);
     var lga = audit_log_new();
     alog_record(lga, audit_artifact_verified(inj, ARTIFACT_CONFIG, TRUST_VERIFIED, 1, special));
@@ -188,7 +203,7 @@ fn main() {
     var longh = _t_long_str(4096, 17);
     var canary = alloc(4096);
     memset(canary, 0xA5, 4096);
-    var pb = test_scratch("sigil_audit_long.jsonl");
+    var pb = scratch_path("sigil_audit_long.jsonl");
     xunlink(pb);
     var lgb = audit_log_new();
     alog_record(lgb, audit_artifact_signed(longp, ARTIFACT_CONFIG, longk, longh));
@@ -226,7 +241,7 @@ fn main() {
     # (c) No truncation: a log well over 64 KiB loads every event.
     # ============================================================
     test_group("audit large log");
-    var pc = test_scratch("sigil_audit_big.jsonl");
+    var pc = scratch_path("sigil_audit_big.jsonl");
     xunlink(pc);
     var lgc = audit_log_new();
     var nev = 3000;
@@ -257,7 +272,7 @@ fn main() {
     # (d) A torn final line (crash mid-append) must not load as an event.
     # ============================================================
     test_group("audit torn line");
-    var pd = test_scratch("sigil_audit_torn.jsonl");
+    var pd = scratch_path("sigil_audit_torn.jsonl");
     var ok1 = "{\"type\":\"artifact_verified\",\"timestamp\":5,\"path\":\"/ok\",\"passed\":true}\n";
     var torn = _t_cat(ok1, "{\"type\":\"artifact_verified\",\"timestamp\":6,\"path\":\"/tor");
     file_write_all(pd, torn, strlen(torn));
@@ -288,7 +303,7 @@ fn main() {
     # 3.13.1 — the issues filed 2026-09-23
     # ============================================================
     test_group("3.13.1 a torn line completed by the next append is not loaded");
-    var pt = test_scratch("sigil_audit_torn_merged.jsonl");
+    var pt = scratch_path("sigil_audit_torn_merged.jsonl");
     var merged = "{\"type\":\"artifact_verified\",\"timestamp\":6{\"type\":\"key_rotated\",\"timestamp\":7,\"key_id\":\"a\",\"content_hash\":\"b\"}\n";
     file_write_all(pt, merged, strlen(merged));
     var lgt = audit_log_new();
@@ -296,7 +311,7 @@ fn main() {
     xunlink(pt);
 
     test_group("3.13.1 negative and extreme timestamps round-trip");
-    var pn = test_scratch("sigil_audit_negts.jsonl");
+    var pn = scratch_path("sigil_audit_negts.jsonl");
     xunlink(pn);
     var lgn = audit_log_new();
     var en = audit_artifact_signed("/x", ARTIFACT_CONFIG, "k", "h");
@@ -316,7 +331,7 @@ fn main() {
     xunlink(pn);
 
     test_group("3.13.1 the revocation reason is recorded");
-    var pr = test_scratch("sigil_audit_reason.jsonl");
+    var pr = scratch_path("sigil_audit_reason.jsonl");
     xunlink(pr);
     var lgr = audit_log_new();
     var er = audit_revocation_added("k1", 0, "key \"leaked\"\nbadly");
@@ -334,7 +349,12 @@ fn main() {
     test_group("3.13.1 a failed append is reported");
     var lgf = audit_log_new();
     alog_record(lgf, audit_artifact_signed("/z", ARTIFACT_CONFIG, "k", "h"));
+    assert_eq(alog_save(lgf, scratch_path("no_such_dir/log.jsonl")), SIGIL_ERR_IO,
+      "a file that cannot be opened is SIGIL_ERR_IO");
+    # Linux only: no other target has /dev/full, and on Windows it is \\dev\\full on the current drive.
+    #ifdef CYRIUS_TARGET_LINUX
     assert_eq(alog_save(lgf, "/dev/full"), SIGIL_ERR_IO, "ENOSPC on /dev/full is SIGIL_ERR_IO");
+    #endif
 
     assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
     return assert_summary();

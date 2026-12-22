@@ -69,13 +69,26 @@ fn cat_at(buf, off, s): i64 {
     return off + l;
 }
 
+# Copies NUL-terminated `s` into buf at `off` as JSON string contents: a backslash is doubled, as in
+# every Windows path (3.15.1: written raw, the record was refused there). Returns the new offset.
+fn cat_json_at(buf, off, s): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        if (load8(s + i) == 92) { store8(buf + off, 92); off = off + 1; }
+        store8(buf + off, load8(s + i));
+        off = off + 1;
+        i = i + 1;
+    }
+    return off;
+}
+
 # Builds the JSON text of one old-format (pre-3.13.0, no signature) trust-store record.
 fn old_record(hash, path, trust): i64 {
-    var out = alloc(512);
+    var out = alloc(1024);
     var o = cat_at(out, 0, "[{\"hash\":\"");
     o = cat_at(out, o, hash);
     o = cat_at(out, o, "\",\"path\":\"");
-    o = cat_at(out, o, path);
+    o = cat_json_at(out, o, path);
     o = cat_at(out, o, "\",\"type\":1,\"trust\":");
     var nb[24];
     memset(&nb, 0, 24);
@@ -146,6 +159,25 @@ fn main() {
     var sv_big2 = sigil_verifier_new(kr, trust_policy_new());
     assert_eq(sv_load_trust_store(sv_big2, ts_path), big_n, "all 600 records loaded");
     assert_eq(sv_trust_level_for(sv_big2, last_hash), TRUST_VERIFIED, "record past 64 KiB loaded");
+
+    # The save replaces the whole file (a temporary file, then a rename): a one-record store over the
+    # 600-record one leaves no tail of it (3.15.1).
+    test_group("H6 a smaller store saved over a larger one leaves no tail");
+    var sv_one = sigil_verifier_new(kr, trust_policy_new());
+    sv_register_trusted(sv_one, trusted_artifact_new("/one", ARTIFACT_SYSTEM_BINARY, "one_hash"));
+    assert_eq(sv_save_trust_store(sv_one, ts_path), SIGIL_ERR_NONE, "one-record store saved over it");
+    var one_len = 0;
+    var one_buf = file_read_whole(ts_path, &one_len);
+    assert(one_buf != 0, "the store is readable");
+    assert(one_len > 2 && one_len < 1024, "its size is one record's");
+    if (one_buf != 0 && one_len > 2) {
+        assert_eq(load8(one_buf), 91, "it starts with [");
+        var one_end = one_len - 1;
+        while (one_end > 0 && load8(one_buf + one_end) == 10) { one_end = one_end - 1; }
+        assert_eq(load8(one_buf + one_end), 93, "and ends with ]");
+    }
+    var sv_one2 = sigil_verifier_new(kr, trust_policy_new());
+    assert_eq(sv_load_trust_store(sv_one2, ts_path), 1, "one record loads back");
 
     test_group("H6 record without path is skipped");
     write_str_file(ts_path,

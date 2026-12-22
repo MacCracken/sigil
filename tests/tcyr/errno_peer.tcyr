@@ -45,20 +45,29 @@ fn main() {
     assert_eq(EAGAIN, 35, "macOS: EAGAIN is Darwin's 35, not overridden by sigil");
     #endif
     #ifdef CYRIUS_TARGET_LINUX
-    assert_eq(EAGAIN, 11, "Linux: EAGAIN is 11");
+    assert_eq(EAGAIN, 11, "EAGAIN is 11");
     #endif
 
     # Ground truth: an empty non-blocking pipe read returns -EAGAIN on this kernel.
+    var n = 0 - EAGAIN;
+    #ifdef CYRIUS_TARGET_WIN
+    # The stdlib has neither pipe() nor fcntl flags there. Through 3.15.0 this read descriptor 0
+    # instead, the console, and waited for ever.
+    assert_eq(EAGAIN, 11, "Windows: EAGAIN is 11");
+    println("  SKIP: the empty-pipe read (no pipe() on Windows)");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     var pipefd[16];
     assert_eq(sys_pipe(&pipefd), 0, "pipe");
     var rfd = load32(&pipefd);
     var wfd = load32(&pipefd + 4);
     assert_eq(fd_set_nonblocking(rfd) >= 0, 1, "fd_set_nonblocking succeeds on a pipe");
     var probe[16];
-    var n = sys_read(rfd, &probe, 8);
+    n = sys_read(rfd, &probe, 8);
     assert_eq(n, 0 - EAGAIN, "an empty non-blocking read returns -EAGAIN");
     sys_close(rfd);
     sys_close(wfd);
+    #endif
 
     test_group("sigil's errno mapping");
     var wb_t, wb_v = sigil_err_would_block();
@@ -67,7 +76,7 @@ fn main() {
     assert_eq(syserr_errno(wb_v), EAGAIN, "and carries the platform EAGAIN");
     var fe_t, fe_v = sigil_err_from_syscall_ret(n);
     assert_eq(syserr_kind(fe_v), SIGIL_ERR_WOULD_BLOCK,
-      "the kernel's own would-block return maps to WOULD_BLOCK");
+      "a return of -EAGAIN maps to WOULD_BLOCK");
 
     test_group("the Darwin-divergent errno names carry the platform's values");
     #ifdef CYRIUS_TARGET_MACOS
@@ -80,15 +89,15 @@ fn main() {
     assert_eq(ECONNREFUSED, 61, "macOS: ECONNREFUSED is 61");
     assert_eq(ETIMEDOUT, 60, "macOS: ETIMEDOUT is 60");
     #endif
-    #ifdef CYRIUS_TARGET_LINUX
-    assert_eq(ENOSYS, 38, "Linux: ENOSYS is 38");
-    assert_eq(ENOTEMPTY, 39, "Linux: ENOTEMPTY is 39");
-    assert_eq(ENODATA, 61, "Linux: ENODATA is 61");
-    assert_eq(EOVERFLOW, 75, "Linux: EOVERFLOW is 75");
-    assert_eq(EOPNOTSUPP, 95, "Linux: EOPNOTSUPP is 95");
-    assert_eq(EADDRINUSE, 98, "Linux: EADDRINUSE is 98");
-    assert_eq(ECONNREFUSED, 111, "Linux: ECONNREFUSED is 111");
-    assert_eq(ETIMEDOUT, 110, "Linux: ETIMEDOUT is 110");
+    #ifndef CYRIUS_TARGET_MACOS
+    assert_eq(ENOSYS, 38, "ENOSYS is 38");
+    assert_eq(ENOTEMPTY, 39, "ENOTEMPTY is 39");
+    assert_eq(ENODATA, 61, "ENODATA is 61");
+    assert_eq(EOVERFLOW, 75, "EOVERFLOW is 75");
+    assert_eq(EOPNOTSUPP, 95, "EOPNOTSUPP is 95");
+    assert_eq(EADDRINUSE, 98, "EADDRINUSE is 98");
+    assert_eq(ECONNREFUSED, 111, "ECONNREFUSED is 111");
+    assert_eq(ETIMEDOUT, 110, "ETIMEDOUT is 110");
     #endif
 
     # Ground truth: rmdir of a non-empty directory returns -ENOTEMPTY on this kernel. Inside this
@@ -123,9 +132,15 @@ fn main() {
     vec_push(late, "sleep 0.3; echo sigil");
     var cbuf = alloc(256);
     var lt, lv = agnosys_run_capture_timeout(late, cbuf, 255, 5000, "late");
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(is_err_result(lt), 1, "Windows: no child process is run");
+    assert_eq(syserr_kind(lv), SIGIL_ERR_NOT_SUPPORTED, "and the Err says not supported");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     assert_eq(is_err_result(lt), 0, "a child that writes late returns Ok");
     assert_eq(lv, 6, "and all of its stdout was captured");
     assert_eq(memeq(cbuf, "sigil", 5), 1, "the captured bytes are the child's");
+    #endif
 
     return assert_summary();
 }

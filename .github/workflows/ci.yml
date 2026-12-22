@@ -63,6 +63,20 @@ jobs:
           ls -la build/sigil-smoke
       - name: Run smoke
         run: ./build/sigil-smoke
+      - name: secureboot_core includes what it needs
+        # cyrius.cyml hands every build the stdlib modules it lists, "sys" among them, so nothing
+        # else notices if secureboot_core loses its own include "lib/sys.cyr". Without the manifest
+        # this program does not compile then (3.15.1). The program calls one function; what another one
+        # lacks is only a warning ("undefined function"), so that fails the step too.
+        run: |
+          rc=0
+          cyrius build --no-deps tests/secureboot_alone.cyr build/secureboot-alone > build/alone.log 2>&1 || rc=$?
+          cat build/alone.log
+          [ $rc -eq 0 ] || exit 1
+          if grep -q "undefined function" build/alone.log; then
+            echo "ERROR: secureboot_core.cyr needs a module its header does not name"; exit 1
+          fi
+          ./build/secureboot-alone
 
   # ── Tests ──
   test:
@@ -146,9 +160,10 @@ jobs:
         run: sh scripts/check-profile-order.sh
       - name: Constant-time census
         # A branch put back on a secret changes no test result, so this counts the conditional
-        # branches and divides of every function the secrets reach, in the compiled x86_64 and
-        # aarch64 code, against the reviewed counts in scripts/ct-census.txt (3.14.2,
-        # docs/architecture/006-*.md). The stronger RSA check is the rsa-trace job.
+        # branches and divides of every function reachable from the roots in scripts/ct-census.txt, in
+        # the compiled x86_64 and aarch64 code, against the reviewed counts there (3.14.2,
+        # docs/architecture/006-*.md). That file names what is outside. The rsa-trace job looks at RSA
+        # signing another way.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq binutils binutils-aarch64-linux-gnu
@@ -168,9 +183,10 @@ jobs:
           fail=0
           for prof in argon2 sha hmac hkdf aes chacha ed25519 ecdsa mldsa x509 cms authenticode secureboot tpm; do
             cyrius distlib "$prof"
-            if ! git diff --quiet "dist/sigil-$prof.cyr"; then
-              echo "ERROR: dist/sigil-$prof.cyr is stale — run 'cyrius distlib $prof' and commit"
-              git --no-pager diff --stat "dist/sigil-$prof.cyr"
+            # The .deps beside it names the stdlib modules a consumer needs; it was not compared until 3.15.1.
+            if ! git diff --quiet -- "dist/sigil-$prof.cyr" "dist/sigil-$prof.deps"; then
+              echo "ERROR: dist/sigil-$prof.cyr or .deps is stale — run 'cyrius distlib $prof' and commit"
+              git --no-pager diff --stat -- "dist/sigil-$prof.cyr" "dist/sigil-$prof.deps"
               fail=1
             fi
           done
@@ -184,9 +200,9 @@ jobs:
 
   # ── RSA signing trace ──
   # Signing with the stored length of a private exponent changes no signature and no count of the
-  # census, so only this check sees it (3.15.0). It signs with two keys under qemu, one instruction
-  # at a time, and compares every address executed outside bn_modinv: for PKCS#1 v1.5, for PSS, for a
-  # key without CRT parameters, and 32 times with small keys. Exit 1 = the keys ran different
+  # census, so only this check sees it (3.15.0). It signs with two keys under qemu and compares every
+  # block of code executed outside bn_modinv: for PKCS#1 v1.5, for PSS, for a key without CRT
+  # parameters, and 256 times with small keys of both kinds. Exit 1 = the keys ran different
   # instructions, or bn_modinv's input is no longer blinded in the source; 2 = the check itself could
   # not run. Both fail the job.
   rsa-trace:
@@ -309,6 +325,40 @@ jobs:
           # alloc() (authenticode's arena_new got past the old pattern), and no exemption is left.
           if grep -rnE 'if \((_[A-Za-z0-9_]+) *== 0\) \{ *\1 *= [A-Za-z0-9_]+\(' src/; then
             echo "FAIL: unpublished lazy scratch allocation (use _sigil_lazy_scratch)"; fail=1
+          fi
+          # 3.15.1: a function that claims a one-time init allocates nothing but by _sigil_table_alloc,
+          # before the claim or after it. What it builds is kept for the life of the process, and
+          # alloc_reset() gives the bump heap away under it: through 3.14.4 SHA-256, HMAC and BLAKE2b
+          # answered wrong bytes after one. It sees direct calls only, not a helper that allocates:
+          # tests/tcyr/alloc_reset.tcyr runs the tables it knows, so a new table needs a row there. A claim
+          # written by hand counts when its flag ends in _inited, _ready or _state.
+          if ! awk '
+            function done(   i) { if (claim) for (i = 1; i <= n; i++) { print held[i]; bad = 1 } n = 0; claim = 0 }
+            { code = $0; sub(/#.*/, "", code) }
+            code ~ /^ *fn _sigil_once_/ { done(); next }
+            code ~ /^ *fn / { done() }
+            {
+              c = code; sub(/^ *fn [A-Za-z0-9_]+\(/, "", c); gsub(/_sigil_table_alloc\(/, "", c)
+              if (c ~ /(alloc|_new|_clone|_from|_cat|str_sub|_substr|strdup|hex_decode|hex_encode|file_read_whole)(_via|_growable|_str|_hex|_cstr|_a|_max)*\(/) held[++n] = FILENAME ":" FNR ":" $0
+            }
+            code ~ /_sigil_once_claim\(|atomic_cas\(&_[A-Za-z0-9_]+_(inited|ready|state), *0, *1\)/ { claim = 1; seen++ }
+            END { done(); if (seen < 20) { print "only " seen + 0 " one-time inits found"; bad = 1 } exit bad }
+          ' src/*.cyr; then
+            echo "FAIL: allocation in a function that claims a one-time init (a static u8[N] array, or _sigil_table_alloc)"; fail=1
+          fi
+          # 3.15.1: tests/scratch.cyr's per-run directory, not lib/assert.cyr's test_scratch(), which
+          # names a file in the current directory.
+          if grep -rnE '^[^#]*test_scratch\(' tests/ fuzz/ --include='*.*cyr' --include='*.cyr'; then
+            echo "FAIL: test_scratch() writes to the current directory (use scratch_path)"; fail=1
+          fi
+          # 3.15.1: a private key's PEM body goes through the constant-time decoder only
+          # (_pem_b64_decode_ct). The certificate decoder looks characters up in a table, so
+          # memory timing would show the key's; privkey.cyr called it until 3.14.1.
+          if grep -nE '^[^#]*_pem_b64_(decode|walk)\(' src/privkey.cyr; then
+            echo "FAIL: privkey.cyr calls the table-driven base64 decoder (use _pem_b64_decode_ct)"; fail=1
+          fi
+          if ! grep -qE '^[^#]*_pem_b64_decode_ct\(' src/privkey.cyr; then
+            echo "FAIL: privkey.cyr no longer calls _pem_b64_decode_ct (renamed? the rule above needs it)"; fail=1
           fi
           # 3.14.1 (audit SWEEP-4): a limit that sizes a fixed buffer is an enum member or a `const`,
           # never a `var`: a consumer that raised one turned the bounded copy into a stack overflow.

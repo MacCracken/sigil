@@ -7,7 +7,8 @@
 # from the roots listed in the table (key agreement, signing, the AEAD, hash and compare cores, PEM
 # and hex conversion) counts the conditional branches and the divide instructions. It fails when a count differs from the
 # table's, when a function calls one the table does not list, when a listed function is no longer
-# reached, and on any indirect call.
+# reached, and on any indirect call. The table can name a "leaf", a call from one given function that
+# is neither followed nor counted; the same call from anywhere else is judged like any other.
 #
 # It does NOT see: table lookups indexed by a secret, operand-dependent instruction timing, or a
 # swap of one branch for another that leaves the count alone — read the diff of any function
@@ -49,6 +50,10 @@ for arch in "$@"; do
     file == 1 {
       if ($0 ~ /^[ \t]*(#|$)/) next
       if ($1 == "root") { roots[++nroots] = $2; next }
+      if ($1 == "leaf") {
+        if (NF != 3) { print "ct-census: leaf " $2 " needs one caller"; badtable = 1 }
+        leaf[$3, $2] = 1; next
+      }
       if ($2 != "both" && $2 != arch) next
       want[$1] = 1; wb[$1] = $3; wd[$1] = $4; next
     }
@@ -83,7 +88,7 @@ for arch in "$@"; do
     END {
       if (nroots == 0) { print "ct-census: no roots in the table"; exit 1 }
       for (i = 1; i <= nroots; i++) if (!(roots[i] in q)) { q[roots[i]] = 1; queue[++tail] = roots[i] }
-      bad = 0; from = "the roots"
+      bad = badtable + 0
       for (head = 1; head <= tail; head++) {
         fn = queue[head]
         if (!(fn in here)) { print "ERROR: " arch ": " fn " is not in the binary"; bad = 1; continue }
@@ -96,9 +101,10 @@ for arch in "$@"; do
         }
         if (fn in ind) { print "ERROR: " arch ": " fn " makes an indirect call or jump"; bad = 1 }
         k = split(calls[fn], c, " ")
-        for (j = 1; j <= k; j++) if (!(c[j] in q)) { q[c[j]] = 1; by[c[j]] = fn; queue[++tail] = c[j] }
+        for (j = 1; j <= k; j++) if ((fn, c[j]) in leaf) met[fn, c[j]] = 1; else if (!(c[j] in q)) { q[c[j]] = 1; by[c[j]] = fn; queue[++tail] = c[j] }
       }
       if (!doprint) for (fn in want) if (!(fn in q)) { print "ERROR: " arch ": " fn " is in the table but nothing reaches it"; bad = 1 }
+      for (l in leaf) if (!(l in met)) { split(l, p, SUBSEP); print "ERROR: " arch ": " p[1] " does not call the leaf " p[2]; bad = 1 }
       if (!bad && !doprint) print "ct-census: " arch ": " tail " functions match " nroots " roots'"'"' reviewed counts"
       exit bad
     }' "$TABLE" "$WORK/syms" "$WORK/dis" || rc=1

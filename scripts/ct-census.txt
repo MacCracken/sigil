@@ -2,6 +2,8 @@
 # Checked against the compiled x86_64 and aarch64 code by scripts/ct-census.sh, in CI.
 #
 # root <function>   a place secrets enter; everything reachable from it must be listed below.
+# leaf <function> <caller>   this one call is not followed or counted (3.15.1); the reason is under
+#                   "Not covered". From any other caller the function needs a row like the rest.
 # Then one row per function: name, architecture ("both", or the one that has it), conditional
 # branches, divide instructions, and why each of them depends on public values only. Through
 # 3.14.1 the same counts were taken by hand (docs/architecture/006-...md, note 004 for the P-curves).
@@ -15,10 +17,17 @@
 # scripts/ct-rsa-trace.sh sees that.
 #
 # Not covered, on purpose: bn_modinv (RSA inverts a freshly blinded value with it, which
-# scripts/ct-rsa-trace.sh checks in the source) and the rest of the RSA signing path (_rsa_raw_sign,
-# _rsa_gen_blind), which that script compares instruction by instruction; ML-DSA
-# signing's rejection loop (roadmap, "Accepted residuals"); the AES-NI, SHA-NI and
-# PCLMULQDQ paths, whose asm blocks are straight-line code.
+# scripts/ct-rsa-trace.sh checks in the source); _sigil_random_fill, which only fetches random bytes;
+# the hashing of the message and the salt by the RSA signers; ML-DSA signing's rejection loop
+# (roadmap, "Accepted residuals"); the AES-NI, SHA-NI and PCLMULQDQ paths, whose asm blocks are
+# straight-line code.
+#
+# Not covered either, though they hold secrets: the functions between the public API and the roots
+# below, RSA signing's apart. Among them are aes_128_key_expand, aes256_key_expand and _aes_keyexp (the
+# AES key), hmac_sha256, _hmac_sha256_seg3 and _hmac_sha384_seg3 (the MAC key), _rfc6979_k_p256 / _p384,
+# _ecs_sign_p256 / _p384, u256_load_be and u384_load_be (the ECDSA key and nonce), and
+# _ed25519_sign_worker and _ed25519_keypair_worker (the seed and the nonce). A branch on a secret put
+# into one of those passes this check, and nothing else looks for it: read the diff.
 
 root _x25519_worker
 root ge_scalarmult_base
@@ -28,6 +37,11 @@ root _ecs_sign_core
 root _ecdh_keygen
 root _ecdh_shared
 root bn_mont_modexp
+root rsa_pkcs1v15_sign_sha256
+root rsa_pkcs1v15_sign_sha384
+root rsa_pss_sign_sha256
+root rsa_pss_sign_sha384
+root _rsa_raw_sign
 root _rsa_crt_modexp
 root _rsa_full_modexp
 root _pem_b64_ct_sextet
@@ -45,6 +59,13 @@ root hex_decode_into
 root hex_is_valid
 root _hex_nibble
 root _u384_hex_core
+leaf bn_modinv _rsa_gen_blind
+leaf _sigil_random_fill _rsa_gen_blind
+leaf _sigil_random_fill _rsa_pss_rand
+leaf sha256 _rsa_pkcs1v15_sign_msg
+leaf sha384 _rsa_pkcs1v15_sign_msg
+leaf sha256 _rsa_pss_hash
+leaf sha384 _rsa_pss_hash
 
 # function                arch     br dv  why each one is public
 _x25519_worker           both      2  0  loop over the 255 ladder steps; the all-zero result of a small-order peer key (returned as -1 anyway)
@@ -55,6 +76,30 @@ _ecs_sign_core           both      2  0  the single verdict (r or s is 0, or d i
 _ecdh_keygen             both      3  0  loop over limbs; the point-at-infinity verdict, returned as -1 anyway; the wipe of its secret var
 _ecdh_shared             both      8  0  five checks of the peer key (public); the verdicts on our scalar and on d * Q, returned as -1 anyway; the wipe of its secret var
 bn_mont_modexp           both      0  0  -
+rsa_pkcs1v15_sign_sha256 both      0  0  - (rows new at 3.15.1, down to _rsa_blind_scrub)
+rsa_pkcs1v15_sign_sha384 both      0  0  -
+rsa_pss_sign_sha256      both      0  0  -
+rsa_pss_sign_sha384      both      0  0  -
+_rsa_burn_stack          both      1  0  loop over a fixed 32 KB
+_rsa_pkcs1v15_sign_msg   both      1  0  which hash
+_rsa_pkcs1v15_sign       both      2  0  n's length: too long, or too short for the encoding
+_rsa_di_sha256           both      0  0  -
+_rsa_di_sha384           both      0  0  -
+_rsa_emsa_encode         both      2  0  n's length against the hash; loop over the padding
+_rsa_pss_sign            both      6  1  n's length, too long or too short; a failed draw of the salt; loops over 8 zero bytes and, twice, the masked part; divide: n's bit length
+_rsa_pss_hlen            both      1  0  which hash
+_rsa_bitlen_be           both      4  0  the bytes and bits of its operand: only n goes in
+_rsa_pss_hash            both      1  0  which hash
+_rsa_pss_rand            both      0  0  -
+_rsa_mgf1                both      2  0  loop over the mask, the length of its last chunk
+_rsa_top_mask            both      1  0  loop over 8 bits at most: from n's bit length
+_rsa_raw_sign            both      7  1  n's length, too long or 0; n even; the verdicts of the blinding, the two exponentiations and the check of the finished signature; divide: n's length
+_rsa_gen_blind           both      5  0  loop until an inverse is found, 16 tries at most; two failed draws; whether t = r * b has an inverse (always so in practice, and t is fresh each time)
+_bn_mont_pow_pub         both      6  0  loops over the bits of e, and the bits themselves: only the public exponent goes in
+bn_bitlen                both      4  0  the bits of its operand: only n goes in
+bn_to_be                 both      2  2  loop over the bytes, and the end of the limbs; divides: the byte index
+_rsa_sign_scrub          both      0  0  -
+_rsa_blind_scrub         both      0  0  -
 _rsa_crt_modexp          both     10  2  lengths of p and q; p and q odd, dP, dQ and qInv no longer than their primes (every valid key); divides: the lengths of p and q
 _rsa_full_modexp         both      2  0  d no longer than n (every valid key); n's length against d's slot
 _rsa_right_align         both      3  0  loops over the width and its bits; the index against the step (the stored length reaches only masks)

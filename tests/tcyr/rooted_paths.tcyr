@@ -25,13 +25,12 @@
 # path at the root of the CURRENT drive and asserts that the plants exist, so the rows have
 # something to refuse; set it only on a scratch drive (e.g. `subst X: <dir>`, then run from X:\),
 # never on the system drive; `sh scripts/cass-rooted-paths.sh` runs both passes on cass and is
-# the gate for any change to the five modules (only the planted pass sees a dropped per-site
-# guard). The plants are removed at the end. Under wine a rooted path is the
-# Linux host's own, so on a host with /dev/tpmrm0 or /sys/firmware/efi the rows bite unplanted.
-# MUTATION (3.13.9, agnosys_rooted_paths_untrusted made to answer 0 — every guard off): on cass
-# 3 of 22 rows fail unplanted (the helper, luks_keyfile_path, luks_close) and 11 of 26 planted
-# (also tpm_detect / tpm_available, the mokutil lookup, all four IMA rows, dmverity_supported,
-# luks_write_keyfile); under wine 4 of 22. CHANGELOG [3.13.9].
+# the gate for any change to the five modules. The plants are removed at the end. Under wine a rooted
+# path is the Linux host's own, so on a host with /dev/tpmrm0 or /sys/firmware/efi more rows bite
+# unplanted.
+# MUTATION (3.15.1, on cass, each of the 17 guards dropped alone): the planted run fails for 16, the
+# unplanted one for 10 of those. The one neither sees is ima_read_measurements', whose code is not
+# compiled on Windows. With the rows of 3.15.0, nine passed both runs.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -67,6 +66,7 @@ include "src/secureboot_core.cyr"
 include "src/dmverity.cyr"
 include "src/luks.cyr"
 include "src/tpm.cyr"
+include "tests/scratch.cyr"
 
 var _rp_planted = 0;
 
@@ -153,6 +153,12 @@ fn _rp_windows(): i64 {
         assert_eq(sys_access("/tmp", 0), 0, "\\tmp is there to be found");
     }
 
+    # A second refusal stands behind most guards (no tool found, or no child process on Windows), often
+    # with the same kind of Err, so "refuses" alone passes without the guard. The rows that name the
+    # argument pass one that the function itself refuses next, as SIGIL_ERR_INVALID_ARGUMENT: only the
+    # guard answers SIGIL_ERR_NOT_SUPPORTED to it (3.15.1).
+    assert(scratch_init("rooted_paths") != 0, "a private per-run scratch directory");
+
     test_group("TPM");
     assert_eq(tpm_detect(), 0, "tpm_detect() is 0 without probing \\dev\\tpmrm0");
     assert_eq(tpm_available(), 0, "tpm_available() is 0");
@@ -160,15 +166,27 @@ fn _rp_windows(): i64 {
     vec_push(idx, 0);
     var r1_tag, r1 = tpm_read_pcr(TPM_SHA256, idx);
     assert_eq(is_err_result(r1_tag), 1, "tpm_read_pcr refuses");
+    var g1_tag, g1 = tpm_read_pcr(TPM_SHA256, vec_new());
+    assert_eq(syserr_kind(g1), SIGIL_ERR_NOT_SUPPORTED, "...before it looks at an empty list of PCRs");
     var r2_tag, r2 = tpm_extend_pcr(TPM_SHA256, 16, "00");
     assert_eq(is_err_result(r2_tag), 1, "tpm_extend_pcr refuses");
-    var r3_tag, r3 = tpm_seal(TPM_SHA256, idx, "secret", 6, ".");
+    var g2_tag, g2 = tpm_extend_pcr(TPM_SHA256, 99, "00");
+    assert_eq(syserr_kind(g2), SIGIL_ERR_NOT_SUPPORTED, "...before it looks at PCR 99");
+    var seald = scratch_path("rp_seal");
+    assert_eq(xmkdir(seald, 448), 0, "an empty directory to seal into");
+    var r3_tag, r3 = tpm_seal(TPM_SHA256, idx, "secret", 6, seald);
     assert_eq(is_err_result(r3_tag), 1, "tpm_seal refuses");
-    assert_eq(file_exists("./seal_input.bin"), 0, "tpm_seal staged no plaintext");
+    assert_eq(xrmdir(seald), 0, "...and staged nothing: the directory is still empty");
+    var g3_tag, g3 = tpm_seal(TPM_SHA256, idx, "secret", 0, ".");
+    assert_eq(syserr_kind(g3), SIGIL_ERR_NOT_SUPPORTED, "...before it looks at a length of 0");
     var r4_tag, r4 = tpm_unseal(tpm_sealed_new("./sealed.ctx", "sha256:0"), alloc(64), 64);
     assert_eq(is_err_result(r4_tag), 1, "tpm_unseal refuses");
+    var g4_tag, g4 = tpm_unseal(0, 0, 0);
+    assert_eq(syserr_kind(g4), SIGIL_ERR_NOT_SUPPORTED, "...before it looks at a missing object");
     var r5_tag, r5 = tpm_get_random(alloc(16), 16);
     assert_eq(is_err_result(r5_tag), 1, "tpm_get_random refuses");
+    var g5_tag, g5 = tpm_get_random(0, 0);
+    assert_eq(syserr_kind(g5), SIGIL_ERR_NOT_SUPPORTED, "...before it looks at a count of 0");
 
     test_group("Secure Boot");
     assert_eq(_sb_tool_path("mokutil"), 0, "no tool is resolved under \\usr\\bin");
@@ -177,6 +195,14 @@ fn _rp_windows(): i64 {
     assert_eq(s1, SB_NOT_SUPPORTED, "...SB_NOT_SUPPORTED, not a planted ENABLED");
     var s2_tag, s2 = secureboot_list_efi_variables();
     assert_eq(is_err_result(s2_tag), 1, "secureboot_list_efi_variables refuses");
+    assert_eq(syserr_kind(s2), SIGIL_ERR_NOT_SUPPORTED, "...as not supported, not for a missing or empty directory");
+    # 3.15.1: with files that exist, signing gets as far as its own guard, and the kind of the Err
+    # shows it. Without the guard the missing uname(2) stops it, one step before the sign-file paths.
+    var smf = scratch_path("rp_module");
+    assert_eq(_rp_put(smf, "x", 1), 1, "a file to stand for the module, the key and the certificate");
+    var s3_tag, s3 = secureboot_sign_module(smf, smf, smf);
+    assert_eq(is_err_result(s3_tag), 1, "secureboot_sign_module refuses");
+    assert_eq(syserr_kind(s3), SIGIL_ERR_NOT_SUPPORTED, "...as not supported, before any sign-file path is tried");
 
     test_group("IMA");
     var i1_tag, i1 = ima_get_status();
@@ -189,6 +215,8 @@ fn _rp_windows(): i64 {
     vec_push(rules, ima_rule_new(IMA_MEASURE, IMA_BPRM_CHECK));
     var i3_tag, i3 = ima_write_policy(rules);
     assert_eq(is_err_result(i3_tag), 1, "ima_write_policy refuses");
+    var g6_tag, g6 = ima_verify_file_integrity(scratch_path("rp_absent"));
+    assert_eq(syserr_kind(g6), SIGIL_ERR_NOT_SUPPORTED, "ima_verify_file_integrity refuses before it looks for the file");
 
     test_group("dm-verity and LUKS");
     assert_eq(dmverity_supported(), 0, "dmverity_supported() is 0 without probing \\sys\\module");
@@ -199,6 +227,10 @@ fn _rp_windows(): i64 {
     if (is_err_result(l2_tag) == 0) { xunlink(l2); }   # a pre-3.13.9 build wrote one: remove it
     var l3_tag, l3 = luks_close("sigilrp");
     assert_eq(is_err_result(l3_tag), 1, "luks_close refuses");
+    var g7_tag, g7 = luks_close("../x");
+    assert_eq(syserr_kind(g7), SIGIL_ERR_NOT_SUPPORTED, "...before it looks at the name");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory is removed");
 
     if (_rp_planted == 1) { _rp_unplant(); }
     return 0;

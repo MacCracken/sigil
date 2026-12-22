@@ -174,6 +174,7 @@ fn main() {
     assert_eq(argon2_hash_into(zarena, ARGON2_TYPE_ID, "pw", 2, "saltsalt", 8, 0, 0, "x", 0 - 1, 1, 64, 1, &tag, 32),
         SIGIL_ERR_INVALID_INPUT, "associated-data length -1 rejected");
     fl_free(zarena);
+
     # On 3.14.0 these two overran the heap (SIGSEGV): the arena argon2_mem_bytes
     # sized for m = 2^54 is 5504 bytes.
     var small = fl_alloc(argon2_mem_bytes(18014398509481984, 1));
@@ -191,6 +192,56 @@ fn main() {
         SIGIL_ERR_INVALID_INPUT, "t = 2^32 rejected");
     assert_eq(argon2id("pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 4294967296),
         SIGIL_ERR_INVALID_INPUT, "T = 2^32 rejected");
+
+    # The entry that is told the arena's size (3.15.1): refused when it is too small, untouched then.
+    test_group("argon2id_into_n checks the arena's length");
+    var nb = argon2_mem_bytes(64, 1);
+    var narena = fl_alloc(nb + 64);
+    memset(narena, 0x5A, nb + 64);
+    memset(&tag, 0x33, 32);
+    assert_eq(argon2id_into_n(narena, nb - 1, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "one byte short: refused");
+    assert_eq(argon2id_into_n(narena, 64 * 1024, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "m * 1024, the size by hand: refused");
+    assert_eq(argon2id_into_n(narena, 0, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "length 0: refused");
+    assert_eq(argon2id_into_n(narena, 0 - 1, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "a negative length: refused");
+    assert_eq(argon2id_into_n(0, nb, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "no arena: refused");
+    assert_eq(argon2id_into_n(narena, nb, "pw", 2, "saltsalt", 8, 1, 18014398509481984, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "m = 2^54, whose arena size is the lane alone: refused");
+    assert_eq(argon2id_into_n(narena, nb, "pw", 2, "saltsalt", 8, 1, 64, 0, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "parallelism 0: refused");
+    var untouched = 1;
+    var ni = 0;
+    while (ni < nb + 64) { if (load8(narena + ni) != 0x5A) { untouched = 0; } ni = ni + 1; }
+    ni = 0;
+    while (ni < 32) { if (load8(&tag + ni) != 0x33) { untouched = 0; } ni = ni + 1; }
+    assert_eq(untouched, 1, "no refusal wrote to the arena or the tag");
+    assert_eq(argon2id_into_n(narena, nb, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32), SIGIL_ERR_NONE,
+        "exactly argon2_mem_bytes: accepted");
+    assert_streq(hex_encode(&tag, 32),
+        "85d38291f6074e3d229d39a1b90868665550dcdfd49d0e728e46b0590688640a", "the OpenSSL vector above");
+    ni = nb;
+    while (ni < nb + 64) { if (load8(narena + ni) != 0x5A) { untouched = 0; } ni = ni + 1; }
+    assert_eq(untouched, 1, "and nothing past that length is written");
+    assert_eq(argon2id_into_n(narena, nb + 64, "pw", 2, "saltsalt", 8, 1, 64, 1, &tag, 32), SIGIL_ERR_NONE,
+        "a larger arena: accepted");
+    fl_free(narena);
+    # The length asked for follows m and p. The arena here is large enough for every call, so that a
+    # check which forgets one of them fails a row and not the heap.
+    narena = fl_alloc(argon2_mem_bytes(128, 1));
+    assert_eq(argon2id_into_n(narena, argon2_mem_bytes(64, 1), "pw", 2, "saltsalt", 8, 1, 128, 1, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "m = 128 in an arena for m = 64: refused");
+    nb = argon2_mem_bytes(45, 4);
+    assert_eq(argon2id_into_n(narena, nb - 1, "pw", 2, "saltsalt", 8, 3, 45, 4, &tag, 32),
+        SIGIL_ERR_INVALID_INPUT, "m = 45, p = 4, one byte short: refused");
+    assert_eq(argon2id_into_n(narena, nb, "pw", 2, "saltsalt", 8, 3, 45, 4, &tag, 32), SIGIL_ERR_NONE,
+        "m = 45, p = 4, exactly argon2_mem_bytes: accepted");
+    assert_streq(hex_encode(&tag, 32),
+        "d7f858959f1aba23692548f5013f1b998a32b5428d6a273475499971ffe151fd", "and OpenSSL's tag for t = 3");
+    fl_free(narena);
 
     return assert_summary();
 }

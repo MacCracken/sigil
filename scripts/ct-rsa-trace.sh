@@ -2,12 +2,17 @@
 # ct-rsa-trace.sh — RSA signing must execute the same instructions whatever the key (3.14.2,
 # architecture note 006).
 #
-# Runs tests/ct_rsa_trace.cyr under qemu-x86_64 one instruction at a time and compares the whole
-# sequence of executed addresses between two keys and two messages, for PKCS#1 v1.5, for PSS, and
-# for a key without CRT parameters. One key of each of these pairs has private numbers a byte short.
-# A fourth pair makes 32 signatures a key, with 128-bit keys: blinding makes most branches taken once a
-# signature a coin toss, which one signature a key often misses. A branch that goes one way in all but a
-# few percent of signatures can still be missed.
+# Runs tests/ct_rsa_trace.cyr under qemu-x86_64 and compares the whole sequence of executed blocks (by
+# address) between two keys and two messages, for PKCS#1 v1.5, for PSS, and for a key without CRT
+# parameters. A block is straight-line code up to the next branch, call or return, so the same blocks
+# are the same instructions. (Through 3.15.0 each instruction was logged, which took CI seven minutes.)
+# One key of each of these pairs has private numbers a byte short.
+# Two more pairs, with 128-bit keys, make 256 signatures a key, with CRT parameters and without
+# (3.15.1): blinding makes most branches taken once a signature a coin toss, which one signature a key
+# often misses. A branch that goes one way in all but one signature in a thousand can still be missed.
+# So can one on a single key bit that both keys of each pair share, and a divide of a secret takes the
+# same blocks whatever its time: scripts/ct-census.sh counts the branches and divides. A repeated string
+# instruction (rep movsb) is one block for any length on newer qemu; sigil has none.
 # Left out of the comparison: bn_modinv, which is variable-time by design and inverts a value blinded
 # with fresh randomness (the trace cannot see whether it still is, so the source is checked for that);
 # and the marker functions and main, which differ by construction.
@@ -15,13 +20,13 @@
 # it passes scripts/ct-census.sh. Read the diff for those.
 #
 # CI runs it (the rsa-trace job, 3.15.0). Run it here first when src/bignum.cyr or
-# src/rsa.cyr changes, and after a toolchain bump. The four pairs run side by side and take about a
-# minute and a half on four cores.
+# src/rsa.cyr changes, and after a toolchain bump. The five pairs run side by side.
 #
 # Usage: sh scripts/ct-rsa-trace.sh     exit 0 = identical, 1 = different, or bn_modinv is called
 # in another way than below, 2 = cannot run
 set -eu
 cd "$(dirname "$0")/.."
+LC_ALL=C; export LC_ALL        # gawk reads the log twice as fast as in a UTF-8 locale
 for tool in qemu-x86_64 sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || { echo "ct-rsa-trace: $tool not found" >&2; exit 2; }
 done
@@ -53,15 +58,18 @@ W="$WORK/$1"
 mkdir "$W" || return 2
 arc=0
 # A plain pipe, so that neither side waits for one that never came up. The probe prints nothing.
-{ qemu-x86_64 -one-insn-per-tb -d exec,nochain -D /dev/stdout "$WORK/probe" "$1" || echo $? >"$W/prc"; } |
+{ qemu-x86_64 -d exec,nochain -D /dev/stdout "$WORK/probe" "$1" || echo $? >"$W/prc"; } |
 awk -v out="$W" -v what="$2" '
-  function isaddr(s) { return s ~ /^[0-9a-f]+$/ }
   function pad(s) { while (length(s) < 16) s = "0" s; return s }
-  # s + 5 for a 16-digit hex string: the return address of the 5-byte call at s
-  function plus5(s,   i, d, c, r, H) {
-    H = "0123456789abcdef"; c = 5; r = ""
-    for (i = 16; i >= 1; i--) { d = index(H, substr(s, i, 1)) - 1 + c; c = (d > 15); if (c) d -= 16; r = substr(H, d + 1, 1) r }
-    return r
+  # The index of the function that address pc is in.
+  function func_of(pc,   j, k) {
+    k = 0; for (j = 1; j <= ns; j++) if ((start[j] "") <= pc && (start[j] "") > (start[k] "")) k = j
+    return k
+  }
+  # lo, hi = the addresses of that function: its own start and the next one.
+  function caller(pc,   j) {
+    lo = start[func_of(pc)] ""; hi = "g"
+    for (j = 1; j <= ns; j++) if ((start[j] "") > lo && (start[j] "") < hi) hi = start[j] ""
   }
   # 1: the symbol map, "address name"
   FNR == NR {
@@ -72,11 +80,12 @@ awk -v out="$W" -v what="$2" '
     if ($2 == "main") mainlo = a ""
     next
   }
-  # 2: qemu -d exec, "Trace 0: 0x... [flags/pc/...]"
+  # 2: qemu -d exec, a line per executed block: "Trace 0: 0x... [flags/pc/...]"
   FNR == 1 { FS = "/"; $0 = $0 }
   NF >= 3 {
     pc = $2 ""
     if (pc in mark) {
+      if (skip) lost = 1                                # never came back from bn_modinv
       bank()
       region = mark[pc]
       if (region == "A" && ++as > 1) region = ""
@@ -84,10 +93,11 @@ awk -v out="$W" -v what="$2" '
       inmark = 1; prev = pc; next
     }
     if (region == "") { prev = pc; next }
-    if (skip != "") { if (pc != skip) { cut[region]++; next } skip = "" }
+    # bn_modinv is over when a block of the function that called it, lo to hi, runs again.
+    if (skip) { if (pc < lo || pc >= hi) { cut[region]++; next } skip = 0 }
     if (pc >= mainlo) { inmark = 0; prev = pc; next }   # main is the last function in the image
     if (inmark) { prev = pc; next }                     # the rest of the marker itself
-    if (pc == inv) { skip = plus5(prev); cut[region]++; next }
+    if (pc == inv) { skip = 1; caller(prev); cut[region]++; next }
     print pc | cmd
     h[pc]++; prev = pc
   }
@@ -101,20 +111,19 @@ awk -v out="$W" -v what="$2" '
     for (i = 1; i <= 2; i++) {
       r = substr("AB", i, 1); if (n[r]) close("sha256sum > " out "/" r)
       dig[r] = ""; if ((getline line < (out "/" r)) > 0) { split(line, t, " "); dig[r] = t[1] }
-      printf "%s %s  %d instructions  %s  (%d in bn_modinv left out)\n", what, r, n[r], substr(dig[r], 1, 24), cut[r]
+      printf "%s %s  %d blocks  %s  (%d in bn_modinv left out)\n", what, r, n[r], substr(dig[r], 1, 24), cut[r]
     }
     bad = 0; x = "A"; y = "B"
-    if (n[x] <= 1000000 || n[y] <= 1000000 || dig[x] == "" || dig[y] == "") {
+    if (lost || n[x] <= 100000 || n[y] <= 100000 || dig[x] == "" || dig[y] == "") {
       bad = 2; print "ERROR: " what ": no full trace of both keys, so nothing was compared"
     } else if (n[x] == n[y] && dig[x] == dig[y]) print what ": identical"
     else {
       bad = 1; print "ERROR: " what ": the two keys ran different instructions"
       for (pc in seen) if (hits[x, pc] != hits[y, pc]) {
-        k = 0; for (j = 1; j <= ns; j++) if ((start[j] "") <= pc && (start[j] "") > (start[k] "")) k = j
-        dif[name[k]] += hits[x, pc] - hits[y, pc]; touched[name[k]] = 1
+        k = func_of(pc); dif[name[k]] += hits[x, pc] - hits[y, pc]; touched[name[k]] = 1
       }
-      k = 0; for (f in touched) { k++; printf "   %s: %+d instructions\n", f, dif[f] }
-      if (!k && dig[x] != dig[y]) print "   each address ran as often for both keys, in another order: run this again to see where"
+      k = 0; for (f in touched) { k++; printf "   %s: %+d blocks\n", f, dif[f] }
+      if (!k && dig[x] != dig[y]) print "   each block ran as often for both keys, in another order: run this again to see where"
     }
     exit bad
   }' "$WORK/syms" - || arc=$?
@@ -124,12 +133,13 @@ return "$arc"
 trace 1 "PKCS#1 v1.5" >"$WORK/1.out" & P1=$!
 trace 2 "PSS" >"$WORK/2.out" & P2=$!
 trace 3 "PKCS#1 v1.5 without CRT" >"$WORK/3.out" & P3=$!
-trace 4 "32 small signatures" >"$WORK/4.out" & P4=$!
+trace 4 "256 small signatures" >"$WORK/4.out" & P4=$!
+trace 5 "256 small signatures without CRT" >"$WORK/5.out" & P5=$!
 rc=0
-for p in $P1 $P2 $P3 $P4; do
+for p in $P1 $P2 $P3 $P4 $P5; do
   one=0
   wait "$p" || one=$?
   if [ "$one" -gt "$rc" ]; then rc=$one; fi
 done
-cat "$WORK/1.out" "$WORK/2.out" "$WORK/3.out" "$WORK/4.out" || rc=2
+cat "$WORK/1.out" "$WORK/2.out" "$WORK/3.out" "$WORK/4.out" "$WORK/5.out" || rc=2
 exit "$rc"

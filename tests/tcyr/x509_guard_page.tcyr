@@ -10,6 +10,8 @@
 # The shape here is that page boundary: each input is copied so its LAST byte is the last byte
 # of a readable page, and the next page is PROT_NONE. A read of der[der_len] faults (the test
 # dies with SIGSEGV instead of reporting). Every input must parse to 0 (malformed), not fault.
+# The "pages" are 64 KiB (3.15.1): a whole number of pages on every host. They were 4 KiB, which
+# mprotect refuses on arm64 macOS (16 KiB pages), so there the test had no guard.
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
 include "lib/freelist.cyr"
@@ -42,11 +44,13 @@ include "src/ecdsa_p384.cyr"
 include "src/x509.cyr"
 include "src/rsa.cyr"
 
+enum GuardPage { _GP = 65536; }
+
 var _page = 0;   # base of a readable page followed by a PROT_NONE page
 
 # Parse `n` bytes of `src` placed flush against the guard page. Returns x509_parse's answer.
 fn _parse_at_guard(src, n): i64 {
-    var p = _page + 4096 - n;
+    var p = _page + _GP - n;
     memcpy(p, src, n);
     var c = x509_cert_alloc();
     return x509_parse(p, n, c);
@@ -54,9 +58,14 @@ fn _parse_at_guard(src, n): i64 {
 
 fn main(): i64 {
     alloc_init();
-    _page = mmap_anon(8192);
+    _page = mmap_anon(2 * _GP);
     assert(_page != 0, "two anonymous pages");
-    assert_eq(cyr_mprotect(_page + 4096, 4096, PROT_NONE), 0, "the second page is PROT_NONE");
+    #ifdef CYRIUS_TARGET_WIN
+    println("  SKIP: the guard page (no mprotect on Windows); every answer below is still checked");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    assert_eq(cyr_mprotect(_page + _GP, _GP, PROT_NONE), 0, "the second page is PROT_NONE");
+    #endif
 
     test_group("x509_parse: an empty TBSCertificate ends at the buffer (Finding 20)");
     # The audit's repro, byte for byte: Certificate SEQUENCE len 2 { TBS SEQUENCE len 0 }.

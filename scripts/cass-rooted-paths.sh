@@ -7,11 +7,12 @@
 # On Windows a rooted POSIX path is drive-relative ("/dev/tpmrm0" is C:\dev\tpmrm0), so every
 # helper in tpm_core / ima_core / secureboot_core / dmverity / luks that probes, opens or spawns
 # one asks agnosys_rooted_paths_untrusted() first and fails closed (CLAUDE.md "No rooted POSIX
-# path on Windows"). An UNPLANTED run only notices a regression in that helper itself: with
-# nothing at the drive root, a probe whose guard was dropped finds nothing and the row stays
-# green. Only the PLANTED run — every probed path created at the root of the current drive
-# first — catches a dropped per-site guard (measured: removing tpm_detect's guard alone leaves
-# the unplanted run 22/0 and turns two planted rows red). So run this, and require it green,
+# path on Windows"). The PLANTED run, with every probed path created at the root of the current
+# drive first, fails when any one of those guards is dropped, but for ima_read_measurements', whose
+# code is not compiled on Windows. The UNPLANTED run misses six of them (tpm_detect, the tool
+# lookup and secureboot_detect_state, ima_get_status, ima_write_policy, dmverity_supported): with
+# nothing at the drive root, a probe without its guard finds nothing. Measured at 3.15.1, dropping
+# each of the 17 alone; before it, nine of them passed both runs. So run this, and require it green,
 # whenever any of those five modules changes.
 #
 # What it does: builds the test for PE with the pinned toolchain (`cyrius build --win`), copies

@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.1] - 2026-12-22
+
+The rest of 3.15.x. Three more unused public functions are gone, Argon2 has an entry that checks the caller's buffer, and the test
+suite ran on real aarch64 Linux, macOS and Windows machines. The pin stays cyrius 6.8.0. No signature, hash or parser answers
+differently.
+
+### Breaking
+
+- **Removed, with no caller in sigil, cyrius or the 19 consumers looked at:**
+  - `agnosys_json_emit_cstr_or_null(sb, c)`. Its only callers, the three status writers, are derived since 3.15.0. Instead: the
+    stdlib's `str_builder_add_json_cstr(sb, c)`, which writes the same bytes.
+  - `agnosys_cstr_starts_with(str, prefix)`. Instead: `strlen(str) >= n && memeq(str, prefix, n) == 1` with
+    `n = strlen(prefix)`, or the stdlib's `str_starts_with` for two `Str`s.
+  - `der_set(dvs)`. Instead: `var s = der_seq(dvs); if (s != 0) { store8(dv_ptr(s), 0x31); }`.
+
+### Added
+
+- **`argon2id_into_n(mem, mem_len, ...)`** is `argon2id_into` with the length of the caller's arena. It answers
+  `SIGIL_ERR_INVALID_INPUT` and writes nothing when that is less than `argon2_mem_bytes(m_cost, parallelism)`. `argon2id_into`
+  cannot see how long the arena is and would write past its end; `m_cost * 1024`, the obvious size to compute by hand, is about
+  5.5 KB too few. Existing callers need no change.
+
+### Changed
+
+- **`scripts/ct-rsa-trace.sh` takes 13 to 15 seconds instead of about 97** on a 24-core machine (48 if the shell's locale was C). It
+  logs each block of straight-line code instead of each instruction, which is the same comparison with far fewer lines. In CI the
+  3.15.0 job took seven minutes, not the one to two that entry says.
+  - It also sees more. Each small key signs 256 times instead of 32, and a fifth pair does the same without CRT values, where each
+    key signed only once. A branch taken in one signature in a hundred no longer gets past it on either path.
+- **`scripts/ct-census.sh` covers RSA signing from the four public functions down** (30 roots; 129 functions on x86_64, 131 on
+  aarch64), but for the inverse of a blinded value, the call that fetches random bytes and the hashing of the message. A branch on
+  a single key bit, or a divide of a key, passed both checks before.
+  - The entry functions of the other algorithms are still outside it, among them AES key expansion, HMAC, the ECDSA nonce and the
+    Ed25519 worker. They always were; the table says so now.
+- Twenty leaks were planted, the signer of 3.14.11 among them. The trace or the census refuses each.
+- `dist/sigil-secureboot.cyr` no longer needs the stdlib's `str`.
+- CI has four new checks and a stricter one, each shown to fail on its fault:
+  - A function that claims a one-time init allocates only through `_sigil_table_alloc`, since `alloc_reset()` takes other memory
+    back. On 3.14.4's source it names ten of the places 3.14.5 repaired. It does not see a helper that allocates, as
+    `ed25519_init`'s did.
+  - `privkey.cyr` decodes PEM with the constant-time decoder only.
+  - `secureboot_core.cyr` builds with just the modules its header names (`tests/secureboot_alone.cyr`).
+  - The `.deps` file beside each profile, which lists the stdlib modules it needs, is compared with a fresh one. Only the bundle was.
+  - No test uses the stdlib's `test_scratch()`, which writes to the current directory. `audit_log.tcyr` did.
+- The headers of `secureboot_core`, `tpm_core`, `ima_core`, `dmverity` and `luks` name every module they need. A program built from
+  those lists did not compile.
+
+### Tests
+
+- **The whole suite ran natively**, on a Raspberry Pi 4 (aarch64 Linux), an Apple M5 Pro (arm64 macOS), an Intel Mac (x86_64
+  macOS) and a Windows PC, where only qemu, wine and single tests had been used for most of it since 3.13.9. It found no fault in
+  sigil, and four in the tests:
+  - `x509_guard_page` assumed pages of 4 KB. arm64 macOS has 16 KB pages, so the test uses 64 KB now. Windows has no `mprotect` in
+    the stdlib: the test still checks its answers there, but a read past the end of a certificate shows only on Linux and macOS.
+  - `verify_hardening` wrote a Windows path into JSON without doubling the backslashes, and then crashed on the record it did not
+    get back.
+  - `errno_peer` waited for ever on Windows, where the stdlib has no `pipe()`: it read the console instead. That part is skipped
+    there now.
+  - A time limit in `cms` was too tight for a Windows machine with no idle CPU: 120 ms against 100. It is 400 ms now; without the
+    step limit it guards, the search takes about 600 ms on the fastest of these machines.
+- Rows that compare times can still fail when tests run side by side. On the Windows PC one in `ecdsa_sign_timing` did, and passed
+  twelve times out of twelve alone, with equal times for both keys.
+- On Windows itself, for the first time: a second `alog_save` appends, a smaller trust store saved over a larger one leaves nothing
+  of the old one, `file_read_whole` and the trust store read from a read-only volume, and the entropy probe passes. The first two
+  have rows on every target now.
+- `rooted_paths.tcyr` notices when any of the 17 Windows guards is dropped, but for `ima_read_measurements`, whose code is not
+  compiled there. It missed nine: a second refusal, often with the same kind of error, stood behind them.
+- Two rows that check that `tpm_seal` leaves no plaintext on Windows looked for a file name sigil has not used since 3.14.1. They
+  check now that the directory is still empty.
+
+### Not changed
+
+- **Authenticode chain mode keeps refusing a signer whose certificate is a CA, the anchor included** [AUTH-4], by the maintainer's
+  decision. Direct mode (`authenticode_pe_verify`) accepts a certificate that is itself the anchor.
+
 ## [3.15.0] - 2026-12-22
 
 Certificates with short RSA keys and TDX quotes with a P-384 attestation key are refused, some unused public functions are gone,
