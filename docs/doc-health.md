@@ -6,7 +6,11 @@ type: state
 
 # Documentation Health — sigil
 
-> **Last refresh**: 2026-12-21 (**3.14.11 — bundles that compile together, ECDSA with SHA-512, IMA's `policy_loaded`**).
+> **Last refresh**: 2026-12-21 (**the roadmap by version**, after 3.14.11). Rows refreshed: `roadmap.md` (rewritten: 16
+> finished items removed, the rest under 3.15.x to 3.20.x), `state.md` (its own copy of the backlog removed), one stale
+> sentence in `README.md`.
+>
+> **Prior refresh**: 2026-12-21 (**3.14.11 — bundles that compile together, ECDSA with SHA-512, IMA's `policy_loaded`**).
 > Rows refreshed: `README.md` and `SECURITY.md` (one line each), `CHANGELOG.md`, `VERSION`, `cyrius.cyml`, `docs/sources.md`,
 > the architecture README and the new note 007, `roadmap.md`, `state.md`, and Tier 6 (three issues archived, none open). The
 > rest of the per-file Tier tables were **not** re-inventoried.
@@ -423,7 +427,7 @@ reserved for the first cycle of a day.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `roadmap.md` | 2026-12-21 | ✅ Fresh | **Rewritten at 3.14.1**: open work only, grouped as decisions, verification, cyrius, consumers, backlog and accepted residuals; closed cycles live in the CHANGELOG. |
+| `roadmap.md` | 2026-12-21 | ✅ Fresh | **Rewritten after 3.14.11**: open work only, grouped by version (3.15.x to 3.20.x, on demand, 4.0), then cyrius, consumers and accepted residuals; closed cycles live in the CHANGELOG. |
 | `state.md` | 2026-12-21 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh --write --count` for the counted fields, prose by hand (3.14.1). |
 | `3.0-handoff-2026-04-22.md` | 2026-04-22 | 📦 Archive | Frozen by design — closed-cycle handoff doc. |
 | `3.0-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |

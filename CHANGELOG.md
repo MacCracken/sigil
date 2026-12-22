@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The [roadmap](docs/development/roadmap.md) is grouped by version**, 3.15.x to 3.20.x, then on demand and 4.0. Each of its 64
+  items was checked against the source, cyrius 6.8.0 and the consumers' repositories; 48 stay open. The 16 removed, and what
+  closed them:
+  - cyrius 6.7.19: one work budget for the TLS path builder's search, `thread_local_init`'s block off the bump heap,
+    `thread_local_alloc` as an atomic claim, and `thread_join` freeing a thread's block (3,000 threads, no growth on 6.8.0).
+  - cyrius 6.7.22: a clock that reads 0 fails a TLS handshake, distrusted certificates are matched by what was signed, Keccak
+    is 1.86x faster, and its TLS handshake tests run on Windows.
+  - cyrius, seen on 6.8.0: `#derive(Serialize, writer)` with C-string fields, `sys_uname` on Linux, macOS and agnos, zeroed
+    static data left out of the binary, cyrfmt on `dist/sigil.cyr`, and `#skip-lint` for a long line. sigil's own half of the
+    first three and the last is now on the roadmap as work of ours.
+  - Here: sakshi is used by `src/log.cyr` since 3.14.9, and the Windows rooted-path run was green at 3.14.11.
+  - Consumers: cyrius 6.8.0 carries 3.14.10 and dropped its lane test; libro checks its timestamp tokens with `cms_verify` and
+    matches them to the hash.
+
 ## [3.14.11] - 2026-12-21
 
 Three open issues repaired, two of them libro's. Any two sigil bundles compile together again, ECDSA with SHA-512 is

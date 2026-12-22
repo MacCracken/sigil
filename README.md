@@ -494,8 +494,8 @@ secret-exponent (constant-time ladder) and public-exponent forms — `rsa2048_ve
 `ed25519_verify` 6.425 → 5.146 ms, and `ecdsa_p256_verify` **9.732 ms — below the
 ≤ 10 ms target ADR 0006 had parked as not reachable** (ML-DSA and SHA-256 held
 flat as controls). **ADR 0006 is deliberately not superseded by that**: the
-crossing is narrow (~7 %) and single-host, and the target's disposition is an
-open call, tracked in [the roadmap](docs/development/roadmap.md). What changed
+crossing is narrow (~7 %) and single-host. The maintainer closed the target as met
+at 3.14.2 (2.43 ms at 3.14.1). What changed
 is the ADR's *premise* — it named a hand-written asm multiply as gated on
 upstream cyrius work, and a leaf multiply turned out to need no such gate. See
 [ADR 0008](docs/adr/0008-native-asm-multiply-and-public-modexp.md).

@@ -257,29 +257,8 @@ crypto path is race-free** (concurrent-TLS crash fixed at 3.9.6 via auto-lane
 banking; streaming Poly1305 / ECDSA P-256/P-384 sign+verify+DER / bignum / rsa /
 tls12_prf banked at 3.9.7; latent DER-wrapper race + RSA-sign residue closed).
 
-**Carried-forward roadmap Backlog (genuinely open — do NOT bury), as of 3.13.2:**
-retire-sysinfo;
-scatter-store (parked, moot); CLMUL-GHASH (re-scope); ML-KEM-768; the
-`#derive(Serialize)` switch (two hand-written serializers); the 4.0 removal of the
-heap-allocating trust constructors; the Windows `cass` runs (the 3.7.15 entropy
-acceptance and the three 6.6.6-pin checks) and the mabda / yukti re-vendor; the UEFI
-Secure Boot firmware-interop gate; the honest 3.10/3.11 gap in `benches/history.csv`;
-a possible full `asm{}` CIOS inner loop; the cyrlint line-length carve-out (waits on a
-per-line allow); the cyrfmt size cap on `dist/sigil.cyr` (upstream);
-and the one open issue, L23 (needs an IMA host). (Closed at 3.14.2 by the maintainer: the
-ADR 0006 target, met; the catch-up audit for 3.12.3–3.12.7, since the 3.14.1 audit read every
-module; and 3.12.7's assertion count, which stays recorded as not reproduced: 1,730 claimed,
-1,665 measured.) (Until 3.13.2 this list still named
-the TDX/SGX in-quote PCK chain walk, found already shipped at 3.8.0, and
-retire-bank-indexing, folded into 3.14.0.) **Note the gate correction:** several of these were recorded
-as "blocked on the cyrius `asm` global-symbol pseudo" — 3.12.2 showed a *leaf*
-`asm{}` block needs no such pseudo, so that gate is weaker than recorded and
-each affected item needs re-scoping rather than continued parking. CLMUL-GHASH
-is the one that may genuinely still need it (a precomputed H-table wants
-global-symbol access, unlike a leaf multiply), and PCLMULQDQ *is* an optional
-ISA extension, so it also needs the full CPUID-probe machinery `mul64.cyr`
-could skip. See [`roadmap.md`](roadmap.md) "Outstanding work" for the
-authoritative list.
+**What is open is in [`roadmap.md`](roadmap.md), and only there**, grouped by version (3.15.x to 3.20.x) since
+2026-12-21. This page used to carry its own copy of the backlog, which had fallen behind it.
 
 When a cycle is opened, list each work-item bite here as it
 moves through `pending → in_progress → completed`. The release
@@ -369,12 +348,5 @@ cores' rooted POSIX paths on Windows — and fixed it.)
 "gated on the cyrius native-TLS slot" — Poly1305, ChaCha20, ChaCha20-Poly1305
 AEAD, X25519 — has all **shipped** (3.5 arc), and the concurrent-crypto banking
 arc (3.6 parallel verify → 3.9.7 full thread-safety) is **complete**: every
-reachable concurrent crypto path is race-free. The remaining items are roadmap
-**Backlog**, not blockers — the exotic EC ≤ 10 ms levers (asm / alt point
-representation, ADR 0006 — whose asm-multiply premise 3.12.2 disproved) and
-the TDX/SGX in-quote PCK X.509 chain walk, plus retire-bank-indexing /
-scatter-store / CLMUL-GHASH / ML-KEM-768. Of the items recorded as "blocked on
-absent cyrius `asm` global-symbol / thread-local-array features", the
-`asm`-global-symbol half is **weaker than recorded** — see the Backlog note
-above. See
-[`roadmap.md`](roadmap.md) for the full Backlog inventory.
+reachable concurrent crypto path is race-free. The remaining items are planned work, not
+blockers: see [`roadmap.md`](roadmap.md).
