@@ -49,8 +49,8 @@ Severity definitions (from CLAUDE.md):
 In scope:
 
 - Timing side-channels, **cache timing by a co-located attacker
-  included** (since 3.15.0): a branch, a loop count or a memory
-  address that depends on a secret, in any function that handles
+  included** (since 3.15.0): a branch, a loop count, a divide or a
+  memory address that depends on a secret, in any function that handles
   one. The cases sigil knows about are listed under
   [Known timing exceptions](#known-timing-exceptions); anything
   that is not on that list is a bug, so please report it
@@ -274,9 +274,9 @@ entries).
   process or another guest, and measure sigil's timing and its
   use of shared caches. Through 3.14.11 this was out of scope
   (sigil assumed a single tenant).
-- Not covered: instructions whose own time depends on their
-  operands (the Hertzbleed class), power and electromagnetic
-  measurement, and an attacker who can read the process's memory.
+- Not covered: instructions other than divides whose own time
+  depends on their operands (the Hertzbleed class), power and
+  electromagnetic measurement, and an attacker who can read the process's memory.
 
 ### Known timing exceptions
 
@@ -286,13 +286,22 @@ handles a secret, and by comparing traces of the same operation with
 different secrets
 ([audit](docs/audit/2026-12-21-3.15.0-audit.md)).
 
-Three things are not exceptions. The length of an input a caller
-passes (a message, a password, an HMAC key) is treated as public. So
-is the content hash of an artifact: the verifier looks it up in its
-trust store and revocation list and writes it to its audit log. And a
-few branches depend on a value that tells nothing about a key: an ECDSA
-nonce candidate that is thrown away, the inverse in RSA blinding, a
-message digest compared with the curve's order.
+These are not exceptions, because sigil treats them as public:
+
+- The length of an input a caller passes (a message, a password, an
+  HMAC key), and the byte lengths of an RSA modulus and of its two
+  primes.
+- The content hash of an artifact: the verifier looks it up in its
+  trust store and revocation list and writes it to its audit log.
+- Whether an operation succeeded, which it tells its caller: a tag
+  that does not match, a private key out of range, an all-zero shared
+  secret. The check itself must not show where two values differ.
+- Where a malformed input stops being valid hex, base64 or DER.
+- A few values that tell nothing about a key: an ECDSA nonce candidate
+  that is thrown away, the inverse in RSA blinding, a message digest
+  compared with the curve's order.
+
+The exceptions:
 
 - **AES in software** looks up its S-box by key and state bytes.
   The key schedule does so on every machine. The cipher itself does
@@ -309,13 +318,23 @@ message digest compared with the curve's order.
   by rejection sampling, so its timing shows which random nibbles
   were thrown away, not the values that were kept.
 - **Argon2d, and Argon2id after its first half pass,** choose which
-  block to read from the password's own data. RFC 9106 defines them
-  so; Argon2i does not.
+  block to read from the password's own data. To do so they divide by
+  the length of a lane, and with more than one lane by the lane count.
+  RFC 9106 defines them so; Argon2i does not.
 - **Reading a private key** shows the encoded length of each of its
   integers. DER drops leading zero bytes and puts one zero byte in
   front of a number whose top bit is set. So what shows is whether the
   top bit of `d`, `dP`, `dQ` and `qInv` is set, and how many of their
   top bytes are zero (usually none). Using the key does not show it.
+
+Two that this list did not name were fixed in 3.15.2:
+
+- ML-DSA-65 signing showed, for a candidate with too many hints (about
+  one signature in 250), which coefficients of that unpublished
+  candidate needed a hint, and in which direction.
+- Argon2d and Argon2id with one lane divided a number made from the
+  password's data by the lane count, 1, which chooses nothing. On many processors a divide takes longer for a
+  larger number.
 
 Up to 3.14.11 there were two more, both fixed in 3.15.0:
 

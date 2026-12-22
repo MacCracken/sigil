@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.2] - 2026-12-22
+
+The constant-time check now starts at the public functions that take a secret for every algorithm, not only for RSA signing.
+Reading the roughly 270 functions that added turned up two small timing leaks, both fixed. The pin stays cyrius 6.8.0. No
+signature, hash or key comes out differently, and no public function changes.
+
+### Security
+
+- **ML-DSA-65 signing no longer shows the hints of a rejected candidate** (LOW). Signing repeats until a candidate passes. About
+  one signature in 250 rejects one because it needs too many hints, and `mldsa_make_hint` branched on each coefficient, so timing
+  could show which coefficients of that unpublished candidate needed a hint, and in which direction. It is branch-free now.
+  SECURITY.md already listed that timing shows why and where a candidate was rejected; this went further than that text.
+- **Argon2d and Argon2id with one lane no longer divide by the lane count** (LOW). The lane to read from is a number made from the
+  password modulo that count, computed even when there is one lane and nothing to choose. On many processors a divide takes longer
+  for a larger number, so its time showed more than which block is read. With two or more lanes the divide stays, and SECURITY.md
+  names it, with the one that finds the block within a lane.
+- 1,500 signatures and 12 hashes are byte for byte those of 3.15.1, and neither got slower: 1.57 ms a signature and 308 ms a hash
+  (64 MiB, two passes) before and after, the best of six runs each.
+
+### Changed
+
+- **`scripts/ct-census.sh` covers every algorithm from the public functions down**
+  ([audit](docs/audit/2026-12-22-3.15.2-audit.md)): 397 functions on x86_64 and 398 on aarch64, where 3.15.1 had 129 and 131. A
+  branch on a secret in AES key expansion, HMAC, HKDF, the ECDSA nonce, Ed25519 signing, ChaCha20-Poly1305, Argon2 or private-key
+  parsing passed until now, unless it was in one of the inner cores.
+  - It also asks what is missing. A function that is not in the table and calls one that handles a secret (but for the shared
+    helpers that public data goes through too), draws random bytes, or has a parameter named like a secret is an error until the
+    table names it, with a reason.
+  - It counts the calls that the table exempts, and names who may call a helper that is safe with a public value only. In 3.15.1 a
+    second such call, with the key, went unnoticed.
+  - Functions that only hand a key on (the Authenticode and EFI signing wrappers, the LUKS and TPM code that passes it to a tool)
+    are named but not counted, and code compiled only for macOS is not looked at.
+  - It looks at the Windows and agnos builds too, and counts floating-point divides.
+- **SECURITY.md says what sigil treats as public**: the byte lengths of an RSA modulus and its two primes, whether an operation
+  succeeded, and where malformed hex, base64 or DER stops being valid. It behaved so before. Divides are in scope.
+
 ## [3.15.1] - 2026-12-22
 
 The rest of 3.15.x. Three more unused public functions are gone, Argon2 has an entry that checks the caller's buffer, and the test

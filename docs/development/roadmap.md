@@ -3,7 +3,8 @@
 What is still open, by version, and nothing else. Shipped work is in [CHANGELOG.md](../../CHANGELOG.md) (per version),
 [state.md](state.md) ("Recently shipped") and the closed-cycle documents ([3.0](3.0-scope.md), [3.2](3.2-scope.md),
 [3.2 TEE arc](3.2-tee-arc.md)). Grouped by version after 3.14.11 (2026-12-21), each item checked against the source,
-cyrius 6.8.0 and the consumers' repositories. 3.15.x is finished: 3.15.1 closed the last of it.
+cyrius 6.8.0 and the consumers' repositories. 3.15.x is finished: 3.15.1 closed the last
+of it, and 3.15.2 extended the constant-time check to every algorithm.
 
 **The version order is a plan, not a schedule**, approved by the maintainer on 2026-12-21. Nothing starts, moves or drops
 without their approval (CLAUDE.md). In each version, *Decide* needs a yes or no before its work can start, *Build* is ready,
@@ -171,7 +172,7 @@ Re-checked at 3.14.1 and accepted by the maintainer.
 - **AES** key expansion indexes the S-box with key bytes on every host [AEAD-6]. Every timing exception is
   listed in [SECURITY.md](../../SECURITY.md#known-timing-exceptions).
 - **SHA working-variable residue.** The message schedules are wiped per call; the eight working variables are not.
-- **Operand-dependent instruction timing** (Hertzbleed class) and single-trace power analysis.
+- **Operand-dependent instruction timing** other than a divide's (Hertzbleed class) and single-trace power analysis.
 - **The fixed-base comb is indexed by public scalars only**; scatter-store matters only if a secret ever reaches it.
 - **x86 kernels before 5.9** (no FSGSBASE): `crypto_tls_main_init` replaces a thread block the program installed.
 - **`fork()` during a first-use build** leaves the child waiting for a table that is never published.

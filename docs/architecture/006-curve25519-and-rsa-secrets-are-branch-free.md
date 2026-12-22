@@ -26,15 +26,19 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
 ## How it is checked
 
 - **In the compiled code, by a gate (3.14.2).** `scripts/ct-census.sh` builds the library for x86_64
-  and aarch64, disassembles it, and compares the conditional branches and divides of every function
-  reachable from the roots in `scripts/ct-census.txt` (129 functions on x86_64, from 30 roots; the
-  P-curve engine of [note 004](004-secret-ec-scalars-run-on-ec-ct.md) and the AEAD, hash and compare
-  cores included) with the reviewed counts there, where each non-zero one has its reason. For RSA
-  signing the roots are the public functions. For the rest they are the inner cores, so the functions
-  above those (AES key expansion, HMAC, the ECDSA nonce, the Ed25519 worker) are outside, and the
-  table names them. A new helper, an indirect call or a function no longer reached fails it too. It runs in CI and in
-  `scripts/check.sh`, in about four seconds. Codegen is not contract: a toolchain bump can change a
-  count, and the answer is to look at the code, not to edit the row first.
+  (Linux, Windows and agnos) and aarch64, disassembles it, and compares the conditional branches and
+  divides of every function reachable from the roots in `scripts/ct-census.txt` with the reviewed
+  counts there, where each non-zero one has its reason. Since 3.15.2 the roots are the public
+  functions that take or make a secret, for every algorithm, but for those the table names as outside; before, they were the inner cores for
+  all but RSA signing. It runs in CI and in `scripts/check.sh`, in under ten seconds.
+  - It asks about what the table leaves out: a function that calls a covered one (but for `core`,
+    which public data goes through too), draws random bytes or has a parameter named like a secret fails it until it has a row or a line that says why not.
+  - A helper whose branches show its operand is safe with a public value only. The table names its
+    callers (`only`) or the calls that are not followed (`leaf`), with their number.
+  - `outside` functions handle a secret and are not counted: signing wrappers that hand the key on,
+    and the LUKS and TPM code that passes it to a tool. Read their diff.
+  - Codegen is not contract: a toolchain bump can change a count, and the answer is to look at the
+    code, not to edit the row first.
 - **RSA, by trace.** `scripts/ct-rsa-trace.sh`, in CI since 3.15.0 (the `rsa-trace` job): under qemu
   two keys and messages execute the same sequence of 650,000 to 663,000 blocks, which are 21 to 22 M
   instructions, for PKCS#1 v1.5, for PSS and for a key without CRT values. A block is straight-line
@@ -52,8 +56,7 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
     depends on a secret); more often than not, a branch that goes one way in all but one signature in
     a thousand; a branch on a single key bit that both keys of each pair share; the time a divide
     takes; and the length of a repeated string instruction (`rep movsb`) on newer qemu, of which sigil
-    has none. The census covers the single key bit and the divides: since 3.15.1 it starts at the
-    public signing functions. Read the diff for the rest.
+    has none. The census covers the single key bit and the divides. Read the diff for the rest.
 - **In the suite.** `c25519_ct.tcyr` and `bignum_ct.tcyr` check the arithmetic against the old
   code and oracles; `c25519_zeroise.tcyr`, `rsa_sign_hardening.tcyr`, `aead_dead_stack.tcyr`,
   `sha_kdf_residue.tcyr` and `mldsa_kat.tcyr` scan the dead stack. ⚠ A branch put back into the
@@ -64,5 +67,5 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
 - **Equality tests pass on leaky code.** Do not read a green suite as evidence of constant time.
 - **A microbenchmark on fixed operands flatters the branching form** (its predictor learns them):
   `bn_mont_mul_32limb` reads about 10% slower than 3.14.0, while RSA signing is 1.5x faster.
-- **Operand-value-dependent instruction timing** (the Hertzbleed class) and single-trace power are
-  not addressed, here or in `ec_ct.cyr`.
+- **Operand-value-dependent instruction timing** other than a divide's (the Hertzbleed class) and
+  single-trace power are not addressed, here or in `ec_ct.cyr`.
