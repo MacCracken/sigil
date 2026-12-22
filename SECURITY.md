@@ -9,9 +9,9 @@ immediately preceding minor**.
 
 | Version | Supported |
 |---------|-----------|
-| 3.12.x | Yes (current minor) |
-| 3.11.x | Yes (prior minor) |
-| < 3.11.0 | No — upgrade within the 3.x line |
+| 3.15.x | Yes (current minor) |
+| 3.14.x | Yes (prior minor) |
+| < 3.14.0 | No — upgrade within the 3.x line |
 
 Older 2.x versions are no longer supported; the 3.0 cutover
 (2026-05-01) removed the Rust source after parity closeout and
@@ -48,8 +48,12 @@ Severity definitions (from CLAUDE.md):
 
 In scope:
 
-- Timing side-channels in hash comparison, signature
-  verification, or AEAD primitives
+- Timing side-channels, **cache timing by a co-located attacker
+  included** (since 3.15.0): a branch, a loop count or a memory
+  address that depends on a secret, in any function that handles
+  one. The cases sigil knows about are listed under
+  [Known timing exceptions](#known-timing-exceptions); anything
+  that is not on that list is a bug, so please report it
 - Key material leakage (memory residue, logs, error messages)
 - Trust-level bypass or escalation
 - Revocation bypass
@@ -65,7 +69,7 @@ In scope:
   flaws (`src/efi_sigdb.cyr`)
 - Argon2 / BLAKE2b implementation flaws (RFC 9106 / RFC 7693
   conformance) and password-KDF parameter handling
-- TEE attestation verifier flaws (SGX DCAP v3, TDX v4,
+- TEE attestation verifier flaws (SGX DCAP v3, TDX v4 / v5,
   SEV-SNP report verification)
 - Integer overflow in hash/signature/AEAD length handling
 - Path traversal in file operations
@@ -103,11 +107,12 @@ implementation follows the referenced standard:
 - **RSA PKCS#1 v1.5 and RSA-PSS** (verify + sign) — RFC 8017,
   `src/rsa.cyr`, `src/bignum.cyr`. **Secret** exponents
   (`d`, `dp`, `dq`) run on the constant-time Montgomery ladder
-  (`bn_mont_modexp`) with base blinding, CRT, and a Bellcore
-  verify-after-sign fault guard. Since 3.12.2 the **public**
-  exponent runs a separate public-schedule modexp
-  (`bn_mont_modexp_pub` — high-bit scan + conditional multiply
-  instead of the unconditional constant-time multiply); it
+  (`_bn_mont_ladder`), each at a fixed width, with base blinding,
+  CRT, and a Bellcore verify-after-sign fault guard. Since 3.12.2 the
+  **public** exponent runs a separate public-schedule modexp
+  (`_bn_mont_pow_pub`, which `bn_mont_modexp_pub` wraps: high-bit
+  scan + conditional multiply instead of the unconditional
+  constant-time multiply); it
   **must not** be used with a secret exponent. Its three call
   sites all take public exponents: verify's `_rsa_recover_em`,
   the sign path's blinding `r^e`, and the verify-after-sign
@@ -124,7 +129,8 @@ implementation follows the referenced standard:
   **default-on since 3.7.6** (`-D SIGIL_PQC` is now a
   back-compat no-op; needs `lib/keccak.cyr`)
 - **X.509 parser + chain walker** — minimal subset (P-256 /
-  P-384 / Ed25519 / RSA SPKIs; chain links dispatch to
+  P-384 / Ed25519 / RSA SPKIs, an RSA key of at least 2,048 bits
+  since 3.15.0; chain links dispatch to
   ECDSA-SHA256/384/512, Ed25519, or `rsa_pkcs1v15_verify_sha256/384`
   per the issuer key), `src/x509.cyr`
 - **PEM decoder** — RFC 4648 base64, `src/pem.cyr`
@@ -264,10 +270,64 @@ entries).
   Root CA, AMD ARK Root, AGNOS publisher keyring). Sigil never
   trusts an in-quote / in-chain "root copy" — embedded
   self-issued certs are silently dropped before chain verify.
-- Single-tenant deployment for AGNOS — cache-timing attacks
-  from a co-located adversary are out of scope today; queued
-  via the "scatter-store for the fixed-base comb" backlog item
-  if the threat model shifts.
+- An attacker may run code on the same machine, in another
+  process or another guest, and measure sigil's timing and its
+  use of shared caches. Through 3.14.11 this was out of scope
+  (sigil assumed a single tenant).
+- Not covered: instructions whose own time depends on their
+  operands (the Hertzbleed class), power and electromagnetic
+  measurement, and an attacker who can read the process's memory.
+
+### Known timing exceptions
+
+Each of these lets timing or cache use depend on something that is
+not public. They were found for 3.15.0 by reading every module that
+handles a secret, and by comparing traces of the same operation with
+different secrets
+([audit](docs/audit/2026-12-21-3.15.0-audit.md)).
+
+Three things are not exceptions. The length of an input a caller
+passes (a message, a password, an HMAC key) is treated as public. So
+is the content hash of an artifact: the verifier looks it up in its
+trust store and revocation list and writes it to its audit log. And a
+few branches depend on a value that tells nothing about a key: an ECDSA
+nonce candidate that is thrown away, the inverse in RSA blinding, a
+message digest compared with the curve's order.
+
+- **AES in software** looks up its S-box by key and state bytes.
+  The key schedule does so on every machine. The cipher itself does
+  so wherever AES-NI is not used: every aarch64 machine, an x86-64
+  one without AES-NI, and a direct call to `aes256_encrypt_block` /
+  `aes128_encrypt_block` with a key schedule that is not 16-byte
+  aligned. Where a co-located attacker matters, use
+  ChaCha20-Poly1305, which has no table. AES-NI is not enough: every
+  `aes_gcm_*` and `aes_128_gcm_*` call runs the key schedule again.
+- **ML-DSA-65 signing** repeats until a candidate passes. Branches
+  and memory addresses depend on the challenge of every candidate,
+  and on why and where one was rejected, including candidates that
+  are never published. **Key generation** draws the secret vectors
+  by rejection sampling, so its timing shows which random nibbles
+  were thrown away, not the values that were kept.
+- **Argon2d, and Argon2id after its first half pass,** choose which
+  block to read from the password's own data. RFC 9106 defines them
+  so; Argon2i does not.
+- **Reading a private key** shows the encoded length of each of its
+  integers. DER drops leading zero bytes and puts one zero byte in
+  front of a number whose top bit is set. So what shows is whether the
+  top bit of `d`, `dP`, `dQ` and `qInv` is set, and how many of their
+  top bytes are zero (usually none). Using the key does not show it.
+
+Up to 3.14.11 there were two more, both fixed in 3.15.0:
+
+- RSA signing took time proportional to the stored length of `dP` and
+  `dQ`. About one key in 110 has one of them a byte short, and what
+  showed is only that its top byte is zero. No key has to be replaced
+  for it.
+- `hex_encode`, `hex_decode`, `hex_decode_into`, `hex_is_valid` and
+  `u384_from_hex` branched on every digit, which showed whether it was
+  a letter or a number: about one bit of each digit. With an older
+  version, do not pass a key or a token through them where a co-located
+  attacker matters, and consider replacing one that was.
 
 Pre-port Rust crate dependencies (`ed25519-dalek`, `sha2`,
 `subtle`, `rand`) are no longer used. The original Rust source

@@ -157,8 +157,9 @@ All cryptography implemented in Cyrius — no external crypto libraries:
   and a debug QE refused, since 3.14.2). TCB Info, the PCK
   CRLs and the enclave policy stay the caller's
 - **`tdx.cyr`** — Intel TDX v4 and v5 TD-quote parser (Intel's type-6 certification
-  data since 3.14.1; v5's TDX 1.0, 1.5 and extended 1.5 bodies) + verify orchestrators; dispatches on `att_key_type`
-  (P-256 or P-384); `tdx_quote_verify_full` requires Intel's TD-QE identity.
+  data since 3.14.1; v5's TDX 1.0, 1.5 and extended 1.5 bodies) + verify orchestrators for a P-256
+  attestation key (a P-384 one is refused since 3.15.0, as by Intel's own verifier);
+  `tdx_quote_verify_full` requires Intel's TD-QE identity.
   A quote must be trimmed to `636 + signature_data_len` (configfs-tsm pads it)
 - **`sev_snp.cyr`** — AMD SEV-SNP attestation report parser (version 2) +
   `snp_report_verify` + `snp_report_verify_full`, which takes a real AMD KDS
@@ -257,9 +258,8 @@ snapshot:
 
   See [Usage](#usage--stdlib-include-order-36) below for the include order and
   why omitting these is a **runtime** crash under cyrius 6.1.x. Requires
-  **cyrius ≥ 6.4.65** — `lib/thread_local.cyr` itself shipped in 6.0.52, but
-  since 3.12.1 `src/crypto_scratch.cyr` claims its slot from the
-  `thread_local_alloc` slot allocator, which landed in 6.4.65.
+  **cyrius ≥ 6.7.21** (since 3.14.7), and 6.7.23 for the three JSON writers
+  (3.15.0).
 
 ### AGNOS first-party libraries — no git deps
 
@@ -368,10 +368,9 @@ fn main(): i64 {
   lane from that slot, so even a serial `sha256` needed it; since 3.14.0 the
   hashes, MACs, AEADs and curves do not touch it.
 
-> ⚠️ **Omitting any of these is a runtime crash, not a build failure.** Cyrius
-> only *warns* on an undefined function (`undefined function 'thread_local_init'`,
-> `'ct_eq_bytes_lens'`, `'shake256'`, `'random_bytes'`, …) and compiles the call site to a `ud2`
-> trap. Under **cyrius 6.1.x** that means the program builds, then **SIGILLs
+> ⚠️ **Omitting one that your program reaches stops the build**: `undefined function
+> 'ct_eq_bytes_lens' (reachable call site)`, then `refusing to emit binary`. Older compilers
+> only warned and compiled the call site to a `ud2` trap. Under **cyrius 6.1.x** that means the program builds, then **SIGILLs
 > (exit 132)** the moment a crypto path touches the missing symbol — e.g.
 > `sha256("abc")` dies while software `sha1` runs fine. Add the five includes
 > above and the crash disappears. (This was the 3.7.8 fix; see
@@ -381,8 +380,10 @@ fn main(): i64 {
 **not** on that list: since 3.13.3 the bundle includes it itself, so a hand-written include
 list does not need it.
 
-Requires **cyrius ≥ 6.4.65** (`thread_local_alloc`; `lib/thread_local.cyr`
-itself shipped in 6.0.52).
+Requires **cyrius ≥ 6.7.21** since 3.14.7 (`auxv_get`), and **6.7.23** since 3.15.0 for a program
+that writes JSON: `certpin_info_to_json`, `dmverity_status_to_json` and
+`ima_status_to_json` come from `#derive(Serialize, writer)`, a line an older compiler skips as a
+comment, so a program that calls one of them does not build there.
 
 ### Per-primitive distlib profiles
 
@@ -397,13 +398,14 @@ cyrius distlib sha          # dist/sigil-sha.cyr — and likewise:
 # cms  authenticode  secureboot  tpm
 ```
 
-The include rules above still apply: a profile bundles only sigil's own
-modules, never the opt-in stdlib ones.
+Each profile includes the stdlib modules it needs (its Requires block, since
+3.13.10), so an `include` of the profile is enough.
 
-Take **one** bundle per build: they share modules, so a second one redefines
-the first one's functions and the build fails. A consumer that has one and
-needs a little more adds the missing `src/*.cyr` files to its `modules` list
-(after the bundle, in `[lib]` order, `ec_ct` before `ecdsa_p256`).
+Any two bundles compile in one program since 3.14.11. Where they share a module
+the compiler warns `duplicate fn` and the last definition wins, so take them
+from the same tag. Two copies of `dist/sigil.cyr` do not compile. To add to a
+profile, take another profile rather than `src/*.cyr` files: many of those
+include `src/log.cyr` or `src/error.cyr`, paths a consumer does not have.
 
 ## Tests
 

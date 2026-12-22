@@ -6,18 +6,16 @@
 # mod Q) and the signature-encoding world (a1 = high bits, a0 =
 # low bits, h = hint bits).
 #
-# Reference: pq-crystals/dilithium `ref/rounding.c`. We keep the
-# same call shapes; the only Cyrius-specific adaptation is the
-# multi-return idiom — C uses an out-pointer for a0, the
-# single-coefficient `mldsa_power2round` / `mldsa_decompose` expose
-# module globals the caller can read after a call.
+# Reference: pq-crystals/dilithium `ref/rounding.c`. C returns the
+# low part a0 through an out-pointer; here the parts come from pure
+# helpers (`_mldsa_p2r_hi`, `_mldsa_dec_hi`, `_mldsa_dec_lo`: locals
+# only, no globals written; Power2Round's low part is a − (a1 << D)),
+# which is what makes concurrent ML-DSA callers safe (finding M11).
 #
-# ⚠ Those globals make the two single-coefficient calls NOT
-# thread-safe, so nothing on the keygen / sign / verify path uses
-# them. The poly / polyveck wrappers, HighBits, LowBits and UseHint
-# compute through the pure helpers `_mldsa_p2r_hi`, `_mldsa_dec_hi`
-# and `_mldsa_dec_lo` (locals only, no globals written), which is
-# what makes concurrent ML-DSA callers safe (finding M11).
+# 3.15.0 removed the single-coefficient `mldsa_power2round` and
+# `mldsa_decompose`, which left a0 in module globals and so were not
+# thread-safe (finding MLDSA-9). Use `mldsa_high_bits` and
+# `mldsa_low_bits`; for Power2Round, `mldsa_poly_power2round`.
 #
 # All functions operate on i64 values holding the signed-i32
 # range of Z_Q coefficients. Assume inputs are standard
@@ -34,9 +32,6 @@
 # part of pk (lossy, 10 bits/coeff); t0 stays private in sk
 # (13 bits/coeff, balanced).
 
-var _mldsa_p2r_a1 = 0;      # output high part
-var _mldsa_p2r_a0 = 0;      # output low part (balanced)
-
 # Power2Round high part of a ∈ [0, Q). Pure: writes no globals.
 # Standard trick: add 2^{D-1}-1 before the right-shift so the
 # shift rounds to nearest instead of toward zero. Input is
@@ -44,18 +39,6 @@ var _mldsa_p2r_a0 = 0;      # output low part (balanced)
 # part is a − (a1 << D).
 fn _mldsa_p2r_hi(a): i64 {
     return (a + (1 << (MLDSA_D - 1)) - 1) >> MLDSA_D;
-}
-
-# Power2Round (D = 13) of a ∈ [0, Q): returns a1 ∈ [0, 1023] and also leaves a1 / a0 in
-# `_mldsa_p2r_a1` / `_mldsa_p2r_a0`, where a = a1 · 2^13 + a0 and a0 ∈ [-4095, 4096].
-# Those globals make this single-coefficient form not thread-safe, and keep a0 (a t0
-# coefficient in keygen) until the next call; sigil's own paths never call it. Thread-safe
-# use: a0 = a − (returned a1 << 13), without reading the globals.
-fn mldsa_power2round(a): i64 {
-    var a1 = _mldsa_p2r_hi(a);
-    _mldsa_p2r_a1 = a1;
-    _mldsa_p2r_a0 = a - (a1 << MLDSA_D);
-    return a1;
 }
 
 # ================================================================
@@ -75,9 +58,6 @@ fn mldsa_power2round(a): i64 {
 #     we read the i64 sign bit via `(diff >> 63) & 1` and
 #     multiply by Q to pick up the branchless conditional subtract.
 
-var _mldsa_dec_a1 = 0;      # high bits (w1 in the spec)
-var _mldsa_dec_a0 = 0;      # low bits (balanced, w0)
-
 # Decompose high part a1 ∈ [0, 15] of a ∈ [0, Q). Pure: writes no globals.
 fn _mldsa_dec_hi(a): i64 {
     var a1 = (a + 127) >> 7;
@@ -95,24 +75,13 @@ fn _mldsa_dec_lo(a, a1): i64 {
     return a0 - sign * MLDSA_Q;
 }
 
-# Decompose (γ2 = (Q−1)/32) of a ∈ [0, Q): returns a1 = HighBits ∈ [0, 15] and also leaves
-# a1 / a0 in `_mldsa_dec_a1` / `_mldsa_dec_a0`, a0 ∈ [−γ2, γ2] (−γ2 only when a1 wraps to 0).
-# Those globals make this single-coefficient form not thread-safe; sigil's own paths never call
-# it. Thread-safe equivalents: mldsa_high_bits(a) and mldsa_low_bits(a).
-fn mldsa_decompose(a): i64 {
-    var a1 = _mldsa_dec_hi(a);
-    _mldsa_dec_a1 = a1;
-    _mldsa_dec_a0 = _mldsa_dec_lo(a, a1);
-    return a1;
-}
-
-# Convenience accessors — HighBits / LowBits in FIPS 204 notation.
-# Pure (no globals written), so thread-safe.
+# HighBits(a) in FIPS 204 notation: a1 ∈ [0, 15] of Decompose(a). Pure, thread-safe.
 fn mldsa_high_bits(a): i64 {
     return _mldsa_dec_hi(a);
 }
 
-# LowBits: the balanced a0 of Decompose(a). Pure (leaves `_mldsa_dec_*` alone), thread-safe.
+# LowBits(a): the balanced a0 of Decompose(a), in [−γ2, γ2] (−γ2 only when a1 wraps to 0). Pure,
+# thread-safe.
 fn mldsa_low_bits(a): i64 {
     return _mldsa_dec_lo(a, _mldsa_dec_hi(a));
 }
@@ -123,10 +92,9 @@ fn mldsa_low_bits(a): i64 {
 # Input:  a0 = LowBits(r+z), a1 = HighBits(r)  (per the spec)
 # Output: 1 if HighBits(r+z) ≠ HighBits(r), else 0
 #
-# Branches are fine here — the return value IS what eventually
-# ships as part of the public signature, so any control-flow
-# signal is already encoded in the output. No timing surface
-# beyond what the caller already publishes.
+# The branches show the hint. For the signature that ships, the hint
+# is public. For a candidate rejected afterwards (hint weight over ω)
+# it is not: a known timing exception (SECURITY.md, MLDSA-2).
 
 # MakeHint in low/high-bits form: returns 1 if a0 > γ2, a0 < −γ2, or a0 == −γ2 with
 # a1 != 0, else 0. mldsa65_sign passes a0 = w0 − c·s2 + c·t0 and a1 = w1.
@@ -151,7 +119,7 @@ fn mldsa_make_hint(a0, a1): i64 {
 # the decompose step so a1 stays in [0, 15].
 
 # UseHint of a ∈ [0, Q): a1 = HighBits(a) if hint == 0, else a1 ± 1 mod 16 (+1 when a0 > 0).
-# Returns a value in [0, 15]. Pure (leaves `_mldsa_dec_*` alone), so thread-safe.
+# Returns a value in [0, 15]. Pure, thread-safe.
 fn mldsa_use_hint(a, hint): i64 {
     var a1 = _mldsa_dec_hi(a);
     var a0 = _mldsa_dec_lo(a, a1);

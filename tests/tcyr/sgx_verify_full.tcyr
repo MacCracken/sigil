@@ -27,6 +27,8 @@
 #      matching signature re-made — passes the three signature checks
 #      but not verify_full
 #   8. a refused parse leaves nothing to verify (TEE-3, 3.14.1)
+#   9. the attestation-key binding: each of report_data's 64 bytes, and a
+#      QE authentication data of another length than 32 (rows added 3.15.0)
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -49,14 +51,20 @@ include "src/types.cyr"
 include "src/error.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
+include "src/hmac.cyr"
+include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/bignum.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/ecdsa_p384.cyr"
+include "src/ec_ct.cyr"
+include "src/ecdsa_sign.cyr"
 include "src/x509.cyr"
 include "src/pem.cyr"
 include "src/rsa.cyr"
@@ -210,6 +218,51 @@ fn run_partial_parse_tests(quote_buf, root_der): i64 {
     return 0;
 }
 
+# A re-keyed quote (RFC 6979 A.2.5's key as attestation key and as PCK): each byte of the QE
+# report's report_data is held, and the QE authentication data is hashed at its own length.
+fn run_binding_tests(quote_buf, q0): i64 {
+    test_group("sgx_quote — every byte of report_data is held");
+    var d = hex_decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", 64);
+    var pk = hex_decode("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+      + "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", 128);
+    var b = alloc(QUOTE_LEN);
+    memcpy(b, quote_buf, QUOTE_LEN);
+    memcpy(b + 500, pk, 64);
+    var bn = sgx_quote_qe_auth_data_len(q0);
+    var bc = alloc(64 + bn);
+    memcpy(bc, pk, 64);
+    memcpy(bc + 64, sgx_quote_qe_auth_data_ptr(q0), bn);
+    sha256(bc, 64 + bn, b + 884);
+    ecdsa_p256_sign(d, b + 564, 384, b + 948);
+    ecdsa_p256_sign(d, b, 432, b + 436);
+    var q = sgx_quote_alloc();
+    assert_eq(sgx_quote_parse(b, QUOTE_LEN, q), 1, "control, re-keyed: parses");
+    assert_eq(sgx_quote_verify_with_pck(q, pk), 1, "  ...and verifies");
+    var bi = 0;
+    var bound = 0;
+    while (bi < 64) {
+        store8(b + 884 + bi, load8(b + 884 + bi) ^ 1);
+        ecdsa_p256_sign(d, b + 564, 384, b + 948);
+        bound = bound + sgx_quote_verify_with_pck(q, pk);
+        store8(b + 884 + bi, load8(b + 884 + bi) ^ 1);
+        bi = bi + 1;
+    }
+    assert_eq(bound, 0, "report_data: a change to any of its 64 bytes, signed so, is refused");
+    ecdsa_p256_sign(d, b + 564, 384, b + 948);
+    assert_eq(sgx_quote_verify_with_pck(q, pk), 1, "  ...control: restored, it verifies");
+    var s = alloc(QUOTE_LEN);
+    memcpy(s, b, 1034);
+    memcpy(s + 1034, b + 1046, QUOTE_LEN - 1046);
+    store32(s + 432, load32(b + 432) - 12);
+    store16(s + 1012, 20);
+    sha256(bc, 64 + 20, s + 884);
+    ecdsa_p256_sign(d, s + 564, 384, s + 948);
+    var qs = sgx_quote_alloc();
+    assert_eq(sgx_quote_parse(s, QUOTE_LEN - 12, qs), 1, "20 bytes of QE authentication data: parses");
+    assert_eq(sgx_quote_verify_with_pck(qs, pk), 1, "  ...and verifies, the hash covering just those");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     _p256_init();
@@ -231,6 +284,7 @@ fn main() {
     assert_eq(sgx_quote_verify_full(q, root_der, ROOT_DER_LEN, 0), 1,
       "now_unix=0 disables time check (still verifies)");
 
+    run_binding_tests(quote_buf, q);
     # ============================================================
     # Group 2 — cert_data_type mismatch
     # ============================================================

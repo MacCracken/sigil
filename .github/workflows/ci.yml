@@ -111,55 +111,14 @@ jobs:
       - name: Resolve deps
         run: cyrius deps
       - name: Lint src/*.cyr
-        # Treat any `warn` line as a failure, matching the agnosys
-        # / yukti pattern. One file is exempted because it carries
-        # an indivisible hex-literal lookup table (>120 chars by
-        # intent — it encodes constant data, not control flow).
-        # Splitting it into smaller chunks would require ~30 lines
-        # of init scaffolding for a cosmetic win; the data is
-        # unchanged across releases and bears no readability cost
-        # as a single literal.
-        #
-        # Exempted:
-        #   src/mldsa_ntt.cyr — `_mldsa_zetas_hex` (256 NTT twiddle factors, 2048 hex chars)
-        #
-        # src/aes_gcm.cyr's `_aes_sbox_hex` (FIPS 197 §5.1.1 S-box, 512 hex chars) was
-        # exempted too until 3.13.11; cyrlint has not warned on it since at least the
-        # 6.7.5 pin, so the arm was dropped and the file is linted like any other.
-        #
-        # If a future cyrius cyrlint adds a per-line `# cyrlint:
-        # allow line-length` annotation, drop the exemption here
-        # and add the inline allow next to the literal.
+        # Any `warn` line is a failure, in every file. A line that is long on purpose
+        # (src/mldsa_ntt.cyr's table of 256 twiddle factors) carries `#skip-lint`.
         run: |
-          # `cyrius lint` exits with code 1 when a file has any
-          # warnings. Under GitHub Actions' default `bash -e`,
-          # the command-substitution assignment would terminate
-          # the step the moment we hit mldsa_ntt.cyr (which
-          # carries the exempted line-length warning), before
-          # the case-branch logic has a chance to classify the
-          # output. The trailing `|| true` neutralises the exit
-          # code so we can inspect the stdout/stderr ourselves.
+          # `--strict` exits 2 on a warning and 1 on a file it cannot read; the `||` keeps `bash -e`
+          # going, so every file is reported.
           fail=0
           for f in src/*.cyr programs/*.cyr; do
-            case "$f" in
-              src/mldsa_ntt.cyr)
-                # Allow only line-length warnings from this file;
-                # any other warning class still fails the gate.
-                out=$(cyrius lint "$f" 2>&1 || true)
-                echo "$out"
-                non_length=$(echo "$out" | grep -E '^\s*warn ' | grep -v 'line exceeds 120' || true)
-                if [ -n "$non_length" ]; then
-                  echo "lint: non-length warnings in $f"; fail=1
-                fi
-                ;;
-              *)
-                out=$(cyrius lint "$f" 2>&1 || true)
-                echo "$out"
-                if echo "$out" | grep -qE '^\s*warn '; then
-                  echo "lint: warnings in $f"; fail=1
-                fi
-                ;;
-            esac
+            cyrius lint --strict "$f" || { echo "lint: warnings in $f, or it could not be read"; fail=1; }
           done
           [ $fail -eq 0 ] || { echo "lint: warnings present"; exit 1; }
       - name: state.md in sync
@@ -189,8 +148,7 @@ jobs:
         # A branch put back on a secret changes no test result, so this counts the conditional
         # branches and divides of every function the secrets reach, in the compiled x86_64 and
         # aarch64 code, against the reviewed counts in scripts/ct-census.txt (3.14.2,
-        # docs/architecture/006-*.md). The stronger RSA check, scripts/ct-rsa-trace.sh, takes
-        # about nine minutes under qemu and is run by hand when bignum.cyr or rsa.cyr changes.
+        # docs/architecture/006-*.md). The stronger RSA check is the rsa-trace job.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq binutils binutils-aarch64-linux-gnu
@@ -199,7 +157,7 @@ jobs:
       - name: Verify per-primitive distlib profiles are in sync
         # `[lib.<prof>]` profiles (3.11.0) let a consumer pull only the
         # primitive it needs (`cyrius distlib sha` -> dist/sigil-sha.cyr, a
-        # 5-module closure vs. the 70-module full bundle). Regenerate every
+        # 5-module closure vs. the 69-module full bundle). Regenerate every
         # profile and fail if any committed bundle drifted from src/.
         #
         # KEEP THIS LIST IN SYNC WITH `[lib.*]` IN cyrius.cyml. `argon2`
@@ -223,6 +181,33 @@ jobs:
         # `const`: from 3.14.1 to 3.14.10 more and more pairs stopped building (55 of 105), and
         # libro found it, not CI (3.14.11, docs/architecture/007-*.md).
         run: sh scripts/check-bundle-pairs.sh
+
+  # ── RSA signing trace ──
+  # Signing with the stored length of a private exponent changes no signature and no count of the
+  # census, so only this check sees it (3.15.0). It signs with two keys under qemu, one instruction
+  # at a time, and compares every address executed outside bn_modinv: for PKCS#1 v1.5, for PSS, for a
+  # key without CRT parameters, and 32 times with small keys. Exit 1 = the keys ran different
+  # instructions, or bn_modinv's input is no longer blinded in the source; 2 = the check itself could
+  # not run. Both fail the job.
+  rsa-trace:
+    name: RSA signing trace
+    runs-on: ubuntu-latest
+    needs: setup
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Cyrius ${{ needs.setup.outputs.cyrius_version }}
+        run: |
+          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
+            CYRIUS_VERSION="${{ needs.setup.outputs.cyrius_version }}" sh
+          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+      - name: Resolve deps
+        run: cyrius deps
+      - name: Compare RSA signing's instructions between keys
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          sh scripts/ct-rsa-trace.sh
 
   # ── Benchmarks ──
   benchmarks:

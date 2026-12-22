@@ -138,7 +138,7 @@ their specs inline; this file is the cross-module overview.
   - https://www.rfc-editor.org/rfc/rfc8017.txt
 - **Constant-time signing** — the *secret*-exponent modexp (RSA `d` /
   `dp` / `dq`) uses a Montgomery (CIOS) square-and-multiply-always
-  ladder (`bn_mont_modexp`); cf. Koç, Acar, Kaliski, "Analyzing and
+  ladder (`_bn_mont_ladder`); cf. Koç, Acar, Kaliski, "Analyzing and
   Comparing Montgomery Multiplication Algorithms" (1996). A
   **verify-after-sign** step (recompute `s^e mod n`) is the
   Boneh–DeMillo–Lipton ("Bellcore") fault-attack guard. **Base
@@ -147,15 +147,15 @@ their specs inline; this file is the cross-module overview.
   in 3.6.4; the modular inverse for `r^-1` uses binary inversion
   (`bn_modinv`).
 - **Public-exponent modexp** (3.12.2) — verification, the blinding
-  factor `r^e`, and the verify-after-sign `s^e` are public operations
-  on public operands, so all three call sites in `rsa.cyr` take
-  `bn_mont_modexp_pub`: the same CIOS Montgomery core with a high-bit
+  factor `r^e`, and the verify-after-sign `s^e` have a public exponent,
+  so all three run `_bn_mont_pow_pub` (verification through
+  `bn_mont_modexp_pub`): the same CIOS Montgomery core with a high-bit
   scan + conditional multiply in place of the unconditional one. For
   `e = 65537` (the three bytes `01 00 01` that `rsa_pubkey_from_der`
   hands back) that is 20 Montgomery multiplies where the constant-time
   ladder does 51. Its control flow depends on the exponent by
   construction, so it **must never be called with a secret exponent** —
-  `bn_mont_modexp` stays the only entry point for `d` / `dp` / `dq`.
+  `d` / `dp` / `dq` run on `_bn_mont_ladder` only.
   The sign/verify split and its reasoning are recorded in
   `docs/adr/0008-native-asm-multiply-and-public-modexp.md`.
 - **Limb multiply** — every 64×64→128 limb product under `bn_mul` /
@@ -384,6 +384,9 @@ their specs inline; this file is the cross-module overview.
   and ECDSA (2010-01). §3.2 defines the ecdsa-with-SHA256, -SHA384
   and -SHA512 OIDs (the last since 3.14.11).
   - https://www.rfc-editor.org/rfc/rfc5758.txt
+- **NIST SP 800-131A Rev. 2** (2019-03) and the **CA/Browser Forum Baseline Requirements**
+  §6.1.5 — the 2,048-bit minimum for an RSA key in a certificate (3.15.0).
+  - https://csrc.nist.gov/pubs/sp/800/131/a/r2/final
 - **RFC 8410** — Algorithm Identifiers for Ed25519, Ed448, X25519,
   and X448 for Use in the Internet X.509 PKI (2018-08). The 32-byte
   raw Ed25519 SPKI (`X509_CURVE_ED25519`, 3.7.9); PureEd25519
@@ -443,7 +446,8 @@ their specs inline; this file is the cross-module overview.
 
 - **Intel Trust Domain Extensions (TDX) Module Specification
   v1.0 and v1.5.** The attestation key type is independent of the TDX version: the real
-  TDX 1.5 quotes in `tests/tcyr/tdx_v5.tcyr` use att_key_type 2 (P-256).
+  TDX 1.5 quotes in `tests/tcyr/tdx_v5.tcyr` use att_key_type 2 (P-256), the only type sigil
+  accepts (3.15.0) and the only one in the library below's `ALLOWED_ATTESTATION_KEY_TYPES`.
 - **Intel Quote Verification Library** (github.com/intel/confidential-computing.tee.dcap.qvl,
   `QuoteConstants.h`, `QuoteStructures.h`, `Quote.cpp`, `TDRelaunchCheck.cpp`, read 2026-12-11) —
   quote v5: the body types and sizes, the fields of the 1.5 and extended 1.5 bodies, what the

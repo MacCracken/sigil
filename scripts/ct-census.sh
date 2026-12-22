@@ -4,8 +4,8 @@
 #
 # WHY THIS EXISTS. A branch on a secret put back into the field code changes no result, so no test
 # can see it. This compiles the whole library, disassembles it, and for every function reachable
-# from the roots in the table (X25519, Ed25519, ECDH / ECDSA, RSA and the AEAD cores) counts the
-# conditional branches and the divide instructions. It fails when a count differs from the
+# from the roots listed in the table (key agreement, signing, the AEAD, hash and compare cores, PEM
+# and hex conversion) counts the conditional branches and the divide instructions. It fails when a count differs from the
 # table's, when a function calls one the table does not list, when a listed function is no longer
 # reached, and on any indirect call.
 #

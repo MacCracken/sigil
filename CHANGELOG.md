@@ -7,21 +7,117 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.0] - 2026-12-22
+
+Certificates with short RSA keys and TDX quotes with a P-384 attestation key are refused, some unused public functions are gone,
+timing measured through shared caches is now in SECURITY.md's scope, with the known exceptions listed, and two timing leaks are
+fixed (hex conversion, RSA signing). The pin stays cyrius 6.8.0. **A program that calls `certpin_info_to_json`,
+`dmverity_status_to_json` or `ima_status_to_json` needs cyrius 6.7.23 or later**: an older compiler skips the derive line and
+refuses the build. Only `dist/sigil.cyr` holds them. The 14 profiles and everything else need 6.7.21, as since 3.14.7.
+
+### Breaking
+
+- **An RSA key in a certificate needs a modulus of at least 2,048 bits** [X509-RSAKEY-1]. It was 128 bytes, which let 1,017 bits
+  through. The size is counted in bits, so 2,041 to 2,047 bits, also 256 bytes, are refused too. A shorter key makes
+  `x509_parse` return 0, like a malformed certificate, so it reaches everything that reads one: `x509_verify_chain`,
+  `cms_verify`, `cms_verify_signer`, `authenticode_pe_verify*`, the SGX, TDX and SEV-SNP `*_verify_full`, and cyrius's TLS once
+  it carries this release.
+  - No message names the size. With sigil's log on (`sigil_observability_enable`), an old RSA-1024 root that stops working shows
+    as "the root certificate does not parse" (SGX, TDX, SEV-SNP), "no valid certificate path to the root" (CMS) or "the signer's
+    certificate is not trusted" (Authenticode chain mode), and a signer's own short key as "no usable certificate for the signer".
+  - Not affected: raw keys given to `rsa_*` (`rsa_pubkey_from_der` still loads a 1,024-bit one), certificate pins, and signing,
+    which reads only the certificate's issuer and serial number.
+  - Migration: re-issue the certificate with RSA-2048 or longer, or ECDSA. `X509_RSA_MIN_N_BYTES` is replaced by
+    `X509_RSA_MIN_N_BITS` (2048).
+- **`tdx_quote_parse` refuses attestation key type 3 (P-384)** [TEE-1], as Intel's own verifier does: its allowed list holds
+  type 2 (P-256) only, and no real type-3 quote has been seen. Type-2 quotes, v4 and v5, parse and verify as before.
+  - Removed: `TDX_ATT_KEY_TYPE_ECDSA_P384`, `TDX_AK_SIZE_P384`, `TDX_ECDSA_SIG_SIZE_P384`. `tdx_quote_ak_size` and
+    `tdx_quote_ecdsa_sig_size` stay and return 64.
+- **Removed, with no caller in sigil or in the 19 consumers looked at:**
+  - `mldsa_power2round` and `mldsa_decompose` [MLDSA-9], which returned half their answer in globals, so two threads could read
+    each other's. Use `mldsa_high_bits(a)` and `mldsa_low_bits(a)`; for power2round,
+    `a1 = (a + 4095) >> 13` and `a0 = a - (a1 << 13)`.
+  - `der_ctx` and `der_int_bytes` (`authenticode.cyr`), two DER helpers.
+  - `agnosys_read_fd_to_str`. From the stdlib, `file_read_whole_max(path, max, &len)` reads a file of up to `max` bytes and
+    `exec_capture_status(args, buf, buflen, &status)` a command's output into your buffer, with its exit status.
+  - `agnosys_uname`, with `src/sysinfo.cyr`. Use `sys_uname(buf)` from the stdlib's `lib/sys.cyr`, which answers a negative
+    errno instead of an Err. The bundles include that module, so `UTS_SIZE`, the `UTS_*` offsets and `uname_release` are there
+    as before.
+
+### Security
+
+- **SECURITY.md puts cache timing in scope.** Until now it said that an attacker on the same machine was out of scope. It
+  also lists where timing still depends on something secret, from a reading of every module that handles a secret: AES in software
+  [AEAD-6], ML-DSA signing [MLDSA-2] and key generation, Argon2's data-dependent modes, and the lengths of the integers in a
+  private key while it is read. ML-DSA key generation and the last were not known before.
+- **Hex conversion no longer branches on the digits.** `hex_encode`, `hex_decode`, `hex_decode_into`, `hex_is_valid` and
+  `u384_from_hex` showed by their timing whether each digit was a letter or a number, about one bit a digit. sigil gives them
+  public data only, but bote decodes an HMAC key with `hex_decode`, argonaut decodes an Argon2 tag and daimon encodes a bearer
+  token. The file hashes (`hash_file`, `hash_file_into`, `hash_fd_into`, `hash_file_with`) had their own copy of the encoder and use
+  this one now. Same answers for every input. Encoding 32 bytes takes 41 ns instead of 54. Decoding got slower: 107 ns instead of 81
+  for 64 digits.
+- **RSA signing no longer shows whether `dP`, `dQ`, `qInv` or `d` is short.** Signing ran each exponent at its stored length, so for
+  about one key in 110 it was 0.3% faster, which showed that the top byte of `dP` or `dQ` is zero. Each is used at a fixed width
+  now. A signature costs the same (12.45 ms against 12.43 for RSA-2048), and the key struct is unchanged. A key whose `dP` or `dQ`
+  is longer than its prime, which RFC 8017 does not allow, still signs if its `d` is right, on the slower path without the CRT.
+- **The stack wipe after an RSA signature has no gap.** It ran in two frames of 16 KB, and a few words between them were never
+  written. It is one frame of 32 KB now. No part of a key was found there in 3.14.11; with the larger frames of the fix above, 64 bits
+  of `q` would have stayed there on Windows.
+- A key struct filled in by hand with a prime length near 2^63 no longer crashes signing. `rsa_privkey_from_der` never stores one.
+
 ### Changed
 
+- **`certpin_info_to_json`, `dmverity_status_to_json` and `ima_status_to_json` are written by `#derive(Serialize, writer)`**
+  instead of by hand. Same names, arguments and bytes: 589,466 documents compared, every byte value and 60,000 random strings
+  among them. They differ only when memory is refused, for the better: the hand-written writers allocated for each string, and put
+  `null` where a name belonged or ended the process. The same document also leaves less behind on the heap: 608 bytes instead of
+  1,072 for a certificate record, with a builder of its own.
+  - Three functions are new: `certpin_info_to_json_a`, `dmverity_status_to_json_a` and `ima_status_to_json_a` take an allocator
+    first and return -1 when the builder cannot grow, where the others end the process. After a -1 discard the builder: what is
+    in it can be valid JSON with a wrong number.
+  - A consumer of `dist/sigil.cyr` whose `lib/str.cyr` is older than cyrius 6.7.21's gets a warning about
+    `str_builder_add_json_cstr_a` until it runs `cyrius deps`, even if it writes no JSON.
+- `src/lib.cyr` and the full bundle hold 69 modules instead of 70.
+- CI lints `src/mldsa_ntt.cyr` like any other file: its one long line, a table, carries `#skip-lint`. A file the linter cannot
+  read fails that step now; it used to pass.
 - **The [roadmap](docs/development/roadmap.md) is grouped by version**, 3.15.x to 3.20.x, then on demand and 4.0. Each of its 64
-  items was checked against the source, cyrius 6.8.0 and the consumers' repositories; 48 stay open. The 16 removed, and what
-  closed them:
+  items was checked against the source, cyrius 6.8.0 and the consumers' repositories; 48 stayed open, and this release closes some
+  of those too. The 16 removed, and what closed them:
   - cyrius 6.7.19: one work budget for the TLS path builder's search, `thread_local_init`'s block off the bump heap,
     `thread_local_alloc` as an atomic claim, and `thread_join` freeing a thread's block (3,000 threads, no growth on 6.8.0).
   - cyrius 6.7.22: a clock that reads 0 fails a TLS handshake, distrusted certificates are matched by what was signed, Keccak
     is 1.86x faster, and its TLS handshake tests run on Windows.
   - cyrius, seen on 6.8.0: `#derive(Serialize, writer)` with C-string fields, `sys_uname` on Linux, macOS and agnos, zeroed
     static data left out of the binary, cyrfmt on `dist/sigil.cyr`, and `#skip-lint` for a long line. sigil's own half of the
-    first three and the last is now on the roadmap as work of ours.
+    first two and the last is in this release.
   - Here: sakshi is used by `src/log.cyr` since 3.14.9, and the Windows rooted-path run was green at 3.14.11.
   - Consumers: cyrius 6.8.0 carries 3.14.10 and dropped its lane test; libro checks its timestamp tokens with `cms_verify` and
     matches them to the hash.
+
+### Tests
+
+- `tests/tcyr/hex.tcyr` is new: every byte encoded and every pair of characters decoded, against a plain reference, and input that
+  ends at an unreadable page.
+- `rsa_sign_hardening.tcyr` signs with keys whose private numbers are a byte short, on both paths, checks that the stack wipe leaves
+  no word unwritten, and looks for key bytes in big-endian order too.
+- `scripts/ct-census.sh` covers hex conversion and the RSA path without CRT values (25 roots). `scripts/ct-rsa-trace.sh` compares keys
+  with short private numbers, whose leak it could not see before, and runs in CI (the `rsa-trace` job, one to two minutes). No other
+  check notices if signing goes back to an exponent's stored length. It also signs 32 times with each of two small keys, since one
+  signature a key often misses a branch on a blinded value; checks in the source that `bn_modinv` still gets only a blinded value; and
+  exits 2, not 1, when nothing could be compared.
+- `tests/tcyr/trust_json.tcyr` is new: the exact JSON of the three writers, and what they do when memory is refused.
+- Code that was right but that no test held, found by breaking it on purpose:
+  - SGX and TDX: every byte of the QE report's `report_data` counts, and the QE authentication data is hashed at its own length.
+    A comparison of only the first byte passed every test before.
+  - ML-DSA signing rejects a candidate with more than 55 hints. Without that check 6 of 1,000 signatures do not verify.
+  - ML-DSA rounding, for every value of a coefficient, through the functions signing calls.
+
+### Not changed
+
+- **Authenticode chain mode refuses a signer whose certificate is a CA, the anchor included, as it has since 3.14.1** [AUTH-4]. The
+  roadmap said it accepted one, which was wrong. There are tests for it now; there were none.
+- The policy setters keep storing an unknown value, on which verification fails closed [EDX-4]. `ge_scalarmult` stays, as
+  the reference the fast code is tested against.
 
 ## [3.14.11] - 2026-12-21
 

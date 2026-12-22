@@ -11,8 +11,8 @@
 #     certificate with); Ed25519. sha1WithRSAEncryption parses but never
 #     verifies, so such a certificate can only be a trust anchor.
 #   • subject keys: P-256, P-384 (on-curve-checked at parse), Ed25519, RSA
-#     (a modulus of 128 to 512 bytes, RSA-1024 to RSA-4096; an odd public
-#     exponent >= 3)
+#     (a modulus of 2,048 to 4,096 bits, from 1,017 bits until 3.15.0; an odd
+#     public exponent >= 3)
 #   • one encoding per certificate (3.14.1): the recorded DER is the
 #     Certificate TLV itself, and its unsigned part — the outer SEQUENCE and
 #     BIT STRING lengths, the outer AlgorithmIdentifier (byte for byte the TBS
@@ -135,8 +135,10 @@ enum X509Limits {
     # 250-byte dNSName 32. At 8, a unit of a long base costs about what a short comparison does (16
     # left the worst shapes at ~2x).
     X509_NC_UNIT_BYTES = 8;
-    # The smallest RSA modulus a subject key may have, in bytes of magnitude (RSA-1024; 3.14.1).
-    X509_RSA_MIN_N_BYTES = 128;
+    # The smallest RSA modulus a certificate's subject key may have, in bits (3.15.0; from 3.14.1 it
+    # was X509_RSA_MIN_N_BYTES, 128 bytes). The CA/Browser Forum's Baseline Requirements (6.1.5) ask
+    # for 2,048; NIST SP 800-131A Rev. 2 leaves shorter keys only for checking old signatures.
+    X509_RSA_MIN_N_BITS = 2048;
 }
 
 # Public-key type enum stored in X509Cert.curve (the slot doubles as a
@@ -1021,12 +1023,10 @@ fn _xp_parse_spki(buf, buf_len, pos, cert, arena): i64 {
         # 3.14.1 (audit X509-RSAKEY-1): a key no RSA signer could hold is refused here, since
         # every verify trusts it as given. e = 1 makes RSAVP1 the identity, so the encoded message
         # itself is a valid signature anyone can compute; an even e (0 included) is never coprime
-        # to phi(n); a modulus shorter than X509_RSA_MIN_N_BYTES (128 bytes: RSA-1024, though a
-        # 128-byte modulus with a small top byte, 1,017 to 1,023 bits, still passes) is below
-        # every OpenSSL security level (512-bit moduli are factored routinely). The 544-byte
+        # to phi(n); a modulus under X509_RSA_MIN_N_BITS is too short to trust. The 544-byte
         # block caps it at 512 bytes. rsa_pubkey_from_der writes both magnitudes without leading
-        # zeros, so e's last byte is its low byte.
-        if (rnlen < X509_RSA_MIN_N_BYTES) { return 0 - 1; }
+        # zeros, so n's first byte is its top one and e's last byte is its low one.
+        if (_rsa_bitlen_be(blk, rnlen) < X509_RSA_MIN_N_BITS) { return 0 - 1; }
         var rel = load64(blk + 536);
         if (rel < 1) { return 0 - 1; }
         var re: [u8] = 0;

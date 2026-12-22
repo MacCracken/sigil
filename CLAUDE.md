@@ -22,7 +22,7 @@ Sigil is the **single crypto / trust boundary** for AGNOS. It owns:
 - ECDSA P-256 / P-384 verification (TEE attestation chains) **and** RFC 6979 deterministic signing (`src/ecdsa_sign.cyr`)
 - ECDH P-256 / P-384 key generation + shared secret (`src/ecdh.cyr`, 3.13.8) — TLS ECDHE on secp256r1 / secp384r1
 - The constant-time P-256 / P-384 engine (`src/ec_ct.cyr`) that every secret EC scalar runs on — signing and ECDH. The verify modules (`ecdsa_p256.cyr` / `ecdsa_p384.cyr`) are variable-time and must never be handed a secret ([architecture note 004](docs/architecture/004-secret-ec-scalars-run-on-ec-ct.md))
-- Constant-time Curve25519 and RSA signing (3.14.1): secrets there run on branch-free arithmetic only ([architecture note 006](docs/architecture/006-curve25519-and-rsa-secrets-are-branch-free.md)). `scripts/ct-census.sh` gates it in CI against the reviewed counts in `scripts/ct-census.txt`; run `scripts/ct-rsa-trace.sh` by hand when `src/bignum.cyr` or `src/rsa.cyr` changes
+- Constant-time Curve25519 and RSA signing (3.14.1): secrets there run on branch-free arithmetic only ([architecture note 006](docs/architecture/006-curve25519-and-rsa-secrets-are-branch-free.md)). `scripts/ct-census.sh` gates it in CI against the reviewed counts in `scripts/ct-census.txt`, and `scripts/ct-rsa-trace.sh` compares RSA signing's instructions between keys there (3.15.0; run it yourself first when `src/bignum.cyr` or `src/rsa.cyr` changes)
 - SHA-256 / SHA-384 / SHA-512 hashing (file integrity, signature schemes)
 - HMAC-SHA256 (RFC 2104) and HKDF-SHA256 (RFC 5869)
 - BLAKE2b (RFC 7693) hashing, and Argon2id/i/d (RFC 9106) memory-hard password hashing

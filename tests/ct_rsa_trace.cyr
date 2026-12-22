@@ -1,13 +1,22 @@
 # ct_rsa_trace.cyr — the program scripts/ct-rsa-trace.sh runs under qemu (3.14.2).
 #
-# Signs with two different RSA-1024 keys and different messages of one length between marker
-# calls: region A (key 1) against B (key 2) for PKCS#1 v1.5, C against D for PSS. The script
-# records every instruction each region executes; constant-time signing executes the same ones.
-# The keys are throwaway test keys made for this file. Not a test of results: the suite has those.
+# Signs with two different keys and different messages of one length between marker calls: region
+# A (first key) against B (second key). The argument picks the pair: 1 is PKCS#1 v1.5 and 2 PSS,
+# with RSA-768 keys; 3 is v1.5 with RSA-512 keys whose primes are taken away, so that d itself is
+# used; 4 is 32 raw signatures with each of two 128-bit keys. The script records every instruction
+# each region executes; constant-time signing executes the same ones. Pair 4 is there for a branch
+# taken once a signature: blinding makes most of those a coin toss, which one signature a key shows
+# only when the two tosses differ. Its first key has p < q (s2 is p or more about half the time), its
+# second p > q. Of each other pair's keys one is the usual kind and the other has short private numbers:
+# dP, dQ and qInv of 47 bytes where the primes have 48, and d of 63 bytes where n has 64 (3.15.0;
+# through 3.14.11 such a key signed faster, and the two keys here before both had full-length
+# ones). The keys are throwaway test keys made for this file. Not a test of results: the suite has
+# those.
 #
 # Build and run it through the script, not by hand.
 
 include "lib/assert.cyr"
+include "lib/args.cyr"
 include "lib/alloc.cyr"
 include "lib/freelist.cyr"
 include "lib/str.cyr"
@@ -39,36 +48,70 @@ include "src/x509.cyr"
 include "src/bignum.cyr"
 include "src/rsa.cyr"
 
-var K1_DER_HEX = "3082025d02010002818100a07766948e4ff8f211e29e754adc5e95e5afd0aa92f54ea8da18a2b89fe5d241ea87e72af65ceb0e3a085cd982324cf2e03af3eb440ba1a42a98dda8b32fe02a3ddcd9c1818d9d9f5b8a8896fe287467e32b6dde0da74ce83fb73d7b3828b6c5df8d9b1549236cf738b8dfa385ca79e1c70f3b4ca5842bde6bcd9a051ddc109102030100010281803aee1e9a07f98eaf37aa460f4542d0e9b3c471997306ebb04f08251a307eb24ccad8c6289cf95ac98abe6f7ae1b99f50c2d063abcefd868b47a9841de4507cbdf19170165937cac2062c7ce624a64ec26ef85f67d28a46b20dcae285b4243adcb263f89ae00f3fd165064856f4113fdc2a21842999fc658433f1d5992de9b0d1024100d56048f5241fda4cc7c5bf36f89c9a27efa78758c824c8a6aad77ea03936309b2892be9143aafaa2f24783fbd28a9013e97553edf3888972c286b0d4ab4188f3024100c08565c9548e704bb7a6a19be8fe3908e0cec1a18b435d735af570d1d1f49e941692ee9149e7940fb972ca43082083d93f2f219516c0e230d8d26738aa0da16b02405c81e2ff8ccad67ce53b815c16cae6369c3b387db03fea51ffcd6f938d5a46166eafb839086a4f4167e2c380e0d5bc0335faed0943c5153a10c60e521571532b024100a4452ec4cb517ea01ce421a156fd14cd6e84fcd34a71009c1d50b0235872d19caa665509c375c5f064dc7d9914a629da84ff42386461d09ebd634a901f09e261024100bea531e2c1d284ac8227672e6a03e643e9a77092236a1bdecdc55b30afe16e32bc8328d2e2954125ad6b3921664a5fd3fa3fb7fc1673a0b401cb876f3891529a";
-var K2_DER_HEX = "3082025b02010002818100a739f875a45df5de216bc996261207151f3d5838d3161dbfc3206ca4f13d7b8d0df5cc43db14107bc81c979754c1235305e30d1f21e1e289f7c232bfe9649a297177d11407bb64fdb3375cd5abd8246d5c4bed909bb9254404b799ec1a8576dbbf636a859004a2f1796a6d871a9d99041059fb14f02e585b1ed2f4af5b30a26d02030100010281807b410f102685daa24e9fd38507aa61edff88876ddaa78265c4bc3157a1375fc92770f38d4ffc09ea322460d6f9712148201ea99d38abf4fd1bcfd6f7fc5e5a00e056687e6590398f9177fee7306131cf61dddfda7e33ebd92f77175dd3c9e8c0b152533393d4e2e80829998db85d31ca7db20aca39d79e6e5518a1db6f15db41024100dac8944bd8936ce46894d3b6ab4b1ce4d3ba696312c13296af4c1c6448fe7a11aa5a17cbd3b00a2e61bfbea7e602836328318168eadbd08fcf678c47726f8643024100c3ac3906850fe441ef705591bc3ed5eca88d19092af017eb0162a2a52f043ffa0602f080097341dcba20b5df06969f0ae7aaee8a806fd37c58a01d413cb2218f02402bacdd05e31f531ea9ce0411b452535b4ef528b2b17cc5f794d911d5e7487ddfe6ed03511a5a4b3e051f7d151172b0fdeb792e875e53316874140cc9fa8b4ef702407fce1fb9287446cce24de73637547b7a066592b2b03efe005b79476ec914e78cb11c7e65c2c66b80767a2310b746ee3ebb2ea47c06840408b6026ed94b81b5f50240705cfd98332445c89db240fca50a1a6b5546d344390a73bb8f72809bdfa15efe0b0232e672cdc6e6aeaf2022a6d922f82931664f4bfff637d50d721d3bb82ed8";
+var K1_DER_HEX = "308201c9020100026100a9b3e271a841fb6f0b155a1f7545059fa3fb4c6297554a8916392516a84bc4c2b08d1c532182b72ac9c9307aec16db982b78eb74acd01ce8d8a4af3f112754e3a5f502ce1096626982e50d5e3a086932179d67b18f9686e2e9b5080de5c766130203010001026010a51024cdb80b0d4d2cfef5eeeea22a924ee7a313eccdaebc7b4663fe85cffab88e5ea4d8b89576a0ec16d137aed642e1bd0603fc32c929e65565379e6d50d093b36d621b4a7049a78b8da4e4822af47a48da84a59e369d37a2f0c917280f41023100ce79d9a353bdd532562959ef11532f0c119fc3bf0eb4f65f1c6636acf5b4c0e062d6c0ffaa5d3014a4f1ce2a28842feb023100d2680f6357356e8e39de1e78cb8a42eb4ffde7b310096c83cbc39c35e16fe02111c1858007336f8537da4eea9776407902300b6133d9889801d410639f0d4a0b27a0a6a80385d82da9167cde354d3b0d8743d6aeb75c5feb5ae708603b589f7b0999023038d92ac73169db5c0c208a6522c1518158948684a7e193f32c1bc6d9fbf6093d86199e63500ec2a3e0ca582624142c29023044e71e7876c4a30d6e3ce75b9aaa3df5331ec9a87bf537000b32d098259db9a5d3e5c168f30046e950feac53f1bd00a7";
+var K2_DER_HEX = "308201c8020100026100df799e4023d5e0ae94ddabd6faf09cbaf059162959199d8c253736a4a34010dbda89c03e707caa48f0de6c575240a9816454994f282428d84924d356fbbd67969a56926a276b051a3ed7b180a8f2a10c19d6d4df3c4d5cc9cec694611844af55020301000102604e147e1846ed096db611a5629d96c80c00c1ff9e3ec556688af039a5586c9ff750e9e4436ca602112e27688f31ebe9cce678bbab742a8afa5d48f2dbaa23211cba50385caef890c65b37aad8300d920aa1a893d64c527832ec91a91e0aba6a41023100e79004704078048737cf3d54ee938105471ea73f5879f8eee44ae14409f6f00df835624787e11471aa4b59b2b2a2bb3d023100f70f1b1e466f2cf5b95af366256a59c4a5d401a6bc309eb4e9a76bd1cc104e67b2495ad06875162cd84b50afd46be5f9023000a5874da4f070dacbce1956be5fcd116db4693525131a1dd8a758dfaec370c2293a44eefc3325b2778e444eda6ed7e5023000e0dbded2af4880a32510a2775596761d84d070b05097efdab8cea8534a678cf4d44fef57bfbad173ff688d077b4eb9022f42ec4c1b69f0b78071327ec3ecef0b2c41c053e693bee84811fb3ac45cda29883d7278cdd42faadecfa04f0dfd787d";
+var K3_DER_HEX = "3082013a020100024100a8aadd4396c41fa43de0e355a46aa5bd397ae5e5aa600da23778945113d2fcdd71a51c10b7708f3ab22495bef560a46c7a033f6502e2aead84cb6861dfe3f187020301000102410085c6dfb018087e403a84004b9118b5541c1f09f0daed4c62f9343e0f00763befeddd60d77b0b5d9704326ea65319b128c5c6b12b4f2e6fffbfd485bc4a2d6081022100d415109b889bc9ef85939563162e2e270cf0d3f233b9c87eb8eac3299ac29611022100cb984922444531de205d73d5fb9ab15bd47fbd54bed6f3a08650de301853161702202f02a856c1963ed1d01b21af0018a674538302881a7d20fb2e0423d4921075f102204c5b31da83263c5ca560c727d2b4229e61250359fc34dbac3193b4b0eefe824302202bb1e236aff0159fe4009e0d6525cbdccc37ec9f5de0d453065aa9ffea779830";
+var K4_DER_HEX = "3082013a020100024100bb1277d348e1e4108fee7f61837637e9962a5d766238a127cf753816ce8fe515bfd91b7cca987d585f0390511e0190baddaca726cde74f43d7fba5f62671f11f0203010001023f6f128812eb333436a13efa62ebab45876ba1bbdc8e75113a91f3075a834aecb8f941f124448211780b0482a2b5f09bd2b8fb6b5423d3854ff34c55bb192581022100df87a6bda87581611189455dacce20d3299cfb8cb7a4105d03ba43ba562f7259022100d63f1263d540bc0138729fbedc056cef9105537fe1ca8dd38262966530776037022100d30daae31246f884e560de0ce797aca89476f39056e862c6e03923afb1a694e9022100a8e9f53fcca44b15d3415bfd084f26c2025e66a4ce89fa23a60ac0746b2fd32502200138f98cb5a3cc7bef7aa0342bf7101ac5eaa61b8032397b07c7d25116fde7c7";
+var K5_DER_HEX = "3062020100021100808814bc988e48e8fb4e1e5c98cd953b020301000102107d045faf256fd807982684da066cf2d9020900816f674af5b67e6f020900fe367c1c9fad3bf50208606d564e89ef8311020900f54c8ff072e80fad0208618ae9eb40d237ee";
+var K6_DER_HEX = "30630201000211008202399b9040f668765da5ab646169e302030100010210557f571939ddaeed791a4685b19ab5e9020900fca2d812e9eb575502090083bd621a5e93cc57020900da67a9a708452595020865ad87c83e72e865020900808ae3a86ad1a308";
 
 # Region markers: the script finds them by name in the symbol map.
 fn _mark_a(): i64 { return 11; }
 fn _mark_b(): i64 { return 22; }
-fn _mark_c(): i64 { return 33; }
-fn _mark_d(): i64 { return 44; }
+
+fn _load(der_hex, n, k): i64 {
+    return rsa_privkey_from_der(hex_decode(der_hex, n), n / 2, k);
+}
+
+# 32 signatures of msg with its first byte cleared, so that it is below n. Returns 16, or -1.
+fn _sign_many(k, msg, sig): i64 {
+    var em[16];
+    memcpy(&em, msg, 16);
+    store8(&em, 0);
+    var sum = 0;
+    var i = 0;
+    while (i < 32) { sum = sum + _rsa_raw_sign(k, &em, sig); i = i + 1; }
+    if (sum != 32 * 16) { return 0 - 1; }
+    return 16;
+}
+
+fn _sign(which, k, msg, sig): i64 {
+    if (which == 4) { return _sign_many(k, msg, sig); }
+    if (which == 2) { return rsa_pss_sign_sha256(k, msg, 16, sig); }
+    return rsa_pkcs1v15_sign_sha256(k, msg, 16, sig);
+}
 
 fn main(): i64 {
     alloc_init();
+    args_init();
+    if (argc() != 2) { return 2; }
+    var which = load8(argv(1)) - 48;
     var k1 = alloc(RSAK_SIZE);
     var k2 = alloc(RSAK_SIZE);
     var bad = 0;
-    if (rsa_privkey_from_der(hex_decode(K1_DER_HEX, 1218), 609, k1) < 0) { bad = 1; }
-    if (rsa_privkey_from_der(hex_decode(K2_DER_HEX, 1214), 607, k2) < 0) { bad = 1; }
+    if (which == 3) {
+        if (_load(K3_DER_HEX, 636, k1) < 0) { bad = 1; }
+        if (_load(K4_DER_HEX, 636, k2) < 0) { bad = 1; }
+        if (load64(k2 + RSAK_DLEN) != 63) { bad = 1; }
+        store64(k1 + RSAK_PLEN, 0);
+        store64(k2 + RSAK_PLEN, 0);
+    } elif (which == 4) {
+        if (_load(K5_DER_HEX, 200, k1) < 0) { bad = 1; }
+        if (_load(K6_DER_HEX, 202, k2) < 0) { bad = 1; }
+    } else {
+        if (_load(K1_DER_HEX, 922, k1) < 0) { bad = 1; }
+        if (_load(K2_DER_HEX, 920, k2) < 0) { bad = 1; }
+        if (load64(k2 + RSAK_DPLEN) + load64(k2 + RSAK_DQLEN) + load64(k2 + RSAK_QINVLEN) != 141) { bad = 1; }
+    }
     var sig = alloc(512);
     var rc = 0;
-    rc = rc + rsa_pkcs1v15_sign_sha256(k1, "warm-up message!", 16, sig);    # the one-time inits
-    rc = rc + rsa_pss_sign_sha256(k2, "warm-up message!", 16, sig);
+    rc = rc + _sign(which, k1, "warm-up message!", sig);    # the one-time inits
     _mark_a();
-    rc = rc + rsa_pkcs1v15_sign_sha256(k1, "first  message A", 16, sig);
+    rc = rc + _sign(which, k1, "first  message A", sig);
     _mark_b();
-    rc = rc + rsa_pkcs1v15_sign_sha256(k2, "second message B", 16, sig);
-    _mark_c();
-    rc = rc + rsa_pss_sign_sha256(k1, "third  message C", 16, sig);
-    _mark_d();
-    rc = rc + rsa_pss_sign_sha256(k2, "fourth message D", 16, sig);
+    rc = rc + _sign(which, k2, "second message B", sig);
     _mark_a();
-    if (rc != 6 * 128) { bad = 1; }                # every signature was made
+    if (rc != 3 * load64(k1 + RSAK_NLEN)) { bad = 1; }      # every signature was made
     return bad;
 }
 var r = main();

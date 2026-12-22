@@ -1,0 +1,191 @@
+# hex.tcyr — hex encoding and decoding, every input (3.15.0).
+#
+# Since 3.15.0 src/hex.cyr works by masks, without a branch on a digit. These rows hold its answers
+# to a plain comparison-by-comparison reference below, which is how the module was written until
+# 3.14.11: every byte encoded, every pair of characters decoded, and every length up to 40. That
+# nothing branches on a digit is scripts/ct-census.sh's to hold; no assertion can see it.
+
+include "lib/assert.cyr"
+include "src/lib.cyr"
+
+fn ref_digit(n): i64 {
+    if (n < 10) { return 48 + n; }
+    return 87 + n;
+}
+
+fn ref_nibble(c): i64 {
+    if (c >= 48) { if (c <= 57) { return c - 48; } }
+    if (c >= 97) { if (c <= 102) { return c - 87; } }
+    if (c >= 65) { if (c <= 70) { return c - 55; } }
+    return (0 - 1);
+}
+
+fn main(): i64 {
+    alloc_init();
+    var src = alloc(64);
+    var buf = alloc(160);
+    var out = alloc(64);
+
+    test_group("encode");
+    # Every byte value at every position of a word, and every length: the word loop and the tail.
+    var bad = 0;
+    var over = 0;
+    var v = 0;
+    while (v < 256) {
+        var len = v % 41;
+        var i = 0;
+        while (i < len) { store8(src + i, v + i * 59); i = i + 1; }
+        memset(buf, 0x5A, 160);
+        _hex_encode_core(buf + 8, src, len);
+        i = 0;
+        while (i < len) {
+            var b = (v + i * 59) & 0xFF;
+            if (load8(buf + 8 + i * 2) != ref_digit(b >> 4)) { bad = bad + 1; }
+            if (load8(buf + 9 + i * 2) != ref_digit(b & 15)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        if (load8(buf + 7) != 0x5A) { over = over + 1; }
+        if (load8(buf + 8 + len * 2) != 0x5A) { over = over + 1; }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "lengths 0 to 40: every digit is the reference's");
+    assert_eq(over, 0, "  ...and not a byte before or after them is written");
+    bad = 0;
+    v = 0;
+    while (v < 1024) {
+        memset(src, 0xFF, 8);
+        store8(src + v / 256, v);
+        _hex_encode_core(buf, src, 4);
+        if (load8(buf + (v / 256) * 2) != ref_digit((v & 255) >> 4)) { bad = bad + 1; }
+        if (load8(buf + (v / 256) * 2 + 1) != ref_digit(v & 15)) { bad = bad + 1; }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "each of the 256 bytes at each of a word's four places");
+    assert_streq(hex_encode("\x00\x09\x0a\x0f\x10\x99\x9a\xa0\xf9\xff", 10), "00090a0f10999aa0f9ff", "hex_encode, NUL-terminated");
+    assert_streq(hex_encode(src, 0), "", "no bytes: an empty string");
+
+    test_group("decode");
+    # All 65,536 pairs of characters, alone and after a valid pair.
+    bad = 0;
+    over = 0;
+    var valid = 0;
+    var isv = 0;
+    v = 0;
+    while (v < 65536) {
+        store8(buf, 0x37); store8(buf + 1, 0x65);
+        store8(buf + 2, v & 255);
+        store8(buf + 3, v >> 8);
+        var hi = ref_nibble(v & 255);
+        var lo = ref_nibble(v >> 8);
+        var want = 0;
+        if (hi >= 0) { if (lo >= 0) { want = 1; } }
+        valid = valid + want;
+        memset(out, 0x5A, 8);
+        if (hex_decode_into(buf, 4, out + 1) != want) { bad = bad + 1; }
+        if (load8(out + 1) != 0x7E) { bad = bad + 1; }
+        if (want == 1) { if (load8(out + 2) != hi * 16 + lo) { bad = bad + 1; } }
+        # A refused pair is not written, nor is anything around the result.
+        if (want == 0) { if (load8(out + 2) != 0x5A) { over = over + 1; } }
+        if (load8(out) != 0x5A) { over = over + 1; }
+        if (load8(out + 3) != 0x5A) { over = over + 1; }
+        if (hex_is_valid(buf, 4) != want) { isv = isv + 1; }
+        v = v + 1;
+    }
+    assert_eq(valid, 22 * 22, "0-9, a-f and A-F: 484 pairs are hex");
+    assert_eq(bad, 0, "every pair of characters: the reference's verdict and byte");
+    assert_eq(over, 0, "  ...and nothing else is written");
+    assert_eq(isv, 0, "hex_is_valid agrees on every pair");
+    # "abcd" cut at 3: the pair that starts at the third character is hex, so the length refuses it.
+    assert_eq(hex_decode_into("abcd", 3, out), 0, "an odd length is refused");
+    assert_eq(hex_is_valid("abcd", 3), 0, "  ...by hex_is_valid too");
+    assert_eq(hex_decode_into("", 0, out), 0, "an empty string is refused");
+    assert_eq(hex_is_valid("", 0), 0, "  ...by hex_is_valid too");
+    assert_eq(hex_is_valid("gb", 2), 0, "hex_is_valid reads the first character");
+    # libro calls _hex_nibble itself, and uses the value.
+    bad = 0;
+    v = 0;
+    while (v < 256) {
+        if (_hex_nibble(v) != ref_nibble(v)) { bad = bad + 1; }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "_hex_nibble: the value of each digit, -1 for every other byte");
+    assert_eq(hex_decode("12g4", 4), 0, "hex_decode: a character that is no digit is refused");
+
+    # A length longer than the string: decoding stops at the NUL, as it always has.
+    store64(buf, 0x3332313000393837);
+    memset(out, 0x5A, 8);
+    store8(buf + 2, 0); store8(buf + 3, 0x39);
+    assert_eq(hex_decode_into(buf, 8, out), 0, "a string shorter than its length is refused");
+    assert_eq(load8(out), 0x78, "  ...what stood before its end is decoded");
+    assert_eq(load8(out + 1), 0x5A, "  ...and nothing after it is");
+    assert_eq(hex_is_valid(buf, 8), 0, "  ...and hex_is_valid refuses it");
+
+    test_group("round trip");
+    bad = 0;
+    v = 1;
+    while (v <= 40) {
+        var j = 0;
+        while (j < v) { store8(src + j, v * 101 + j * 67); j = j + 1; }
+        _hex_encode_core(buf, src, v);
+        if (hex_decode_into(buf, v * 2, out) != 1) { bad = bad + 1; }
+        if (memeq(out, src, v) != 1) { bad = bad + 1; }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "encode, then decode, for lengths 1 to 40");
+
+    test_group("nothing past the end is read");
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    # Bytes, then their digits, end at a PROT_NONE page: one byte read past them kills the test.
+    var region = mmap_anon(131072);
+    assert(region != 0, "a two-part mapping");
+    if (region != 0) {
+        assert_eq(cyr_mprotect(region + 65536, 65536, PROT_NONE), 0, "its second half is a guard");
+        bad = 0;
+        v = 1;
+        while (v <= 40) {
+            memset(region + 65536 - v, 0xA0 + v, v);
+            _hex_encode_core(buf, region + 65536 - v, v);
+            var at = region + 65536 - v * 2;
+            memcpy(at, buf, v * 2);
+            if (hex_is_valid(at, v * 2) != 1) { bad = bad + 1; }
+            if (hex_decode_into(at, v * 2, out) != 1) { bad = bad + 1; }
+            if (load8(out + v - 1) != 0xA0 + v) { bad = bad + 1; }
+            v = v + 1;
+        }
+        assert_eq(bad, 0, "lengths 1 to 40, encoded and decoded at the end of a page");
+        cyr_munmap(region, 131072);
+    }
+    #endif
+    #endif
+
+    test_group("u384_from_hex");
+    # The last digit of a number, for every character: a digit's value, or 0 for anything else. The
+    # digit before it is 2, so that a value of 16 or more (a 'g' taken for a digit) shows.
+    bad = 0;
+    v = 1;
+    while (v < 256) {
+        store8(buf, 0x32); store8(buf + 1, v); store8(buf + 2, 0);
+        var d = ref_nibble(v);
+        if (d < 0) { d = 0; }
+        var r = u384_from_hex(buf);
+        if (load64(r) != 32 + d) { bad = bad + 1; }
+        if (load64(r + 8) != 0) { bad = bad + 1; }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "every character as the last digit");
+    var w = u384_from_hex("0123456789abcdefFEDCBA98765432100f1e2d3c4b5a69788796a5b4c3d2e1f0aAbBcCdDeEfF00112233445566778899");
+    assert_eq(load64(w + 40), 0x0123456789abcdef, "96 digits: the top limb");
+    assert_eq(load64(w + 32), 0xFEDCBA9876543210, "  ...the next, upper case");
+    assert_eq(load64(w + 24), 0x0f1e2d3c4b5a6978, "  ...the third");
+    assert_eq(load64(w + 16), 0x8796a5b4c3d2e1f0, "  ...the fourth");
+    assert_eq(load64(w + 8), 0xaabbccddeeff0011, "  ...the fifth, both cases");
+    assert_eq(load64(w), 0x2233445566778899, "  ...and the lowest");
+    w = u384_from_hex("0123456789abcdefFEDCBA98765432100f1e2d3c4b5a69788796a5b4c3d2e1f0aAbBcCdDeEfF001122334455667788997");
+    assert_eq(load64(w + 40), 0x0123456789abcdef, "a 97th digit is not read: the top limb");
+    assert_eq(load64(w), 0x2233445566778899, "  ...and the lowest");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

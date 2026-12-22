@@ -1,8 +1,40 @@
 # hex.cyr — hex encoding and decoding
+#
+# Branch-free on the data since 3.15.0: no branch and no memory address depends on a digit or a
+# byte, so timing shows neither. The length is public, and so is whether the input is hex at all:
+# decoding stops at the first pair with a character that is not a digit. The strings and bytes
+# themselves are the caller's to wipe when they are secret. scripts/ct-census.sh holds the branch
+# counts of _hex_encode_core, hex_decode_into, hex_is_valid and _hex_nibble. hex_encode and
+# hex_decode only allocate, call one of them and end the string: keep them so, no gate reads them.
 
 # ================================================================
 # Hex encode: bytes -> lowercase hex C-string
 # ================================================================
+
+# The eight lowercase hex digits of the four bytes in x (0 to 2^32 - 1, first byte lowest), as eight
+# characters, first digit lowest. The bytes are spread to 16 bits each and split into nibbles; a
+# nibble n above 9 carries into bit 4 of n + 6, and that bit adds 39 ('a' - '9' - 1) to '0' + n.
+fn _hex_digits8(x): i64 {
+    x = (x | (x << 16)) & 0x0000FFFF0000FFFF;
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FF;
+    x = ((x >> 4) & 0x000F000F000F000F) | ((x & 0x000F000F000F000F) << 8);
+    var t = ((x + 0x0606060606060606) >> 4) & 0x0101010101010101;
+    return x + 0x3030303030303030 + (t << 5) + (t << 3) - t;
+}
+
+# Writes the 2 * len lowercase hex digits of `len` bytes to `out`, without a NUL. Returns 0.
+fn _hex_encode_core(out, bytes, len): i64 {
+    var i = 0;
+    while (i + 4 <= len) {
+        store64(out + i * 2, _hex_digits8(load32(bytes + i) & 0xFFFFFFFF));
+        i = i + 4;
+    }
+    while (i < len) {
+        store16(out + i * 2, _hex_digits8(load8(bytes + i) & 0xFF));
+        i = i + 1;
+    }
+    return 0;
+}
 
 # Encodes `len` raw bytes as a freshly-allocated, NUL-terminated
 # lowercase hex C-string (2*len + 1 bytes). Returns the string pointer.
@@ -10,17 +42,7 @@
 fn hex_encode(bytes, len): i64 {
     var out = alloc(len * 2 + 1);
     if (out == 0) { return 0; }
-    var i = 0;
-    while (i < len) {
-        var b = load8(bytes + i) & 0xFF;
-        var hi = (b >> 4) & 0xF;
-        var lo = b & 0xF;
-        if (hi < 10) { store8(out + i * 2, 48 + hi); }
-        else { store8(out + i * 2, 87 + hi); }
-        if (lo < 10) { store8(out + i * 2 + 1, 48 + lo); }
-        else { store8(out + i * 2 + 1, 87 + lo); }
-        i = i + 1;
-    }
+    _hex_encode_core(out, bytes, len);
     store8(out + len * 2, 0);
     return out;
 }
@@ -29,18 +51,15 @@ fn hex_encode(bytes, len): i64 {
 # Hex decode: hex C-string + length -> raw bytes
 # ================================================================
 
+# The value (0-15) of the hex digit c, either case, or -1 for any other byte. c is 0-255. Each range
+# is tested by the sign of two differences, and the value is picked by mask: c | 32 maps 'A'-'F'
+# onto 'a'-'f' and nothing else onto them. libro calls it: keep the name and both answers.
 fn _hex_nibble(c): i64 {
-    if (c >= 48) { if (c <= 57) { return c - 48; } }
-    if (c >= 97) { if (c <= 102) { return c - 87; } }
-    if (c >= 65) { if (c <= 70) { return c - 55; } }
-    return (0 - 1);
-}
-
-fn _hex_is_valid_char(c): bool {
-    if (c >= 48) { if (c <= 57) { return true; } }
-    if (c >= 97) { if (c <= 102) { return true; } }
-    if (c >= 65) { if (c <= 70) { return true; } }
-    return false;
+    var d = c - 48;
+    var l = (c | 32) - 97;
+    var md = ((d | (9 - d)) >> 63) - 1;      # all ones for '0'-'9', else 0
+    var ml = ((l | (5 - l)) >> 63) - 1;      # all ones for 'a'-'f' and 'A'-'F', else 0
+    return (d & md) | ((l + 10) & ml) | ((md | ml) ^ (0 - 1));
 }
 
 # Returns 1 if hex_str is a valid even-length hex C-string of hex_len chars.
@@ -49,7 +68,10 @@ fn hex_is_valid(hex_str, hex_len): bool {
     if ((hex_len & 1) == 1) { return false; }
     var i = 0;
     while (i < hex_len) {
-        if (_hex_is_valid_char(load8(hex_str + i) & 0xFF) == 0) { return false; }
+        # _hex_nibble's range tests without its value: both are negative for any other byte.
+        var d = (load8(hex_str + i) & 0xFF) - 48;
+        var l = ((d + 48) | 32) - 97;
+        if (((d | (9 - d)) & (l | (5 - l))) < 0) { return false; }
         i = i + 1;
     }
     return true;
@@ -79,16 +101,22 @@ fn hex_decode(hex_str, hex_len): i64 {
 # thread-safe since cyrius 6.0.64 / 6.5.19 — CLAUDE.md quirk #7.)
 fn hex_decode_into(hex_str, hex_len, out): i64 {
     if ((hex_len & 1) == 1) { return 0; }
-    var blen = hex_len / 2;
-    if (blen == 0) { return 0; }
+    if (hex_len == 0) { return 0; }
     var i = 0;
-    while (i < blen) {
-        var hi = _hex_nibble(load8(hex_str + i * 2) & 0xFF);
-        var lo = _hex_nibble(load8(hex_str + i * 2 + 1) & 0xFF);
-        if (hi < 0) { return 0; }
-        if (lo < 0) { return 0; }
-        store8(out + i, (hi << 4) | lo);
-        i = i + 1;
+    while (i < hex_len) {
+        # Two digits, each in 32 bits of c: the first low, the second high. For each half, bit 8 of
+        # md is set when it is '0'-'9' (c + 256 - 48 and 256 + 57 - c both reach 256), and bit 8 of
+        # ml when it is a letter, either case (the same with 'a' and 'f', on c | 32).
+        var c = load16(hex_str + i);
+        c = (c | (c << 24)) & 0x000000FF000000FF;
+        var l = c | 0x0000002000000020;
+        var md = (c + 0x000000D0000000D0) & (0x0000013900000139 - c);
+        var ml = (l + 0x0000009F0000009F) & (0x0000016600000166 - l) & 0x0000010000000100;
+        # The one branch on the data: whether both are digits, so always the same way for valid hex.
+        if (((md | ml) & 0x0000010000000100) != 0x0000010000000100) { return 0; }
+        c = (c & 0x0000000F0000000F) + (ml >> 5) + (ml >> 8);      # a letter's low bits, plus 9
+        store8(out + (i >> 1), (c << 4) | (c >> 32));
+        i = i + 2;
     }
     return 1;
 }

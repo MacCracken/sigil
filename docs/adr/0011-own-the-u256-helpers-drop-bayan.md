@@ -6,6 +6,10 @@
 > The maintainer's decision for 3.14.0 (2026-12-07), on kybernet's 2026-11-01 issue: a local
 > u256 under sigil-private names, so every profile drops bayan.
 
+> **Update (2026-12-22, sigil 3.15.0).** `ima_status_to_json` is generated again, by
+> `#derive(Serialize, writer)` (cyrius 6.7.23), which emits no decoder and so needs no bayan. The
+> decision stands.
+
 ## Context
 
 Since cyrius 6.1.25 carved the stdlib's bigint module into bayan, sigil's Ed25519 field code,

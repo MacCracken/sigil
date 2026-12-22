@@ -8,10 +8,15 @@
 #
 # A count that changes is a question, not an error to silence: find the new branch, show that it
 # is public, and only then edit its row. Lengths, limb counts, loop and table indices are public;
-# key bytes, scalars, nonces, shared secrets and anything computed from them are not.
+# key bytes, scalars, nonces, shared secrets and anything computed from them are not. Nor is the
+# stored length of a private RSA integer (d, dP, dQ, qInv), since it shows a zero top byte: signing
+# uses each at a fixed width (3.15.0). The byte lengths of n and of the two primes are public.
+# Passing a stored length again in place of the fixed one would leave every count here the same: only
+# scripts/ct-rsa-trace.sh sees that.
 #
-# Not covered, on purpose: bn_modinv (RSA inverts a freshly blinded value with it) and the rest of
-# the RSA signing path, which scripts/ct-rsa-trace.sh compares instruction by instruction; ML-DSA
+# Not covered, on purpose: bn_modinv (RSA inverts a freshly blinded value with it, which
+# scripts/ct-rsa-trace.sh checks in the source) and the rest of the RSA signing path (_rsa_raw_sign,
+# _rsa_gen_blind), which that script compares instruction by instruction; ML-DSA
 # signing's rejection loop (roadmap, "Accepted residuals"); the AES-NI, SHA-NI and
 # PCLMULQDQ paths, whose asm blocks are straight-line code.
 
@@ -24,6 +29,7 @@ root _ecdh_keygen
 root _ecdh_shared
 root bn_mont_modexp
 root _rsa_crt_modexp
+root _rsa_full_modexp
 root _pem_b64_ct_sextet
 root _chacha20_block_core
 root _p1305_absorb
@@ -34,6 +40,11 @@ root _sha256_compress
 root _sha512_compress
 root ct_eq_bytes
 root ct_eq_bytes_lens
+root _hex_encode_core
+root hex_decode_into
+root hex_is_valid
+root _hex_nibble
+root _u384_hex_core
 
 # function                arch     br dv  why each one is public
 _x25519_worker           both      2  0  loop over the 255 ladder steps; the all-zero result of a small-order peer key (returned as -1 anyway)
@@ -44,7 +55,15 @@ _ecs_sign_core           both      2  0  the single verdict (r or s is 0, or d i
 _ecdh_keygen             both      3  0  loop over limbs; the point-at-infinity verdict, returned as -1 anyway; the wipe of its secret var
 _ecdh_shared             both      8  0  five checks of the peer key (public); the verdicts on our scalar and on d * Q, returned as -1 anyway; the wipe of its secret var
 bn_mont_modexp           both      0  0  -
-_rsa_crt_modexp          both      7  2  lengths of p, q and qInv; p and q odd (every valid key); divides: the same lengths
+_rsa_crt_modexp          both     10  2  lengths of p and q; p and q odd, dP, dQ and qInv no longer than their primes (every valid key); divides: the lengths of p and q
+_rsa_full_modexp         both      2  0  d no longer than n (every valid key); n's length against d's slot
+_rsa_right_align         both      3  0  loops over the width and its bits; the index against the step (the stored length reaches only masks)
+_hex_encode_core         both      2  0  loops over the words and over the last bytes
+hex_decode_into          both      4  0  the length, odd or 0; loop over the pairs; whether both characters are digits (always so in valid hex)
+hex_is_valid             both      4  0  the length, 0 or odd; loop over the characters; whether this one is a digit
+_u384_hex_core           both      2  0  loops over the characters and the limbs
+_hex_digits8             both      0  0  -
+_hex_nibble              both      0  0  -
 _pem_b64_ct_sextet       both      0  0  -
 _chacha20_block_core     both      1  0  loop over 10 double rounds
 _p1305_absorb            both      0  0  -
@@ -92,7 +111,7 @@ _ect_reduce_be           both      4  0  loops over bytes, bits and limbs
 _ect_on_curve            both      0  0  -
 _bn_mont_n0inv           both      1  0  loop over 6 Newton steps
 _bn_mont_r2              both      4  2  loops over the limb count and 6 squarings; divides: the bit position of the modulus top limb
-_bn_mont_ladder          both      1  0  loop over 8 * exp_blen bits: the stored length of d, dP or dQ
+_bn_mont_ladder          both      1  0  loop over 8 * exp_blen bits: the byte length of p, q or n
 bn_from_be               both      2  2  loop over blen bytes, the limb index against limbs; divides: the byte index
 _rsa_crt_scrub           both      0  0  -
 _bn_mont_reduce          both      2  1  loop over chunks, the width of the last one; divide: the chunk count

@@ -27,16 +27,25 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
 
 - **In the compiled code, by a gate (3.14.2).** `scripts/ct-census.sh` builds the library for x86_64
   and aarch64, disassembles it, and compares the conditional branches and divides of every function
-  the secrets reach (97 of them, from 19 roots; the P-curve engine of
+  the secrets reach (105 of them on x86_64, from 25 roots; the P-curve engine of
   [note 004](004-secret-ec-scalars-run-on-ec-ct.md) and the AEAD, hash and compare cores included)
   with the reviewed counts in `scripts/ct-census.txt`, where each non-zero one has its reason. A
   new helper, an indirect call or a function no longer reached fails it too. It runs in CI and in
   `scripts/check.sh`, in about four seconds. Codegen is not contract: a toolchain bump can change a
   count, and the answer is to look at the code, not to edit the row first.
 - **RSA, by trace.** `scripts/ct-rsa-trace.sh`: under qemu two keys and messages execute the same
-  54.9 M-instruction sequence, for PKCS#1 v1.5 and for PSS (the inversion of the blinded product
-  excluded: its input is uniformly random). It takes minutes, so it is run by hand when
-  `src/bignum.cyr` or `src/rsa.cyr` changes.
+  sequence of 21 to 22 M instructions, for PKCS#1 v1.5, for PSS and for a key without CRT values (the
+  inversion of the blinded product excluded: its input is uniformly random). Since 3.15.0 one key of
+  each pair has private numbers a byte short: until then both had full-length ones, so the script
+  could not see that signing ran the exponents at their stored length. Two more checks came with
+  3.15.0. A fourth pair signs 32 times with each of two 128-bit keys, one with p < q and one with
+  p > q: a branch taken once a signature on a blinded value is a coin toss, and one signature a key
+  often shows both keys the same side. And the source is checked for the one call of `bn_modinv`, on
+  `r` times a second factor drawn just before it, because the trace leaves that function out and
+  cannot see what it is given. CI runs the script since 3.15.0 (the `rsa-trace` job, one to two
+  minutes); before that it was run by hand. What it does not see: data addresses (like the census, it
+  passes a load or store whose address depends on a secret), and most of the time a branch that goes
+  one way in all but a few percent of signatures. Read the diff for those.
 - **In the suite.** `c25519_ct.tcyr` and `bignum_ct.tcyr` check the arithmetic against the old
   code and oracles; `c25519_zeroise.tcyr`, `rsa_sign_hardening.tcyr`, `aead_dead_stack.tcyr`,
   `sha_kdf_residue.tcyr` and `mldsa_kat.tcyr` scan the dead stack. ⚠ A branch put back into the

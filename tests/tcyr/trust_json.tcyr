@@ -1,0 +1,174 @@
+# trust_json.tcyr — the exact JSON of the three trust status records: certpin_info, dmverity_status
+# and ima_status.
+#
+# Written at 3.15.0 against the hand-written writers, before `#derive(Serialize, writer)` replaced
+# them: these are the bytes a log reader already parses. Every row is a whole document.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/certpin_core.cyr"
+include "src/tpm_core.cyr"
+include "src/ima_core.cyr"
+include "src/secureboot_core.cyr"
+include "src/tpm.cyr"
+include "src/ima.cyr"
+include "src/secureboot.cyr"
+include "src/certpin.cyr"
+include "src/dmverity.cyr"
+
+fn certpin_json(subject, issuer, serial, nb, na, fp, spki): i64 {
+    var c = certpin_info_new();
+    certpin_info_set_subject(c, subject);
+    certpin_info_set_issuer(c, issuer);
+    certpin_info_set_serial(c, serial);
+    certpin_info_set_not_before(c, nb);
+    certpin_info_set_not_after(c, na);
+    certpin_info_set_sha256_fp(c, fp);
+    certpin_info_set_spki_sha256(c, spki);
+    var sb = str_builder_new();
+    assert_eq(certpin_info_to_json(c, sb), 0, "certpin_info_to_json returns 0");
+    return str_builder_build(sb);
+}
+
+fn verity_json(name, active, verified, corrupt, root): i64 {
+    var sb = str_builder_new();
+    assert_eq(dmverity_status_to_json(dmverity_status_new(name, active, verified, corrupt, root), sb), 0,
+      "dmverity_status_to_json returns 0");
+    return str_builder_build(sb);
+}
+
+fn ima_json(active, count, loaded): i64 {
+    var sb = str_builder_new();
+    assert_eq(ima_status_to_json(ima_status_new(active, count, loaded), sb), 0, "ima_status_to_json returns 0");
+    return str_builder_build(sb);
+}
+
+# `{"name":<v>, ...}` with the string field `v` holding the one byte `b`, which JSON writes as `want`.
+fn one_byte(b, want): i64 {
+    var s = alloc(2);
+    store8(s, b);
+    store8(s + 1, 0);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"name\":\"");
+    str_builder_add_cstr(sb, want);
+    str_builder_add_cstr(sb, "\",\"is_active\":0,\"is_verified\":0,\"corruption_detected\":0,\"root_hash\":null}");
+    return str_eq(verity_json(s, 0, 0, 0, 0), str_builder_build(sb));
+}
+
+fn main(): i64 {
+    alloc_init();
+
+    test_group("certpin_info");
+    assert_eq(str_eq_cstr(certpin_json("CN=a", "CN=b", "01ab", 1767225600, 2082758400, "ff00", "sha256//x+/="),
+        "{\"subject\":\"CN=a\",\"issuer\":\"CN=b\",\"serial\":\"01ab\",\"not_before\":1767225600,\"not_after\":2082758400,\"sha256_fp\":\"ff00\",\"spki_sha256\":\"sha256//x+/=\"}"), 1,
+      "every field set; '/' is not escaped");
+    assert_eq(str_eq_cstr(certpin_json(0, 0, 0, 0, 0, 0, 0),
+        "{\"subject\":null,\"issuer\":null,\"serial\":null,\"not_before\":0,\"not_after\":0,\"sha256_fp\":null,\"spki_sha256\":null}"), 1,
+      "a NULL string is null");
+    assert_eq(str_eq_cstr(certpin_json("", "a\"b\\c", "", 0 - 4294967297, 253402300799, "", ""),
+        "{\"subject\":\"\",\"issuer\":\"a\\\"b\\\\c\",\"serial\":\"\",\"not_before\":-4294967297,\"not_after\":253402300799,\"sha256_fp\":\"\",\"spki_sha256\":\"\"}"), 1,
+      "an empty string is \"\", not null; quote and backslash escaped; times wider than 32 bits, one negative");
+
+    test_group("dmverity_status");
+    assert_eq(str_eq_cstr(verity_json("root", 1, 1, 0, "abcd"),
+        "{\"name\":\"root\",\"is_active\":1,\"is_verified\":1,\"corruption_detected\":0,\"root_hash\":\"abcd\"}"), 1,
+      "active and verified");
+    assert_eq(str_eq_cstr(verity_json(0, 4294967298, 0 - 4294967297, 9223372036854775807, 0),
+        "{\"name\":null,\"is_active\":4294967298,\"is_verified\":-4294967297,\"corruption_detected\":9223372036854775807,\"root_hash\":null}"), 1,
+      "null strings; numbers wider than 32 bits, up to the largest i64");
+
+    test_group("ima_status");
+    assert_eq(str_eq_cstr(ima_json(1, 1234567, 0),
+        "{\"active\":1,\"measurement_count\":1234567,\"policy_loaded\":0}"), 1, "active");
+    assert_eq(str_eq_cstr(ima_json(4294967298, 0 - 4294967297, 4294967299),
+        "{\"active\":4294967298,\"measurement_count\":-4294967297,\"policy_loaded\":4294967299}"), 1,
+      "a negative count; numbers wider than 32 bits");
+
+    # The `_a` writer: the same bytes, and -1 instead of the end of the process when the builder
+    # cannot grow. (The hand-written writer also needed 16 bytes for each string, and wrote `null`
+    # for a real name when it did not get them.)
+    test_group("the allocator-taking writers");
+    var s = dmverity_status_new("root", 1, 1, 0, "abcd");
+    var sa = str_builder_new();
+    assert_eq(dmverity_status_to_json_a(default_alloc(), s, sa), 0, "returns 0");
+    assert_eq(str_eq(str_builder_build(sa), verity_json("root", 1, 1, 0, "abcd")), 1, "the same document");
+    var no = test_allocator();
+    test_allocator_fail_after(no, 0);
+    assert_eq(dmverity_status_to_json_a(no, s, str_builder_new()), 0 - 1, "dmverity: a refused grow is -1");
+    assert_eq(certpin_info_to_json_a(no, certpin_info_new(), str_builder_new()), 0 - 1, "certpin: a refused grow is -1");
+    # Two i64 of 19 digits, so that this short document outgrows a new builder too.
+    var wide = ima_status_new(0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF, 0);
+    assert_eq(ima_status_to_json_a(no, wide, str_builder_new()), 0 - 1, "ima: a refused grow is -1");
+    # The plain writer into a builder with room, while every allocation is refused.
+    var room = str_builder_new();
+    _sb_grow(room, 1000);
+    alloc_push(no);
+    var rrc = dmverity_status_to_json(s, room);
+    alloc_pop();
+    assert_eq(rrc, 0, "the plain writer needs no memory of its own");
+    assert_eq(str_eq(str_builder_build(room), verity_json("root", 1, 1, 0, "abcd")), 1,
+      "a refused allocation does not turn a name into null");
+
+    test_group("one byte of a string field");
+    assert_eq(one_byte(9, "\\t"), 1, "tab");
+    assert_eq(one_byte(10, "\\n"), 1, "newline");
+    assert_eq(one_byte(13, "\\r"), 1, "carriage return");
+    assert_eq(one_byte(8, "\\b"), 1, "backspace");
+    assert_eq(one_byte(12, "\\f"), 1, "form feed");
+    assert_eq(one_byte(1, "\\u0001"), 1, "0x01");
+    assert_eq(one_byte(31, "\\u001f"), 1, "0x1f");
+    assert_eq(one_byte(127, "\x7f"), 1, "0x7f, as it is");
+    assert_eq(one_byte(60, "<"), 1, "<");
+    # Every printable ASCII byte but the quote and the backslash stands for itself.
+    var bad = 0;
+    var b = 32;
+    while (b < 127) {
+        if (b != 34 && b != 92) {
+            var w = alloc(2);
+            store8(w, b);
+            store8(w + 1, 0);
+            if (one_byte(b, w) != 1) { bad = bad + 1; }
+        }
+        b = b + 1;
+    }
+    assert_eq(bad, 0, "printable ASCII unchanged");
+    var u = verity_json("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x94\x92", 0, 0, 0, 0);
+    assert_eq(str_eq_cstr(u,
+        "{\"name\":\"\xC3\xA9\xE2\x82\xAC\xF0\x9F\x94\x92\",\"is_active\":0,\"is_verified\":0,\"corruption_detected\":0,\"root_hash\":null}"), 1,
+      "UTF-8 of two, three and four bytes unchanged");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

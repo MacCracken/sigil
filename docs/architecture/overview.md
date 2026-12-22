@@ -28,7 +28,7 @@ lib.cyr (entry point)
   ├── chacha20poly1305.cyr  ChaCha20-Poly1305 AEAD (RFC 8439 §2.8)
   │
   ├── sha512.cyr        FIPS 180-4 SHA-512 (Ed25519 key expansion)
-  ├── sha384.cyr        FIPS 180-4 SHA-384 (P-384 ECDSA, TDX P-384)
+  ├── sha384.cyr        FIPS 180-4 SHA-384 (P-384 ECDSA)
   ├── hmac_sha384.cyr   HMAC-SHA384 (RFC 4231 / FIPS 198-1)
   ├── hkdf_sha384.cyr   HKDF-SHA384 (RFC 5869)
   ├── tls12_prf.cyr     TLS 1.2 PRF P_SHA256/P_SHA384 (RFC 5246 §5)
@@ -63,7 +63,7 @@ lib.cyr (entry point)
   │                       — snp_report_verify (per-piece)
   │                       — snp_report_verify_full (KDS chain + snp_report_matches_vcek)
   ├── tdx.cyr           Intel TDX v4 / v5 TD-quote verify (TDX 1.0, 1.5, extended 1.5 bodies)
-  │                       — dispatches on att_key_type (P-256 or P-384)
+  │                       — P-256 attestation key only (att_key_type 3, P-384, refused since 3.15.0)
   │                       — tdx_quote_verify_with_pck (per-piece)
   │                       — tdx_quote_verify_full (PCK chain + Intel TD-QE identity; TCB Info /
   │                         CRLs stay with the caller, read through tdx_quote_qe_*)
@@ -130,8 +130,7 @@ tdx_quote_parse                      │
   ├─► sgx_quote_verify_with_pck      snp_report_verify
   │     (3 internal sig checks:        (SHA-384 + P-384 ECDSA over
   │      PCK→QE-report, AK binding,    signed body)
-  │      AK→quote-body — dispatches
-  │      on att_key_type for TDX)
+  │      AK→quote-body)
   │
   └─► returns 1 on full success, 0 on any failure
 ```

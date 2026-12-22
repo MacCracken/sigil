@@ -38,3 +38,7 @@ only.
 Comparing across labels from different releases is only meaningful when the
 host and toolchain pin match. When in doubt, re-measure both sides — which is
 what the `v<version>-baseline-<prior>` shape exists to make routine.
+
+**The machine changed between the 3.14.7 and the 3.15.0 rows.** The 3.15.0 block is from a new development machine (AMD Ryzen AI 9
+HX PRO 370), on which 3.14.11 runs in about half the time the 3.14.7 rows show. Compare 3.15.0 with
+`v3.15.0-baseline-3.14.11-pin-6.8.0-min-of-6`, measured in alternation with it, and never with the rows above that.

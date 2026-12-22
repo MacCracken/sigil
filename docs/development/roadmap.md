@@ -12,7 +12,7 @@ and *Run* is a check on a host the dev machine is not. IDs in brackets are findi
 
 | Version | Theme | Why there |
 |---|---|---|
-| [3.15.x](#315x--decide-and-tidy) | Decide and tidy | Security questions first, then work cyrius unblocked |
+| [3.15.x](#315x--tighten-and-tidy) | Tighten and tidy | Security answers first, then work cyrius unblocked |
 | [3.16.x](#316x--certificates-signatures-and-keys) | Certificates, signatures and keys | Stricter parsing, on fixtures that 3.18.x needs too |
 | [3.17.x](#317x--operating-system-integrity) | Operating-system integrity | TPM, IMA, LUKS, Secure Boot: mostly needs real hosts |
 | [3.18.x](#318x--tee-attestation) | TEE attestation | New collateral and report versions |
@@ -24,44 +24,26 @@ and *Run* is a check on a host the dev machine is not. IDs in brackets are findi
 Not tied to a version: [waiting on cyrius](#waiting-on-cyrius), [consumers](#consumers),
 [accepted residuals](#accepted-residuals).
 
-## 3.15.x — Decide and tidy
+## 3.15.x — Tighten and tidy
 
-**Decide: security**
+3.15.0 shipped the public changes and the cleanups (CHANGELOG). What is left:
 
-- [ ] **RSA key floor** [X509-RSAKEY-1]. Certificates need a modulus of at least 128 bytes, so 1,017-1,024 bits pass. Raise
-      to 2,048 bits?
-- [ ] **CA certificates as Authenticode signers** [AUTH-4]. Chain mode accepts a cA=TRUE signer, as EDK2 does. Refuse it
-      unless it is the anchor?
-- [ ] **TDX attestation key type 3** [TEE-1]. sigil accepts a P-384 attestation key, and no real quote has ever exercised it.
-      Keep, or refuse?
-- [ ] **SECURITY.md** lists co-located cache timing as out of scope, while constant time on secrets is a hard rule here.
-      Which should it say?
+**Decide**
 
-**Decide: API**
-
-- [ ] **Policy setters** [EDX-4]. `policy_set_min_trust` / `_enforcement` store an unknown value, and verification fails
-      closed on it. Should the setters refuse instead?
-- [ ] **ML-DSA's single-coefficient helpers** [MLDSA-9]. `mldsa_power2round` / `mldsa_decompose` return their second value
-      through module globals, so they are not thread-safe. No caller in sigil. (a) remove them; (b) add out-pointer forms and
-      deprecate; (c) leave them documented.
-- [ ] **Unused public functions**: `ge_scalarmult` (its one caller moved), `der_ctx`, `der_int_bytes`,
-      `agnosys_read_fd_to_str`. Keep or deprecate?
-- [ ] **Public names that collide with agnodrm's.** `is_syscall_err`, `result_print_err` and `wrap_syscall` are in both; its own
-      issue (2026-11-15) plans the rename there and has not landed. Renaming here is a public change.
-
-**Build: unblocked by cyrius**
-
-- [ ] **Three hand-written JSON writers go**: `certpin_info_to_json`, `dmverity_status_to_json` and `ima_status_to_json` become
-      `#derive(Serialize, writer)`, which takes C-string fields (cyrius 6.7.10) and needs no bayan (6.7.23). Their output must
-      not change.
-- [ ] **`src/sysinfo.cyr` goes** (the agnosys → agnodrm decomposition). `lib/sys.cyr` has `sys_uname` and `uname_release` for
-      Linux, macOS and agnos; `secureboot_core` is the one caller. Windows stays an Err.
-- [ ] **CI's lint exemption for `src/mldsa_ntt.cyr:43` goes**: `#skip-lint` on a line covers its length now.
+- [ ] **Should Authenticode chain mode accept a CA certificate that is itself the anchor?** [AUTH-4] The decision of 2026-12-21,
+      "refuse a CA signer unless it is the anchor", rested on a wrong sentence in this file: chain mode has refused every CA
+      signer, the anchor included, since 3.14.1. So only the exception is new, and it would accept what is refused today. Direct
+      mode (`authenticode_pe_verify`) already accepts that exact certificate. 3.15.0 changed nothing here and has rows for it.
+- [ ] **Remove three more public functions nothing calls?** `agnosys_json_emit_cstr_or_null` (since 3.15.0's derived JSON),
+      `der_set` and `agnosys_cstr_starts_with`: no caller in sigil, cyrius or the 19 consumers looked at.
 
 **Build: small**
 
 - [ ] **CI greps** for an allocation inside a once-claim, and for `privkey.cyr` calling the table decoder.
 - [ ] **A length-checked Argon2 arena entry.**
+- [ ] **Two checks nothing makes today.** A CI build of `secureboot_core` with `--no-deps`, the only one that fails if its own
+      `include "lib/sys.cyr"` is lost (the manifest supplies that module here). And a row in `rooted_paths.tcyr` for
+      `secureboot_sign_module`: its Windows guard could go and the test on cass would stay green.
 
 **Run**
 
@@ -182,6 +164,9 @@ Checked against 6.8.0. Each is picked up by whichever version is open when cyriu
 
 ## Consumers
 
+- [ ] **cyrius**, when it next folds sigil: its `removed_symbol_census` gate wants a row in `docs/retired-symbols.allow` for each
+      public function 3.15.0 removed (`mldsa_power2round`, `mldsa_decompose`, `der_ctx`, `der_int_bytes`,
+      `agnosys_read_fd_to_str`, `agnosys_uname`). None has a caller there.
 - [ ] **libro** pins `[deps.sigil]`, `[deps.sigil_tpm]` (3.13.15) and `[deps.sigil_tsa]` (3.14.8) to one tag, 3.14.11 or
       later. That gives its TPM build 3.14.1's repairs, and FreeTSA's tokens verify. `dist/sigil-cms.cyr` can replace its
       eight source modules.
@@ -189,11 +174,15 @@ Checked against 6.8.0. Each is picked up by whichever version is open when cyriu
       ATTRIBUTES too: flags `0x11` or `0x15`) and drops the type-6 workaround (`_attest_tdx_parse`); its real-quote tests already
       pass. It adds the two real v5 quotes to its tests, and grades `TEE_TCB_SVN2` beside `TEE_TCB_SVN` for a TDX 1.5 body
       (Intel's "TD relaunch advised").
+      Its P-384 TDX vector has no type-6 wrapper, so it stops parsing at any pin from 3.14.1 on, and 3.15.0 refuses the key
+      type itself: two assertions (`kavach.tcyr` 6677 and 6678) and its P-384 benchmark change.
 - [ ] **kybernet, argonaut, daimon and stiva** also pin 3.13.15. Moving means reading 3.14.1's Breaking section; kybernet's
       `mldsa` + `tpm` + `argon2` needs 3.14.11.
 - [ ] **abaco** (`test_ccy_tls.tcyr`) and **bote** (`bote_jwt.tcyr`) stop reading sigil's private init flags. 3.14 removed several
       (`_ecq_inited`, `_p256_ninv_inited`, `_p256si_inited`), so both test files stop compiling when their pin leaves
       cyrius 6.7.18.
+- [ ] **agnodrm** prefixes `is_syscall_err`, `result_print_err` and `wrap_syscall`, which sigil defines too. It is on agnodrm's
+      own roadmap; sigil keeps its names. No repository checked loads both today.
 - [ ] **AGNOS boot artifacts** signed by sigil 3.14.0 or older need re-signing (3.14.1's Authenticode digest); `cyrsign-efi` writes
       the new form.
 - [ ] **Volumes opened by 3.14.0's `luks_open`** keep a loop device that 3.14.1's `luks_close` does not detach; detach it by hand
@@ -207,7 +196,8 @@ Re-checked at 3.14.1 and accepted by the maintainer.
   [MLDSA-2]; it is deterministic only, with no hedged entry point [MLDSA-5].
 - **ECDSA [EC384-4] and Ed25519 [SWEEP-7] signing have no fault countermeasure**; RSA signing verifies
   after it signs.
-- **AES** key expansion indexes the S-box with key bytes on every host [AEAD-6].
+- **AES** key expansion indexes the S-box with key bytes on every host [AEAD-6]. Every timing exception is
+  listed in [SECURITY.md](../../SECURITY.md#known-timing-exceptions).
 - **SHA working-variable residue.** The message schedules are wiped per call; the eight working variables are not.
 - **Operand-dependent instruction timing** (Hertzbleed class) and single-trace power analysis.
 - **The fixed-base comb is indexed by public scalars only**; scatter-store matters only if a secret ever reaches it.

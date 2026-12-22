@@ -32,156 +32,144 @@ fn canon(x) {
     return r;
 }
 
+# FIPS 204 §2.3, x mod± m for an even m and x >= 0: the one x' ≡ x (mod m) with −m/2 < x' <= m/2.
+fn spec_mod_pm(x, m): i64 {
+    var r = x % m;
+    if (r > m / 2) { r = r - m; }
+    return r;
+}
+
+# One coefficient through the poly wrapper keygen / sign call: `v` in slot `at` of a poly of
+# zeros. The high part comes back, the low part is left in lo[at].
+fn p2r_at(hi, lo, a, at, v): i64 {
+    memset(a, 0, 2048);
+    store64(a + at * 8, v);
+    mldsa_poly_power2round(hi, lo, a);
+    return load64(hi + at * 8);
+}
+fn dec_at(hi, lo, a, at, v): i64 {
+    memset(a, 0, 2048);
+    store64(a + at * 8, v);
+    mldsa_poly_decompose(hi, lo, a);
+    return load64(hi + at * 8);
+}
+
 fn main() {
     alloc_init();
 
-    # ============================================================
-    # power2round: a = a1·2^D + a0, |a0| ≤ 2^{D-1}
-    # ============================================================
-    test_group("power2round");
-    # Trivial cases.
-    mldsa_power2round(0);
-    assert_eq(_mldsa_p2r_a1, 0, "p2r(0).a1 = 0");
-    assert_eq(_mldsa_p2r_a0, 0, "p2r(0).a0 = 0");
-
-    mldsa_power2round(1);
-    assert_eq(_mldsa_p2r_a1, 0, "p2r(1).a1 = 0");
-    assert_eq(_mldsa_p2r_a0, 1, "p2r(1).a0 = 1");
-
-    # At exactly 2^{D-1} = 4096: the bias (2^{D-1}-1 = 4095) makes
-    # the rounding tie-break go *down*, so a1=0 and a0=4096. The
-    # a0 lands on the upper edge of the (-2^{D-1}, 2^{D-1}] range.
-    mldsa_power2round(1 << (MLDSA_D - 1));
-    assert_eq(_mldsa_p2r_a1, 0, "p2r(2^{D-1}).a1 = 0 (ties round down)");
-    assert_eq(_mldsa_p2r_a0, 1 << (MLDSA_D - 1), "p2r(2^{D-1}).a0 = 2^{D-1}");
-    # Just above 2^{D-1} flips to a1=1, a0=-4095.
-    mldsa_power2round((1 << (MLDSA_D - 1)) + 1);
-    assert_eq(_mldsa_p2r_a1, 1, "p2r(2^{D-1}+1).a1 = 1");
-    assert_eq(_mldsa_p2r_a0, 0 - ((1 << (MLDSA_D - 1)) - 1), "p2r(2^{D-1}+1).a0 = -(2^{D-1}-1)");
-
-    # Identity check across a spread of inputs.
-    var samples_p2r_bad = 0;
-    var tv_list = 13;  # how many test values
-    var test_values_p2r = alloc(tv_list * 8);
-    store64(test_values_p2r + 0 * 8, 0);
-    store64(test_values_p2r + 1 * 8, 1);
-    store64(test_values_p2r + 2 * 8, 4095);
-    store64(test_values_p2r + 3 * 8, 4096);
-    store64(test_values_p2r + 4 * 8, 4097);
-    store64(test_values_p2r + 5 * 8, 8191);
-    store64(test_values_p2r + 6 * 8, 8192);
-    store64(test_values_p2r + 7 * 8, 100000);
-    store64(test_values_p2r + 8 * 8, 1000000);
-    store64(test_values_p2r + 9 * 8, MLDSA_Q / 2);
-    store64(test_values_p2r + 10 * 8, MLDSA_Q - 4096);
-    store64(test_values_p2r + 11 * 8, MLDSA_Q - 1);
-    store64(test_values_p2r + 12 * 8, MLDSA_Q - 4097);
-    var i = 0;
-    while (i < tv_list) {
-        var a = load64(test_values_p2r + i * 8);
-        mldsa_power2round(a);
-        var a1 = _mldsa_p2r_a1;
-        var a0 = _mldsa_p2r_a0;
-        # Identity: a == a1·2^D + a0
-        if (a != a1 * (1 << MLDSA_D) + a0) { samples_p2r_bad = samples_p2r_bad + 1; }
-        # a0 bound: (-2^{D-1}, 2^{D-1}]  →  -4095 ≤ a0 ≤ 4096
-        if (a0 > (1 << (MLDSA_D - 1))) { samples_p2r_bad = samples_p2r_bad + 1; }
-        if (a0 <= 0 - (1 << (MLDSA_D - 1))) { samples_p2r_bad = samples_p2r_bad + 1; }
-        i = i + 1;
-    }
-    assert_eq(samples_p2r_bad, 0, "power2round identity + bound over 13 samples");
-
-    # ============================================================
-    # decompose: a ≡ a1·α + a0 (mod Q),  α = 2·γ2
-    # ============================================================
-    test_group("decompose");
     var alpha = 2 * MLDSA65_GAMMA2;
-
-    # Trivial: decompose(0) gives (0, 0).
-    mldsa_decompose(0);
-    assert_eq(_mldsa_dec_a1, 0, "dec(0).a1 = 0");
-    assert_eq(_mldsa_dec_a0, 0, "dec(0).a0 = 0");
-
-    # Identity check across samples.
-    var samples_dec_bad = 0;
-    var tvn = 14;
-    var test_values_dec = alloc(tvn * 8);
-    store64(test_values_dec + 0 * 8, 0);
-    store64(test_values_dec + 1 * 8, 1);
-    store64(test_values_dec + 2 * 8, MLDSA65_GAMMA2);
-    store64(test_values_dec + 3 * 8, MLDSA65_GAMMA2 + 1);
-    store64(test_values_dec + 4 * 8, alpha);
-    store64(test_values_dec + 5 * 8, alpha - 1);
-    store64(test_values_dec + 6 * 8, alpha + 1);
-    store64(test_values_dec + 7 * 8, 3 * alpha);
-    store64(test_values_dec + 8 * 8, 8 * alpha);
-    store64(test_values_dec + 9 * 8, 15 * alpha);
-    store64(test_values_dec + 10 * 8, 15 * alpha + MLDSA65_GAMMA2);
-    store64(test_values_dec + 11 * 8, MLDSA_Q - 1);
-    store64(test_values_dec + 12 * 8, MLDSA_Q / 2);
-    store64(test_values_dec + 13 * 8, 12345678 % MLDSA_Q);
-    i = 0;
-    while (i < tvn) {
-        var a = load64(test_values_dec + i * 8);
-        mldsa_decompose(a);
-        var a1 = _mldsa_dec_a1;
-        var a0 = _mldsa_dec_a0;
-        # a1 must be in [0, 15]
-        if (a1 < 0) { samples_dec_bad = samples_dec_bad + 1; }
-        if (a1 > 15) { samples_dec_bad = samples_dec_bad + 1; }
-        # Identity mod Q: a ≡ a1·α + a0 (mod Q)
-        var expected = canon(a1 * alpha + a0);
-        if (expected != canon(a)) { samples_dec_bad = samples_dec_bad + 1; }
-        # Balanced a0 bound: (-α/2, α/2] == (-γ2, γ2]  except the wraparound case
-        if (a0 > MLDSA65_GAMMA2) { samples_dec_bad = samples_dec_bad + 1; }
-        if (a0 < 0 - MLDSA65_GAMMA2) { samples_dec_bad = samples_dec_bad + 1; }
-        i = i + 1;
-    }
-    assert_eq(samples_dec_bad, 0, "decompose identity + bounds over 14 samples");
+    var pin = alloc(2048);
+    var phi = alloc(2048);
+    var plo = alloc(2048);
 
     # ============================================================
-    # The pure helpers keygen / sign / verify actually use, over every
-    # a in [0, Q) (MLDSA-9). mldsa_power2round / mldsa_decompose hand
-    # their low part back through module globals, which is not
-    # thread-safe, so nothing on the signing path calls them; the poly
-    # wrappers compute through _mldsa_p2r_hi / _mldsa_dec_hi /
-    # _mldsa_dec_lo, and those are what must satisfy the identities.
-    # The global-writing wrappers are checked against them on a stride.
+    # Power2Round (FIPS 204 Algorithm 35), values worked by hand
     # ============================================================
-    test_group("pure Power2Round / Decompose helpers, every a in [0, Q)");
-    var pure_p2r_bad = 0;
-    var pure_dec_bad = 0;
-    var pure_wrap_bad = 0;
-    var xa = 0;
-    while (xa < MLDSA_Q) {
-        var p1 = _mldsa_p2r_hi(xa);
-        var p0 = xa - (p1 << MLDSA_D);
-        if (p1 < 0) { pure_p2r_bad = pure_p2r_bad + 1; }
-        if (p1 > 1023) { pure_p2r_bad = pure_p2r_bad + 1; }
-        if (p0 > (1 << (MLDSA_D - 1))) { pure_p2r_bad = pure_p2r_bad + 1; }
-        if (p0 <= 0 - (1 << (MLDSA_D - 1))) { pure_p2r_bad = pure_p2r_bad + 1; }
-        var d1 = _mldsa_dec_hi(xa);
-        var d0 = _mldsa_dec_lo(xa, d1);
-        if (d1 < 0) { pure_dec_bad = pure_dec_bad + 1; }
-        if (d1 > 15) { pure_dec_bad = pure_dec_bad + 1; }
-        if (canon(d1 * alpha + d0) != xa) { pure_dec_bad = pure_dec_bad + 1; }
-        if (d0 > MLDSA65_GAMMA2) { pure_dec_bad = pure_dec_bad + 1; }
-        if (d0 < 0 - MLDSA65_GAMMA2) { pure_dec_bad = pure_dec_bad + 1; }
-        # a0 = −γ2 only where a1 wrapped to 0 (a0 = a − Q).
-        if (d0 == 0 - MLDSA65_GAMMA2) { if (d1 != 0) { pure_dec_bad = pure_dec_bad + 1; } }
-        if (xa % 4099 == 0) {
-            if (mldsa_power2round(xa) != p1) { pure_wrap_bad = pure_wrap_bad + 1; }
-            if (_mldsa_p2r_a0 != p0) { pure_wrap_bad = pure_wrap_bad + 1; }
-            if (mldsa_decompose(xa) != d1) { pure_wrap_bad = pure_wrap_bad + 1; }
-            if (_mldsa_dec_a0 != d0) { pure_wrap_bad = pure_wrap_bad + 1; }
-            if (mldsa_high_bits(xa) != d1) { pure_wrap_bad = pure_wrap_bad + 1; }
-            if (mldsa_low_bits(xa) != d0) { pure_wrap_bad = pure_wrap_bad + 1; }
+    test_group("poly_power2round, by hand");
+    assert_eq(p2r_at(phi, plo, pin, 0, 0), 0, "p2r(0).a1 = 0");
+    assert_eq(load64(plo), 0, "p2r(0).a0 = 0");
+    assert_eq(p2r_at(phi, plo, pin, 255, 1), 0, "p2r(1).a1 = 0");
+    assert_eq(load64(plo + 255 * 8), 1, "p2r(1).a0 = 1");
+    # 2^{D-1} = 4096 is the closed end of (-2^{D-1}, 2^{D-1}]: it stays in the low part.
+    assert_eq(p2r_at(phi, plo, pin, 1, 4096), 0, "p2r(4096).a1 = 0 (a tie rounds down)");
+    assert_eq(load64(plo + 8), 4096, "p2r(4096).a0 = 4096");
+    assert_eq(p2r_at(phi, plo, pin, 1, 4097), 1, "p2r(4097).a1 = 1");
+    assert_eq(load64(plo + 8), 0 - 4095, "p2r(4097).a0 = -4095");
+    # q - 1 = 1023 * 8192: the largest a1, and 10 bits hold it.
+    assert_eq(p2r_at(phi, plo, pin, 2, MLDSA_Q - 1), 1023, "p2r(q-1).a1 = 1023");
+    assert_eq(load64(plo + 16), 0, "p2r(q-1).a0 = 0");
+
+    # ============================================================
+    # Decompose (FIPS 204 Algorithm 36), values worked by hand
+    # ============================================================
+    test_group("poly_decompose, by hand");
+    assert_eq(dec_at(phi, plo, pin, 0, 0), 0, "dec(0).a1 = 0");
+    assert_eq(load64(plo), 0, "dec(0).a0 = 0");
+    assert_eq(dec_at(phi, plo, pin, 255, 261888), 0, "dec(gamma2).a1 = 0 (a tie rounds down)");
+    assert_eq(load64(plo + 255 * 8), 261888, "dec(gamma2).a0 = gamma2");
+    assert_eq(dec_at(phi, plo, pin, 1, 261889), 1, "dec(gamma2+1).a1 = 1");
+    assert_eq(load64(plo + 8), 0 - 261887, "dec(gamma2+1).a0 = -(gamma2-1)");
+    # The top band wraps: r+ - r0 = q-1 there, so r1 = 0 and r0 is one less.
+    assert_eq(dec_at(phi, plo, pin, 2, MLDSA_Q - 261889), 15, "dec(q-gamma2-1).a1 = 15, the last before the wrap");
+    assert_eq(load64(plo + 16), 261888, "dec(q-gamma2-1).a0 = gamma2");
+    assert_eq(dec_at(phi, plo, pin, 2, MLDSA_Q - 261888), 0, "dec(q-gamma2).a1 = 0, the first that wraps");
+    assert_eq(load64(plo + 16), 0 - 261888, "dec(q-gamma2).a0 = -gamma2");
+    assert_eq(dec_at(phi, plo, pin, 2, MLDSA_Q - 1), 0, "dec(q-1).a1 = 0");
+    assert_eq(load64(plo + 16), 0 - 1, "dec(q-1).a0 = -1");
+
+    # ============================================================
+    # Every a in [0, q), through the poly wrappers keygen and sign call, against the text of
+    # FIPS 204: Algorithm 35 (Power2Round), 36 (Decompose), 37 / 38 (HighBits / LowBits) and
+    # 40 (UseHint, m = 16), computed with % and /, none of which the library uses. The two
+    # identities are checked beside them, so a slip in the spec column shows too.
+    # (Until 3.15.0 the single-coefficient mldsa_power2round / mldsa_decompose, which answered
+    # through module globals, were checked here as well; they are gone, MLDSA-9.)
+    # ============================================================
+    test_group("every a in [0, q) against FIPS 204 Algorithms 35-38 and 40");
+    var p2r_spec_bad = 0;
+    var p2r_id_bad = 0;
+    var dec_spec_bad = 0;
+    var dec_id_bad = 0;
+    var bits_bad = 0;
+    var hint_bad = 0;
+    var seen = 0;
+    var base = 0;
+    while (base < MLDSA_Q) {
+        var n = MLDSA_Q - base;
+        if (n > 256) { n = 256; }
+        var i = 0;
+        while (i < 256) {
+            if (i < n) { store64(pin + i * 8, base + i); } else { store64(pin + i * 8, 0); }
+            i = i + 1;
         }
-        xa = xa + 1;
+        mldsa_poly_power2round(phi, plo, pin);
+        i = 0;
+        while (i < n) {
+            var a = base + i;
+            var a1 = load64(phi + i * 8);
+            var a0 = load64(plo + i * 8);
+            var r0 = spec_mod_pm(a, 8192);
+            if (a0 != r0) { p2r_spec_bad = p2r_spec_bad + 1; }
+            if (a1 != (a - r0) / 8192) { p2r_spec_bad = p2r_spec_bad + 1; }
+            if (a1 * 8192 + a0 != a) { p2r_id_bad = p2r_id_bad + 1; }
+            if (a1 < 0 || a1 > 1023) { p2r_id_bad = p2r_id_bad + 1; }
+            if (a0 <= 0 - 4096 || a0 > 4096) { p2r_id_bad = p2r_id_bad + 1; }
+            i = i + 1;
+        }
+        mldsa_poly_decompose(phi, plo, pin);
+        i = 0;
+        while (i < n) {
+            var a = base + i;
+            var a1 = load64(phi + i * 8);
+            var a0 = load64(plo + i * 8);
+            var r0 = spec_mod_pm(a, alpha);
+            var r1 = 0;
+            if (a - r0 == MLDSA_Q - 1) { r0 = r0 - 1; } else { r1 = (a - r0) / alpha; }
+            if (a1 != r1) { dec_spec_bad = dec_spec_bad + 1; }
+            if (a0 != r0) { dec_spec_bad = dec_spec_bad + 1; }
+            if (canon(a1 * alpha + a0) != a) { dec_id_bad = dec_id_bad + 1; }
+            if (a1 < 0 || a1 > 15) { dec_id_bad = dec_id_bad + 1; }
+            if (a0 < 0 - MLDSA65_GAMMA2 || a0 > MLDSA65_GAMMA2) { dec_id_bad = dec_id_bad + 1; }
+            # a0 = -gamma2 only where a1 wrapped to 0 (a0 = a - q).
+            if (a0 == 0 - MLDSA65_GAMMA2 && a1 != 0) { dec_id_bad = dec_id_bad + 1; }
+            if (mldsa_high_bits(a) != r1) { bits_bad = bits_bad + 1; }
+            if (mldsa_low_bits(a) != r0) { bits_bad = bits_bad + 1; }
+            var up = (r1 + 15) % 16;
+            if (r0 > 0) { up = (r1 + 1) % 16; }
+            if (mldsa_use_hint(a, 0) != r1) { hint_bad = hint_bad + 1; }
+            if (mldsa_use_hint(a, 1) != up) { hint_bad = hint_bad + 1; }
+            i = i + 1;
+        }
+        seen = seen + n;
+        base = base + 256;
     }
-    assert_eq(pure_p2r_bad, 0, "_mldsa_p2r_hi: a = a1*2^D + a0, a1 in [0, 1023], a0 in (-2^12, 2^12]");
-    assert_eq(pure_dec_bad, 0, "_mldsa_dec_hi / _lo: a = a1*2*gamma2 + a0 mod Q, a1 in [0, 15], |a0| <= gamma2");
-    assert_eq(pure_wrap_bad, 0, "power2round / decompose / high_bits / low_bits agree with them");
+    assert_eq(seen, 8380417, "all q coefficients were checked");
+    assert_eq(p2r_spec_bad, 0, "poly_power2round is Algorithm 35");
+    assert_eq(p2r_id_bad, 0, "a = a1*2^13 + a0, a1 in [0, 1023], a0 in (-2^12, 2^12]");
+    assert_eq(dec_spec_bad, 0, "poly_decompose is Algorithm 36, wrap included");
+    assert_eq(dec_id_bad, 0, "a = a1*2*gamma2 + a0 mod q, a1 in [0, 15], |a0| <= gamma2");
+    assert_eq(bits_bad, 0, "high_bits / low_bits are Algorithms 37 / 38");
+    assert_eq(hint_bad, 0, "use_hint is Algorithm 40");
 
     # high_bits / low_bits convenience accessors.
     test_group("high_bits / low_bits");
@@ -215,18 +203,18 @@ fn main() {
     var want_hi = mldsa_high_bits(a_val);
     assert_eq(mldsa_use_hint(a_val, 0), want_hi, "use_hint(a, 0) = high_bits(a)");
 
-    # hint = 1 with a0 > 0 bumps a1 up.
-    # Pick a where a0 is definitely positive: a1·α + γ2/2.
+    # hint = 1 with a0 > 0 bumps a1 up: 5*alpha + gamma2/2 has a1 = 5, a0 = gamma2/2.
     var a_pos_lo = 5 * alpha + MLDSA65_GAMMA2 / 2;
-    mldsa_decompose(a_pos_lo);
-    assert(_mldsa_dec_a0 > 0, "prep: a0 > 0");
-    assert_eq(mldsa_use_hint(a_pos_lo, 1), (_mldsa_dec_a1 + 1) & 15, "use_hint(+, 1) = a1+1");
+    assert_eq(mldsa_low_bits(a_pos_lo), 130944, "prep: a0 = gamma2/2 > 0");
+    assert_eq(mldsa_use_hint(a_pos_lo, 1), 6, "use_hint(+, 1) = a1+1");
 
-    # hint = 1 with a0 < 0 bumps a1 down.
+    # hint = 1 with a0 < 0 bumps a1 down: 5*alpha - gamma2/2 has a1 = 5, a0 = -gamma2/2.
     var a_neg_lo = 5 * alpha - MLDSA65_GAMMA2 / 2;
-    mldsa_decompose(a_neg_lo);
-    assert(_mldsa_dec_a0 < 0, "prep: a0 < 0");
-    assert_eq(mldsa_use_hint(a_neg_lo, 1), (_mldsa_dec_a1 - 1) & 15, "use_hint(-, 1) = a1-1");
+    assert_eq(mldsa_low_bits(a_neg_lo), 0 - 130944, "prep: a0 = -gamma2/2 < 0");
+    assert_eq(mldsa_use_hint(a_neg_lo, 1), 4, "use_hint(-, 1) = a1-1");
+    # Both ends wrap modulo 16; a0 = 0 counts as "not positive".
+    assert_eq(mldsa_use_hint(15 * alpha + 1, 1), 0, "use_hint(a1 = 15, +, 1) = 0");
+    assert_eq(mldsa_use_hint(0, 1), 15, "use_hint(0, 1) = 15");
 
     # ============================================================
     # Per-poly wrappers: zero in, zero out
@@ -252,6 +240,21 @@ fn main() {
     }
     assert_eq(p_bad, 0, "poly_power2round(0) = (0, 0)");
 
+    # The high part may be written over the input (keygen and sign do that).
+    k = 0;
+    while (k < 256) {
+        store64(pa + k * 8, (k * 32867 + 4097) % MLDSA_Q);
+        k = k + 1;
+    }
+    mldsa_poly_power2round(phi, plo, pa);
+    memcpy(pa1, pa, 2048);
+    mldsa_poly_power2round(pa1, pa0, pa1);
+    assert_eq(memeq(pa1, phi, 2048) & memeq(pa0, plo, 2048), 1, "poly_power2round over its own input");
+    mldsa_poly_decompose(phi, plo, pa);
+    memcpy(pa1, pa, 2048);
+    mldsa_poly_decompose(pa1, pa0, pa1);
+    assert_eq(memeq(pa1, phi, 2048) & memeq(pa0, plo, 2048), 1, "poly_decompose over its own input");
+
     # make_hint on zero polys: hint count should be 0.
     var ha0 = alloc(256 * 8);
     var ha1 = alloc(256 * 8);
@@ -264,6 +267,11 @@ fn main() {
     }
     var hint_weight = mldsa_poly_make_hint(hh, ha0, ha1);
     assert_eq(hint_weight, 0, "poly_make_hint(0, 0) weight = 0");
+    store64(ha0, MLDSA65_GAMMA2 + 1);
+    store64(ha0 + 7 * 8, 0 - MLDSA65_GAMMA2 - 1);
+    store64(ha0 + 255 * 8, MLDSA65_GAMMA2 + 1);
+    assert_eq(mldsa_poly_make_hint(hh, ha0, ha1), 3, "poly_make_hint: three coefficients out of range, weight 3");
+    assert_eq(load64(hh) + load64(hh + 7 * 8) + load64(hh + 255 * 8), 3, "  ...and those three slots hold the hints");
 
     return assert_summary();
 }
