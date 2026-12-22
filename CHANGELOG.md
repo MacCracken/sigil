@@ -5,6 +5,92 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.14.11] - 2026-12-21
+
+Three open issues repaired, two of them libro's. Any two sigil bundles compile together again, ECDSA with SHA-512 is
+accepted, and the IMA status no longer reports a policy it cannot know about. The pin moves 6.7.24 -> 6.8.0. **Three answers
+change**: signatures and certificates made with ecdsa-with-SHA512 now verify, `policy_loaded` can be 0 where it was 1, and
+`ima_get_status` is an Err for a caller who may not read the measurement count.
+
+### Breaking
+
+- **`ima_get_status` answers Err when it cannot open the kernel's measurement count.** The kernel gives that file to root
+  only, so on a host running IMA every other user was told Ok with a count of 0. Now they get Err with the errno (13,
+  EACCES). A caller that is not root and needs only whether IMA runs, or its policy, asks `sigil_ima_available()` or
+  `sigil_ima_policy_loaded()`; one that needs the count runs as root. A host without IMA still answers Ok, inactive.
+  - The `sigil_ima_*` functions have no error to give, so `sigil_ima_measurement_count()` stays 0 where the count cannot be
+    read. `sigil_ima_snapshot()` used to turn any Err into "IMA is not active"; it now keeps what every user can see, that
+    IMA runs and what the policy file shows.
+
+### Fixed
+
+- **Two sigil bundles in one program did not compile** (libro's issue
+  [2026-12-21](docs/development/issues/archive/2026-12-21-libro-two-bundles-no-longer-compile-together.md)). A bundle
+  carries its modules' text, so two bundles that share one declare its names twice, and cyrius refuses a second `const`.
+  libro met it at 3.14.9, on `_SIGIL_LOG_MAX` (`sigil-mldsa` + `sigil-tpm`). It began at 3.14.1, which made module limits
+  `const`: 34 of 91 pairs of bundles failed there, 43 of 105 at 3.14.3 and 55 at 3.14.9. All 105 build and run now. The
+  172 constants in the 20 modules that more than one bundle carries are enum members, which cyrius accepts twice when the
+  value is the same. Names, values and the ban on assigning to one are as before
+  ([architecture note 007](docs/architecture/007-constants-shared-by-bundles-are-enum-members.md)).
+  - An include guard, the issue's suggestion, does not scale: a program has 16 preprocessor flags in all, and guarding
+    `src/log.cyr` alone leaves 43 pairs broken.
+  - Two things a `const` did are lost. A consumer's own `var` with the name of one of these constants and another value
+    was an error and is now a warning. And each member gets one startup store into a slot nothing reads: `programs/smoke.cyr`
+    without dead-code elimination grows from 836,664 to 840,760 bytes. No function's code changed with the conversion.
+  - `dist/sigil.cyr` beside a second copy of the full library, such as the `lib/sigil.cyr` cyrius ships, still does not
+    compile, and duplicate functions still warn.
+- **`ima_get_status`'s `policy_loaded` was backwards on Debian and Ubuntu kernels, and always 1 on others** (issue
+  [2026-09-23](docs/development/issues/archive/2026-09-23-ima-policy-loaded-needs-ima-host.md), L23 of the 3.13.0 list). It
+  was "the kernel's policy file exists". A kernel with neither `CONFIG_IMA_WRITE_POLICY` nor `CONFIG_IMA_READ_POLICY`
+  removes that file once a custom policy is loaded, so the answer was 1 before a load and 0 after it. It is now 1 only when
+  the kernel shows a load: the file is gone, or its owner can no longer write it (only `READ_POLICY`; openSUSE). Otherwise
+  it is 0, **which means "not known to be loaded", not "none"**: with `WRITE_POLICY` (Fedora) a load leaves no trace.
+  `sigil_ima_policy_loaded()` and the JSON follow. On a host running IMA without a custom policy, 3.14.10 answers 1 and
+  this release 0. The answer after a load follows the kernel's source; no policy was loaded on a running kernel to see it.
+
+### Added
+
+- **ECDSA with SHA-512** (1.2.840.10045.4.3.4, RFC 5758 §3.2) on P-256 and P-384 keys (libro's issue
+  [2026-12-21](docs/development/issues/archive/2026-12-21-libro-cms-refuses-ecdsa-with-sha512.md)). `cms_parse` and
+  `cms_verify` take it, and so does every certificate chain `x509_verify_chain` walks: `X509_SIG_ECDSA_SHA512` (10). Both
+  curves use the digest's leftmost bits, as FIPS 186-4 §6.4 says. FreeTSA signs its timestamp tokens this way, and a real
+  one now verifies to FreeTSA's root and to no other. Code that switches on `x509_cert_sig_algo` has a tenth value to
+  handle.
+- **`scripts/check-bundle-pairs.sh`** builds and runs every pair of `dist/*.cyr`, in CI's lint job and in
+  `scripts/check.sh`. It reports 50 of 105 on 3.14.10's bundles, and 99 of 105 with one enum member put back to `const`.
+
+### Changed
+
+- The pin is cyrius 6.8.0 and `lib/` is re-vendored from it. `cyrius.lock` has 42 rows: `lib/fatal.cyr` is new, and
+  alloc, atomic, freelist, hashmap, io, result, str, syscalls_windows, tagged and vec changed. sakshi stays 2.7.1.
+- Speed, 3.14.10 on 6.7.24 against this release on 6.8.0, each pair on one core of the same host, best of two or three:
+  every row of the main suite above 100 ns is within 3%, and what moves by more than 1% moves with 3.14.10's source too, so
+  it is the compiler (`ed25519_verify` 713 -> 722 us, `hkdf_extract` 0.642 -> 0.625 us). P-256 verify (1.05 ms), P-384
+  verify (4.13 ms) and RSA-2048 sign and verify are level within 1%. `rsa2048_verify_schoolbook`, a reference no code path
+  uses, went 6.75 -> 7.54 ms; with either change alone it is faster than before (6.2 ms), so it is where the code lands.
+
+### Consumers
+
+- **libro** can pin `[deps.sigil]` and `[deps.sigil_tpm]` to this tag together, which gives its TPM build 3.14.1's repairs,
+  and FreeTSA's tokens stop answering `TSA_UNSUPPORTED`. **kybernet** (`mldsa` + `tpm` + `argon2`) can leave 3.13.15.
+
+### Verification
+
+- 155 `.tcyr` files, 7449 assertions, 0 failed; 9 fuzz harnesses, 77 rows; on x86_64 Linux. `cms`,
+  `cms_real_tokens`, `x509_offdiag`, `ima_status` and `poison_arena_header` were also run on aarch64 hardware and
+  under wine.
+- Red first: on 3.14.10's source `cms` and `cms_real_tokens` fail and `x509_offdiag` does not compile. 16 of 16 mutations
+  of the SHA-512 and IMA lines are caught.
+- On a host running IMA (Ubuntu 7.0.0-1024-raspi, aarch64), `ima_get_status` answers Err(13) to a user and Ok with the real
+  count, 1, to root; `sigil_ima_available()` is 1 for both.
+- Beside 3.14.10's bundles, or cyrius 6.8.0's own `lib/sigil.cyr`, in either order, the new bundles compile in 476 of 480
+  combinations; the other four are the full library twice.
+- Constant time: the census matches its reviewed counts on x86_64 (97 functions) and aarch64 (99), and
+  `scripts/ct-rsa-trace.sh` finds RSA signing's instruction stream identical across keys, PKCS#1 v1.5 and PSS.
+- `scripts/cass-rooted-paths.sh` is green on Windows, unplanted 22 / 0 and planted 26 / 0; with
+  `ima_get_status`'s Windows guard removed the planted run fails. All 169 tests, fuzz harnesses and
+  benchmarks build for agnos.
+
 ## [3.14.10] - 2026-12-20
 
 One fix, found by cyrius 6.8.0's float-register lane: on Windows, sigil's asm blocks handed their caller back changed

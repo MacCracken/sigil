@@ -56,6 +56,16 @@ else
 fi
 echo ""
 
+# ── 0c. Bundle pairs ──
+# Any two of dist/'s bundles compile and run in one program (3.14.11).
+echo "── Bundle pairs ──"
+if sh "$ROOT/scripts/check-bundle-pairs.sh"; then
+    check "bundle-pairs" 0
+else
+    check "bundle-pairs" 1
+fi
+echo ""
+
 # ── 1. Test Suite ──
 echo "── Test Suite ──"
 for tfile in "$ROOT"/tests/tcyr/*.tcyr; do

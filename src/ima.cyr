@@ -5,21 +5,25 @@
 # Sigil-facing surface:
 #   - `sigil_ima_available()`          — IMA active on this host?
 #   - `sigil_ima_measurement_count()`  — number of kernel measurements (the kernel's own
-#                                        runtime_measurements_count since 3.14.1)
-#   - `sigil_ima_policy_loaded()`      — is an IMA policy installed?
+#                                        runtime_measurements_count since 3.14.1); 0 also
+#                                        when this user may not read it (it is root's)
+#   - `sigil_ima_policy_loaded()`      — does the kernel show that a custom policy was
+#                                        loaded? 0 is "not known to be" (3.14.11)
 #   - `sigil_ima_snapshot()`           — aggregate (active, count, policy) struct
 #
 # All calls are safe on hosts without IMA — they return 0 counts and
 # active=0 rather than failing. This mirrors the TPM module's
-# runtime-detection posture.
+# runtime-detection posture. None of them can say "the count could not be
+# read": a caller that must tell that from 0 asks ima_get_status(), which
+# answers Err (3.14.11).
 
 # ================================================================
 # ImaSnapshot (24 bytes) — sigil-side summary of agnosys ima_status
 # ================================================================
 # Layout:
 #   +0   active           (i64, 0 or 1)
-#   +8   measurement_cnt  (i64)
-#   +16  policy_loaded    (i64, 0 or 1)
+#   +8   measurement_cnt  (i64; 0 also when it could not be read)
+#   +16  policy_loaded    (i64, 0 or 1; 0 is "not known to be loaded")
 
 # New ImaSnapshot (24 B, `fl_alloc` — caller releases with fl_free) holding the active flag,
 # the measurement count and the policy-loaded flag.
@@ -35,9 +39,9 @@ fn sigil_ima_snapshot_new(active, count, policy): i64 {
 
 # IMA-active flag (0 / 1) of snapshot `s`.
 fn sigil_ima_active(s): i64 { return load64(s); }
-# Kernel measurement count of snapshot `s`.
+# Kernel measurement count of snapshot `s`; 0 also when it could not be read.
 fn sigil_ima_count(s): i64 { return load64(s + 8); }
-# Policy-loaded flag (0 / 1) of snapshot `s`.
+# Policy-loaded flag of snapshot `s`: 1 if the kernel shows a custom policy was loaded, else 0.
 fn sigil_ima_policy(s): i64 { return load64(s + 16); }
 
 # ================================================================
@@ -46,15 +50,18 @@ fn sigil_ima_policy(s): i64 { return load64(s + 16); }
 # Delegates to agnosys `ima_get_status()`, unwraps the Result, and
 # returns a sigil-native snapshot. On a host without IMA mounted at
 # /sys/kernel/security/ima, agnosys returns Ok(inactive); we pass
-# that through.
+# that through. Its Err means that the count could not be read, which
+# is every caller but root: that IMA runs, and what its policy file
+# shows, are still known, so the snapshot says those (3.14.11).
 # ================================================================
 
 # Snapshot kernel IMA state via ima_get_status() into a new ImaSnapshot (`fl_alloc`, caller
-# fl_frees). An Err from ima_get_status yields an all-zero snapshot rather than a failure.
+# fl_frees). Where ima_get_status answers Err, the count is 0 and the other two fields are true.
 fn sigil_ima_snapshot(): i64 {
     var res_tag, res = ima_get_status();
     if (is_err_result(res_tag) == 1) {
-        return sigil_ima_snapshot_new(0, 0, 0);
+        if (_ima_running() == 0) { return sigil_ima_snapshot_new(0, 0, 0); }
+        return sigil_ima_snapshot_new(1, 0, _ima_policy_shown("/sys/kernel/security/ima/policy"));
     }
     var ag = result_unwrap(res_tag, res);
     return sigil_ima_snapshot_new(
@@ -76,7 +83,8 @@ fn sigil_ima_available(): i64 {
     return v;
 }
 
-# Number of kernel IMA measurements; 0 when IMA is absent (takes a snapshot and frees it).
+# Number of kernel IMA measurements; 0 when IMA is absent or the count could not be read (it is
+# root's). Takes a snapshot and frees it.
 fn sigil_ima_measurement_count(): i64 {
     var s = sigil_ima_snapshot();
     if (s == 0) { return 0; }
@@ -85,7 +93,8 @@ fn sigil_ima_measurement_count(): i64 {
     return v;
 }
 
-# Policy-loaded flag (0 / 1); 0 when IMA is absent (takes a snapshot and frees it).
+# 1 if the kernel shows that a custom IMA policy was loaded, else 0: none was, IMA is absent, or
+# the kernel (CONFIG_IMA_WRITE_POLICY) does not show it. Takes a snapshot and frees it.
 fn sigil_ima_policy_loaded(): i64 {
     var s = sigil_ima_snapshot();
     if (s == 0) { return 0; }

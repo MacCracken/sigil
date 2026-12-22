@@ -25,8 +25,8 @@
 #     verify"; timestamp tokens (RFC 3161 §2.4.2) and Authenticode both require exactly one.
 #   - digests SHA-256 / SHA-384 / SHA-512; signatures RSA PKCS#1 v1.5 (rsaEncryption or the
 #     combined OIDs), RSASSA-PSS with SHA-256 / SHA-384, ECDSA P-256 / P-384 with SHA-256 /
-#     SHA-384, Ed25519 with SHA-512 (RFC 8419). The signature's hash must be digestAlgorithm's.
-#     SHA-1 is never accepted.
+#     SHA-384 / SHA-512 (the last since 3.14.11), Ed25519 with SHA-512 (RFC 8419). The
+#     signature's hash must be digestAlgorithm's. SHA-1 is never accepted.
 #   - the signer named by issuerAndSerialNumber (v1) or subjectKeyIdentifier (v3).
 #
 # What a verify checks beyond the signature:
@@ -49,32 +49,40 @@ include "src/log.cyr"
 # ================================================================
 # Limits and codes
 # ================================================================
-const CMS_SIZE = 256;                    # bytes of a parsed message (cms_alloc)
-const CMS_MAX_SIGNED_ATTRS = 8192;       # bytes of signedAttrs, tag and length included
-const CMS_MAX_ATTRS = 64;                # attributes in it
-const CMS_MAX_CERTS = 16;                # certificates read from the message, and from the caller
-const CMS_MAX_PATH = 6;                  # intermediates in one path
-const _CMS_MAX_STEPS = 1024;             # candidate certificates looked at by one path search
-const _CMS_MAX_TRIES = 8;                # complete paths verified by one path search
+enum CmsLimits {
+    CMS_SIZE = 256;                    # bytes of a parsed message (cms_alloc)
+    CMS_MAX_SIGNED_ATTRS = 8192;       # bytes of signedAttrs, tag and length included
+    CMS_MAX_ATTRS = 64;                # attributes in it
+    CMS_MAX_CERTS = 16;                # certificates read from the message, and from the caller
+    CMS_MAX_PATH = 6;                  # intermediates in one path
+    _CMS_MAX_STEPS = 1024;             # candidate certificates looked at by one path search
+    _CMS_MAX_TRIES = 8;                # complete paths verified by one path search
+}
 
 # What the signer must be for (cms_verify's `purpose`).
-const CMS_PURPOSE_ANY = 0;               # no extendedKeyUsage requirement
-const CMS_PURPOSE_TIMESTAMPING = 1;      # an RFC 3161 timestamp token, see cms_verify
+enum CmsPurpose {
+    CMS_PURPOSE_ANY = 0;               # no extendedKeyUsage requirement
+    CMS_PURPOSE_TIMESTAMPING = 1;      # an RFC 3161 timestamp token, see cms_verify
+}
 
 # cms_ess_kind's answers.
-const CMS_ESS_NONE = 0;
-const CMS_ESS_V1_UNCHECKED = 1;          # SigningCertificate only: a SHA-1 hash, not compared
-const CMS_ESS_V2 = 2;                    # SigningCertificateV2: compared by every verify
+enum CmsEssKind {
+    CMS_ESS_NONE = 0;
+    CMS_ESS_V1_UNCHECKED = 1;          # SigningCertificate only: a SHA-1 hash, not compared
+    CMS_ESS_V2 = 2;                    # SigningCertificateV2: compared by every verify
+}
 
 # Why a verify said no, through `out_reason` (CMS_VOK when it said yes).
-const CMS_VOK = 0;
-const CMS_VERR_INPUT = 1;                # not a parsed message, or content given / missing wrongly
-const CMS_VERR_SIGNER_CERT = 2;          # no certificate matches the SignerInfo, or it is unusable
-const CMS_VERR_CONTENT = 3;              # the content is not what was signed
-const CMS_VERR_ATTRS = 4;                # the signed attributes do not match the signer or message
-const CMS_VERR_SIGNATURE = 5;            # the signature does not verify
-const CMS_VERR_PURPOSE = 6;              # the certificate or message is not for `purpose`
-const CMS_VERR_TRUST = 7;                # no valid path to the root
+enum CmsReason {
+    CMS_VOK = 0;
+    CMS_VERR_INPUT = 1;                # not a parsed message, or content given / missing wrongly
+    CMS_VERR_SIGNER_CERT = 2;          # no certificate matches the SignerInfo, or it is unusable
+    CMS_VERR_CONTENT = 3;              # the content is not what was signed
+    CMS_VERR_ATTRS = 4;                # the signed attributes do not match the signer or message
+    CMS_VERR_SIGNATURE = 5;            # the signature does not verify
+    CMS_VERR_PURPOSE = 6;              # the certificate or message is not for `purpose`
+    CMS_VERR_TRUST = 7;                # no valid path to the root
+}
 
 # Internal: the text of CMS_VERR_* reason `e`, for the log (3.14.9).
 fn _cms_verr_str(e): i64 {
@@ -240,6 +248,7 @@ fn _cms_sig_alg(der, end, pos, dig, out_next): i64 {
     if (algo == X509_SIG_RSA_SHA512) { want = 64; }
     if (algo == X509_SIG_ECDSA_SHA256) { want = 32; }
     if (algo == X509_SIG_ECDSA_SHA384) { want = 48; }
+    if (algo == X509_SIG_ECDSA_SHA512) { want = 64; }
     if (algo == X509_SIG_RSA_PSS_SHA256) { want = 32; }
     if (algo == X509_SIG_RSA_PSS_SHA384) { want = 48; }
     if (algo == X509_SIG_ED25519) { want = 64; }
@@ -731,6 +740,7 @@ fn _cms_signer_ok(m, content, clen, c, why): i64 {
     var is_ec = 0;
     if (algo == X509_SIG_ECDSA_SHA256) { is_ec = 1; }
     if (algo == X509_SIG_ECDSA_SHA384) { is_ec = 1; }
+    if (algo == X509_SIG_ECDSA_SHA512) { is_ec = 1; }
     if (is_ec == 1) {
         # Ecdsa-Sig-Value ::= SEQUENCE { r, s } to raw r || s at the key's width.
         var w = 0;
@@ -907,7 +917,7 @@ fn _cms_add_cert(der, len, certs, n, arena): i64 {
 
 # Arena bytes for CMS_MAX_CERTS certificates from the message, as many from the caller, and the
 # root: a 304-byte struct and at most 640 bytes of key and signature blocks each, 31,152 bytes.
-const _CMS_ARENA_BYTES = 32768;
+enum CmsArenaSize { _CMS_ARENA_BYTES = 32768; }
 
 # Verifies the parsed message `m`: the signer's key signed it, the signer's certificate chains to
 # the trusted root root_der[0 .. root_len), every certificate on the path is valid at `now_unix`

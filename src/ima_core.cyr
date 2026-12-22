@@ -346,6 +346,8 @@ fn ima_rule_to_policy_line(rule): i64 {
 
 # ================================================================
 # ImaStatus struct — 3 fields * 8 = 24 bytes.
+# policy_loaded: 1 only when the kernel shows that a custom policy was loaded, else 0, which is
+# "not known to be loaded", not "none" (see _ima_policy_shown; 3.14.11).
 # ================================================================
 
 #derive(accessors)
@@ -472,41 +474,58 @@ fn _ima_read_count_fd(fd): i64 {
     return _ima_parse_count(&cb, total);
 }
 
-# Probe the running IMA subsystem and return its status. Returns Result; Err if the
-# measurement count cannot be read. Inactive on Windows without reading anything:
-# "/sys/kernel/security/ima" is drive-relative there (agnosys_rooted_paths_untrusted).
+# Internal: the number in `path`, the kernel's securityfs runtime_measurements_count, as Ok, or Err
+# if the file cannot be opened (with the errno: it is root's, so EACCES for anyone else), read or
+# parsed. 3.14.11: a file that could not be opened was Ok(0), a count the kernel never gave.
+fn _ima_count_file(path): i64 {
+    var fd = file_open(path, O_RDONLY, 0);
+    if (fd < 0) { return sigil_err_io(0 - fd, "Failed to open IMA measurement count"); }
+    var n = _ima_read_count_fd(fd);
+    file_close(fd);
+    # 3.13.1: a read error used to end the count early and report a too-low
+    # measurement_count as Ok.
+    if (n < 0) { return sigil_err_io(0, "Failed to read IMA measurement count"); }
+    return Ok(n);
+}
+
+# Internal: 1 if IMA is running, which its securityfs directory shows to every user, else 0. 0 on
+# Windows without looking: "/sys/kernel/security/ima" is drive-relative there
+# (agnosys_rooted_paths_untrusted).
+fn _ima_running(): i64 {
+    if (agnosys_rooted_paths_untrusted() == 1) { return 0; }
+    if (sys_access("/sys/kernel/security/ima", 0) < 0) { return 0; }
+    return 1;
+}
+
+# Internal: 1 if `path`, the kernel's securityfs ima/policy file, shows that a custom policy has
+# been loaded, else 0. The caller has found the ima directory. The kernel says it in two ways
+# (security/integrity/ima/ima_fs.c, ima_release_policy): built with neither
+# CONFIG_IMA_WRITE_POLICY nor CONFIG_IMA_READ_POLICY it removes the file, and with only
+# READ_POLICY it takes the owner's write bit away. With WRITE_POLICY (Fedora) a load leaves no
+# trace, so a writable file is 0: not known, never a claim that there is none. Through 3.14.10
+# this was "the file exists", which is backwards on the first kind (Debian, Ubuntu): 1 before a
+# load and 0 after it (issue 2026-09-23-ima-policy-loaded-needs-ima-host).
+fn _ima_policy_shown(path): i64 {
+    var st[STAT_BUFSZ];
+    var rc = xstat(path, &st);
+    if (rc == 0 - ENOENT) { return 1; }
+    if (rc != 0) { return 0; }
+    if ((load32(&st + STAT_MODE) & 128) == 0) { return 1; }      # S_IWUSR
+    return 0;
+}
+
+# Probe the running IMA subsystem and return its status. Returns Result: Ok(inactive) where IMA
+# does not run (always on Windows, where nothing is read), and Err if IMA runs but its measurement
+# count cannot be opened or read. The kernel lets only root open it, so since 3.14.11 another user
+# gets Err(EACCES) here, where it used to be Ok with a count of 0.
 # measurement_count is the kernel's own runtime_measurements_count since 3.14.1 (audit
 # OSI-5): it was the ascii log's line count, and the kernel prints filenames unescaped, so a
 # file named with a newline added a "measurement" per newline.
 fn ima_get_status(): i64 {
-    if (agnosys_rooted_paths_untrusted() == 1) { return _ima_status_ok(0, 0, 0); }
-    var ima_dir = "/sys/kernel/security/ima";
-    var acc = sys_access(ima_dir, 0);
-
-    if (acc < 0) {
-        # IMA not active
-        return _ima_status_ok(0, 0, 0);
-    }
-
-    # The kernel's own record count (the number of entries in the measurement list).
-    var mpath = "/sys/kernel/security/ima/runtime_measurements_count";
-    var mcount = 0;
-    var mfd = file_open(mpath, O_RDONLY, 0);
-    if (mfd >= 0) {
-        mcount = _ima_read_count_fd(mfd);
-        file_close(mfd);
-        # 3.13.1: a read error used to end the count early and report a too-low
-        # measurement_count as Ok.
-        if (mcount < 0) { return sigil_err_io(0, "Failed to read IMA measurement count"); }
-    }
-
-    # Check if policy file exists
-    var ppath = "/sys/kernel/security/ima/policy";
-    var policy_loaded = 0;
-    var pacc = sys_access(ppath, 0);
-    if (pacc == 0) { policy_loaded = 1; }
-
-    return _ima_status_ok(1, mcount, policy_loaded);
+    if (_ima_running() == 0) { return _ima_status_ok(0, 0, 0); }
+    var ct, c = _ima_count_file("/sys/kernel/security/ima/runtime_measurements_count");
+    if (is_err_result(ct) == 1) { return Err(c); }
+    return _ima_status_ok(1, c, _ima_policy_shown("/sys/kernel/security/ima/policy"));
 }
 
 # ================================================================

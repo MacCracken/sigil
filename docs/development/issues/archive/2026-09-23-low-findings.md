@@ -51,4 +51,4 @@ Line numbers are approximate; re-locate by content.
   TCB components per byte, unsigned), L26 (Windows reparse-point semantics; LUKS has no
   Windows path).
 - **Not a defect:** L28 — `agnosys_write_all` stays; the stdlib's `_io_write_full` is private.
-- **Still open:** L23 → `docs/development/issues/2026-09-23-ima-policy-loaded-needs-ima-host.md`.
+- **L23** was the last open; resolved in 3.14.11 → `docs/development/issues/archive/2026-09-23-ima-policy-loaded-needs-ima-host.md`.

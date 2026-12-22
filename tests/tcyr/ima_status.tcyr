@@ -1,0 +1,137 @@
+# ima_status.tcyr — ima_get_status claims only what the kernel shows (3.14.11).
+#
+# THE COUNT. The kernel's runtime_measurements_count is root's (0440). Through 3.14.10 a caller who
+# could not open it was told Ok, with a count of 0; now it is an Err with the errno. The sigil_ima_*
+# wrappers have no error to give: they still say that IMA is active, with a count of 0.
+#
+# POLICY_LOADED. Through 3.14.10 it was "securityfs ima/policy exists", which reads backwards on a kernel built
+# with neither CONFIG_IMA_WRITE_POLICY nor CONFIG_IMA_READ_POLICY (Debian, Ubuntu): the file is
+# there until a custom policy is loaded, and the kernel removes it then. What a load leaves behind
+# (security/integrity/ima/ima_fs.c, ima_release_policy and POLICY_FILE_FLAGS):
+#
+#   kernel config            before a load     after one
+#   neither option           -w-------         the file is gone
+#   READ_POLICY only         rw-------         r--------
+#   WRITE_POLICY only        -w-------         -w------- (nothing shows)
+#   both                     rw-------         rw------- (nothing shows)
+#
+# So the file gone or not writable is a load, and a writable file is "not known": 0. The rows make
+# each of those files in the scratch directory; they need no IMA and no root.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fs.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/tagged.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/sys.cyr"
+
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/sys_util.cyr"
+include "src/ima_core.cyr"
+include "src/sha256.cyr"
+include "src/ima.cyr"
+include "tests/scratch.cyr"
+
+# What policy_loaded would be if the kernel's policy file were a file of permission bits `mode`.
+fn with_mode(name, mode): i64 {
+    var p = scratch_path(name);
+    var fd = file_open(p, O_WRONLY | O_CREAT, mode);
+    if (fd < 0) { return 0 - 99; }
+    file_close(fd);
+    return _ima_policy_shown(p);
+}
+
+# The errno of the Err that `_ima_count_file` answers for `path`, or -1 if it answers Ok.
+fn count_errno(path): i64 {
+    var t, v = _ima_count_file(path);
+    if (is_err_result(t) == 0) { return 0 - 1; }
+    return syserr_errno(v);
+}
+
+# The Ok count of a file holding `text`, or -1 for an Err.
+fn count_of(text): i64 {
+    var p = scratch_path("count");
+    xunlink(p);
+    file_write_all(p, text, strlen(text));
+    var t, v = _ima_count_file(p);
+    if (is_err_result(t) == 1) { return 0 - 1; }
+    return v;
+}
+
+fn main(): i64 {
+    alloc_init();
+    scratch_init("ima_status");
+
+    test_group("the measurement count");
+    assert_eq(count_of("42\n"), 42, "a count the kernel printed");
+    assert_eq(count_of("0\n"), 0, "a count of 0 is a count");
+    assert_eq(count_of("4x\n"), 0 - 1, "not a number: Err");
+    assert_eq(count_of(""), 0 - 1, "an empty file: Err, not 0");
+    assert_eq(count_errno(scratch_path("none")), ENOENT, "no file: Err(ENOENT), not a count of 0");
+    if (agnosys_rooted_paths_untrusted() == 0) {
+        var shut = scratch_path("shut");
+        file_close(file_open(shut, O_WRONLY | O_CREAT, 0));
+        if (sys_access(shut, 4) < 0) {      # R_OK
+            assert_eq(count_errno(shut), 13, "a file this user may not read: Err(EACCES), not a count of 0");
+        } else {
+            assert_skip("the EACCES row: this user reads every file (root)");
+        }
+    }
+
+    if (agnosys_rooted_paths_untrusted() == 0) {
+        test_group("the policy file, as each kernel config leaves it");
+        assert_eq(with_mode("w", 128), 0, "-w-------: no policy yet, or a kernel that does not show one");
+        assert_eq(with_mode("rw", 384), 0, "rw-------: the same, with CONFIG_IMA_READ_POLICY");
+        assert_eq(with_mode("r", 256), 1, "r--------: a policy was loaded (CONFIG_IMA_READ_POLICY)");
+        assert_eq(_ima_policy_shown(scratch_path("gone")), 1, "no such file: a policy was loaded (neither option)");
+
+        test_group("a file that cannot be looked at proves nothing");
+        # A path through a regular file is ENOTDIR, not ENOENT.
+        assert_eq(_ima_policy_shown(scratch_path("w/policy")), 0, "ENOTDIR");
+    }
+
+    test_group("this host");
+    var dir = sys_access("/sys/kernel/security/ima", 0);
+    var t, st = ima_get_status();
+    if (agnosys_rooted_paths_untrusted() == 1 || dir < 0) {
+        assert_eq(is_err_result(t), 0, "no IMA: an answer, not an Err");
+        assert_eq(ima_status_active(st), 0, "no IMA: not active");
+        assert_eq(ima_status_policy_loaded(st), 0, "no IMA: no policy");
+        assert_eq(sigil_ima_available(), 0, "no IMA: sigil_ima_available is 0");
+    } else {
+        var shown = _ima_policy_shown("/sys/kernel/security/ima/policy");
+        var ce = count_errno("/sys/kernel/security/ima/runtime_measurements_count");
+        if (ce == 0 - 1) {
+            assert_eq(is_err_result(t), 0, "IMA, and a count this user may read: Ok");
+            assert_eq(ima_status_active(st), 1, "active");
+            assert(ima_status_measurement_count(st) > 0, "the kernel always measures the boot aggregate");
+            assert_eq(ima_status_policy_loaded(st), shown, "policy_loaded is what the kernel's file shows");
+        } else {
+            assert_eq(is_err_result(t), 1, "IMA, but a count this user may not read: Err");
+            if (is_err_result(t) == 1) { assert_eq(syserr_errno(st), ce, "with the open's errno"); }
+            assert_eq(sigil_ima_measurement_count(), 0, "the wrapper has no Err to give: 0");
+        }
+        assert_eq(sigil_ima_available(), 1, "IMA is running, whoever asks");
+        assert_eq(sigil_ima_policy_loaded(), shown, "and the wrapper shows the same policy");
+    }
+
+    scratch_cleanup();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

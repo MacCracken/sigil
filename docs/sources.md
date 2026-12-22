@@ -381,17 +381,20 @@ their specs inline; this file is the cross-module overview.
 - **ITU-T X.690** — ASN.1 BER / DER encoding rules (2021-02).
   - https://www.itu.int/rec/T-REC-X.690
 - **RFC 5758** — Additional Algorithms and Identifiers for DSA
-  and ECDSA (2010-01). Defines ecdsa-with-SHA256 OID.
+  and ECDSA (2010-01). §3.2 defines the ecdsa-with-SHA256, -SHA384
+  and -SHA512 OIDs (the last since 3.14.11).
   - https://www.rfc-editor.org/rfc/rfc5758.txt
 - **RFC 8410** — Algorithm Identifiers for Ed25519, Ed448, X25519,
   and X448 for Use in the Internet X.509 PKI (2018-08). The 32-byte
   raw Ed25519 SPKI (`X509_CURVE_ED25519`, 3.7.9); PureEd25519
   chain-link signatures verify the TBS bytes directly, no pre-hash.
   - https://www.rfc-editor.org/rfc/rfc8410.txt
-- Chain-link coverage (`_x509_verify_link`): ECDSA over all four
-  {P-256, P-384} × {SHA-256, SHA-384} combos — the hash comes from
+- Chain-link coverage (`_x509_verify_link`): ECDSA over all six
+  {P-256, P-384} × {SHA-256, SHA-384, SHA-512} combos — the hash comes from
   the child's signature-algorithm OID, the curve and verify primitive
-  from the issuer SPKI, *independently*, so off-diagonal links verify;
+  from the issuer SPKI, *independently*, so off-diagonal links verify
+  (a digest longer than the curve's order gives its leftmost bits,
+  FIPS 186-4 §6.4);
   RSA PKCS#1 v1.5 SHA-256 / SHA-384 against an RSA issuer (3.6.5 —
   real AMD ARK/ASK links are RSA-4096 + SHA-384); Ed25519 (3.7.9).
   Standalone RSA verify lives in `rsa.cyr` (3.6.2).

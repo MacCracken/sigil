@@ -67,6 +67,11 @@ deep-dives on individual invariants.
   variable-time and public-only, and how constant time is checked (the compiled-code census, not
   the test suite).
 
+- [`007-constants-shared-by-bundles-are-enum-members.md`](007-constants-shared-by-bundles-are-enum-members.md) —
+  **written (3.14.11).** cyrius refuses a second `const` of the same name, so a constant in a
+  module that ships in more than one bundle is an enum member, or the two bundles do not compile
+  together. `scripts/check-bundle-pairs.sh` builds every pair.
+
 *The remaining cross-cutting constraints from CLAUDE.md "Known Cyrius Compiler
 Quirks" become numbered notes the first time a reader hits one from grep
 instead of from CLAUDE.md. Candidates for next extraction — they take the next

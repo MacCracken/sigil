@@ -74,8 +74,9 @@ Nothing here is known to be broken; it has not been run where it matters.
       entropy probe (green under wine).
 - [ ] **A TPM** [TPM-1]: `SIGIL_TPM_HW_TEST=1 cyrius test tests/tcyr/tpm_hardening.tcyr`, as root or
       in the tss group (it uses PCR 16). Sealing was rewritten and has only met stand-in tools.
-- [ ] **A host with IMA enabled:** `ima_binary_log.tcyr` as root against a live log [OSI-5], and the open
-      [`policy_loaded` LOW](issues/2026-09-23-ima-policy-loaded-needs-ima-host.md).
+- [ ] **A host with IMA enabled:** `ima_binary_log.tcyr` as root against a live log [OSI-5]. `policy_loaded` was
+      repaired at 3.14.11 from the kernel's source; its answer after a custom policy has been loaded has not been
+      seen on a running kernel.
 - [ ] **UEFI Secure Boot under OVMF** [AUTH-1]: boot a sigil-signed image with AGNOS keys enrolled. The
       signature now passes the OpenSSL call EDK2 makes, on three real EFI images; the boot needs key-enrollment
       tooling (virt-fw-vars). Also cross-check with sbsign, osslsigncode and pesign.
@@ -137,8 +138,10 @@ Nothing here is known to be broken; it has not been run where it matters.
       the type-6 workaround (`_attest_tdx_parse`); its real-quote tests already pass.
 - [ ] **libro** verifies its RFC 3161 tokens with `cms_verify` (CMS_PURPOSE_TIMESTAMPING), and still has to match the
       token's TSTInfo to the stamped hash. It adds `sha384`, `bignum`, `ecdsa_p384`, `ec_ct`,
-      `ecdsa_p256`, `x509`, `rsa` and `cms` from `src/`, in that order, beside `dist/sigil-mldsa.cyr`; two
-      sigil bundles do not combine.
+      `ecdsa_p256`, `x509`, `rsa` and `cms` from `src/`, in that order, beside `dist/sigil-mldsa.cyr`. Since
+      3.14.11 `dist/sigil-cms.cyr` can stand beside it instead, and FreeTSA's tokens verify.
+- [ ] **libro** pins `[deps.sigil]` and `[deps.sigil_tpm]` to one tag, 3.14.11 or later, and so gets 3.14.1's TPM
+      repairs; **kybernet** (`mldsa` + `tpm` + `argon2`) can move off 3.13.15 the same way.
 - [ ] **kavach** adds the two real v5 quotes to its tests, and grades `TEE_TCB_SVN2` beside `TEE_TCB_SVN` for a TDX
       1.5 body (Intel's "TD relaunch advised").
 - [ ] **abaco** (`test_ccy_tls.tcyr`) and **bote** (`bote_jwt.tcyr`) stop reading sigil's private init flags.
@@ -183,8 +186,8 @@ Nothing here is known to be broken; it has not been run where it matters.
       extension, not only the five sigil reads; codeSigning as an EKU bit; **ECDSA P-521** (one root in a
       stock store needs it).
 - [ ] **CMS:** compare the older SigningCertificate attribute. Its hash is SHA-1; the stdlib has one, but using it
-      would add a stdlib requirement to the bundles. Also several signers, ECDSA with SHA-512, and
-      revocation, if a consumer needs them.
+      would add a stdlib requirement to the bundles. Also several signers and revocation, if a
+      consumer needs them.
 - [ ] **TEE:** evaluate Intel TCB Info and CRLs in sigil; accept a zero-padded configfs-tsm quote; SEV-SNP report v3+,
       VLEK and a minimum TCB; SGX CPUSVN / MISCSELECT accessors.
 - [ ] **Private keys:** refuse an empty scalar at parse (signing already does); check an embedded public key against the

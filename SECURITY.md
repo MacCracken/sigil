@@ -125,7 +125,7 @@ implementation follows the referenced standard:
   back-compat no-op; needs `lib/keccak.cyr`)
 - **X.509 parser + chain walker** — minimal subset (P-256 /
   P-384 / Ed25519 / RSA SPKIs; chain links dispatch to
-  ECDSA-SHA256/384, Ed25519, or `rsa_pkcs1v15_verify_sha256/384`
+  ECDSA-SHA256/384/512, Ed25519, or `rsa_pkcs1v15_verify_sha256/384`
   per the issuer key), `src/x509.cyr`
 - **PEM decoder** — RFC 4648 base64, `src/pem.cyr`
 - **Authenticode PE signing and verification** —
