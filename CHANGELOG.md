@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.0] - 2026-12-22
+
+X.509 is stricter about malformed certificates and wider for four kinds of good ones. A time of 0 no longer turns the date check
+off. **Breaking** in three places, each with its migration below. The pin stays cyrius 6.8.0. A cyrius program gets this when
+cyrius next folds sigil; the copy in 6.8.0 is 3.14.10.
+
+### Breaking
+
+- **A time of 0 is refused** [X509-TIME-1]. `x509_verify_chain`, `cms_verify`, the Authenticode verifiers and the SGX, TDX and
+  SEV-SNP ones skipped every validity date when `now_unix` was 0, which is also what a failed clock can read. They now refuse 0 and
+  every other time below 1, and with sigil's log on they say that no time was given. To skip the dates on purpose, pass the new
+  `X509_TIME_UNCHECKED`; no clock can return its value.
+
+  ```
+  x509_verify_chain(leaf, inters, n, root, 0)                      # before: dates not checked. Now: refused
+  x509_verify_chain(leaf, inters, n, root, X509_TIME_UNCHECKED)    # the same as 0 was
+  ```
+
+  ⚠ cyrius's TLS passes 0 for a program that called `tls_native_set_time_unchecked`, so that mode refuses every certificate once
+  cyrius folds this version, unless it changes in the same commit. An issue is filed there, with a one-line remedy. No consumer
+  looked at uses the mode, and none passes 0 itself.
+
+  Certificate pins follow the same rule: `certpin_verify_pin` and `sigil_cert_pin_status` took 0 for "do not check the expiry", and
+  now answer `CERTPIN_EXPIRED` for pins that have an expiry, at 0 and at any negative time. So `sigil_cert_pin_check` no longer
+  accepts an expired pin when the clock cannot be read. Pins without an expiry are not affected.
+- **RSASSA-PSS signatures must use a salt as long as the hash.** `rsa_pss_verify_sha256` and `rsa_pss_verify_sha384` accepted any
+  salt length. A certificate or CMS message states its length, sigil insists that it is the hash's, and now the signature must
+  really have it. TLS 1.3 (RFC 8446 §4.2.3) and the CA/B Baseline Requirements ask for this length, and sigil's own signers use it.
+  A caller with signatures of another salt length has to have them made again: with OpenSSL, `-sigopt rsa_pss_saltlen:digest`.
+- **Unused functions and constants are gone.** Nothing in sigil, cyrius or any consumer looked at used them:
+
+  | Removed | Use instead |
+  |---|---|
+  | `der_skip` | `der_walk` |
+  | `pcr_measurement_new`, `pcr_expected`, `pcr_actual`, `pcr_set_actual`, `attestation_result_new`, `attest_measurements` | `tpm_verify_measured_boot`, which never used them |
+  | `certpin_check_pin_expiry`, `certpin_entry_set_backups` | nothing |
+  | `dmverity_is_name_char`, `luks_is_name_char` | `agnosys_is_name_char`, which both only called |
+  | `sha512_ch`, `sha512_maj`, `sha512_bsig0`, `sha512_bsig1`, `sha512_ssig0`, `sha512_ssig1` | `sha512` and its streaming calls |
+  | `sigil_err_module_not_loaded` | nothing |
+  | `BN_MAX_LIMBS`, `TLS12_PRF_SEED_MAX`, `TDX_AK_SIZE`, `TDX_ECDSA_SIG_SIZE` | `TDX_AK_SIZE_P256` and `TDX_ECDSA_SIG_SIZE_P256` for the last two |
+
+  Eight private helpers went too, three of them into the tests.
+
+### Security
+
+Certificates and signatures that sigil accepted and now refuses. None of 10,663 real certificates is affected.
+
+- **Any extension given twice.** RFC 5280 §4.2 forbids it. sigil refused it only for the extensions it reads. A
+  certificate may hold at most 64 extensions with object identifiers of at most 64 bytes, which bounds the comparison. The most
+  seen in a real one are 12 extensions and 10 bytes.
+- **Bytes that nobody reads in an extension:** after its value, a second extension list, an empty list, or an extension whose
+  object identifier is empty.
+- **A public key with something extra in it.** The SubjectPublicKeyInfo must be exactly one algorithm with its right parameters and
+  one key, with nothing after either, and an RSA modulus and exponent must not be negative. Zero bytes in front of them are still
+  taken, as OpenSSL takes them. `rsa_pubkey_from_der` keeps its answers.
+- **Bytes after the version number**, which OpenSSL cannot read either.
+- **An RSASSA-PSS signature with a 1 above the encoded message.** With a modulus of 8k + 1 bits (2,049, say) one byte lies above it,
+  and sigil did not look at that byte (RFC 8017 §8.1.2, step 2c). Only the holder of the private key can make such a signature, so
+  this let no one forge one.
+
+### Added
+
+- **Certificates and CMS messages signed with RSASSA-PSS and SHA-512 verify**, and `rsa_pss_verify_sha512` with them. The Dutch
+  government's 2024 e-mail root is signed so.
+- **`x509_cert_eku_purposes`** says which purposes a certificate's extendedKeyUsage names, one bit each: `X509_EKU_SERVER_AUTH`,
+  `CLIENT_AUTH`, `CODE_SIGNING`, `EMAIL`, `TIME_STAMPING`, `ANY`, `OTHER` for any other, and `PRESENT`. `x509_cert_eku` keeps its
+  answers. The Authenticode verifier reads these bits in place of a parser of its own. One answer changes: a signer whose list
+  has more than 65 purposes, code signing among them, is accepted.
+
+### Changed
+
+- **Larger nameConstraints are checked, not refused** [X509-NC-1]. `X509_NC_CHECK_MAX` goes from 2^16 to 2^19 (names times weighted
+  subtrees). Three real chains needed more than 2^16; the heaviest known weighs 275,831.
+- **All constraint checks of one chain, or of one CMS message, now share a limit** of 2^20, `X509_NC_TOTAL_MAX`. Without it a small
+  hostile CMS message could make sigil repeat the largest check once for each path it tries. The check of a CA and the certificate
+  right below it was done twice and is done once. A commonName read as a host name counts by its length, so one of a megabyte
+  uses up the limit after eight checks.
+- **Under a permitted directoryName, a UTF8String and a PrintableString with the same bytes are equal**, as in Mozilla's verifier.
+  Everything else about names stays byte for byte, and a CA that excludes a directoryName still refuses every named certificate
+  below it; a test covers that now.
+
+### Tests
+
+- **`tests/certgen.cyr` builds and signs certificates, CMS messages and key files inside a test**, with fixed keys, so that a test
+  can make the malformed ones it needs. 21 of its results are pinned to the SHA-256 of what OpenSSL 4.1.1 writes for the same
+  input.
+- **`tests/teegen.cyr` does the same for attestation evidence**: SGX quotes (version 3), TDX quotes (4 and 5), SEV-SNP reports, and
+  Intel's and AMD's certificate chains. A test names a field to change it, before signing or after. Built with their fields, the
+  three real TDX quotes and the real AMD report in the tree come out byte for byte. The tests whose keys were lost (`sgx`, `tdx`,
+  `sev_snp`, their `verify_full` ones, `tdx_v5`, `x509_p384`, `tee_verify_concurrent`, `runtime_log`) and `fuzz_tee` build their
+  evidence now, and catch every planted fault their old versions caught. `scripts/{sgx,snp,tdx}-verify-full-fixture.out` are gone.
+- New: `certgen`, `teegen`, `x509_exact`, `rsa_pss_salt` (on signatures and certificates made by OpenSSL) and `cms_path_budget`.
+  `x509_nc_budget` is rebuilt on certgen.
+- The three tests that compare timings (`c25519_ct`, `ecdsa_sign_timing`, `ecdh`) no longer fail at random on a busy machine: 1 run
+  in 180 on one with 36 of them at once on 24 threads, where 41 of 144 failed before. A leak planted in the scalar multiplication
+  still fails them.
+- `gen_signedattrs_fixture.py` needs only OpenSSL now, and `tests/data/name_constraints/gen.sh` writes that directory's 50
+  certificates.
+
+### Checked
+
+[The audit](docs/audit/2026-12-22-3.16.0-audit.md) has the details.
+
+- **Review:** five reviewers who had not written the change, and a second one against each. What they found is repaired, but for the
+  signer with more than 65 purposes above, which stays. One was serious enough to name: 3.16.0's own changes had made
+  `x509_verify_chain` skip nameConstraints when it was given a negative number of intermediates.
+- **Certificates:** 11,296 real and test certificates and 4.6 million altered ones, against a separate model of the rules; every one of
+  32,777 links between them with 3.15.3 and with this version. The Dutch root is the only real link whose verdict changes.
+- **Consumers:** 20 repositories built with each give the same test results with 3.15.3 and with this version. Of cyrius's 108 test files
+  that use sigil, two fail on the time of 0 (67 rows).
+- **Other machines:** the whole suite ran on aarch64 Linux, arm64 and x86_64 macOS and Windows, without a failure.
+- **Speed**, against 3.15.3: parsing a real certificate takes 4.2 µs instead of 3.7, and one with 64 extensions 45 instead of 5.9; a real
+  chain of four verifies in the same 7.9 ms, and one with 256 subtrees and 120 names in 4.0 ms instead of 6.1. The 55 other
+  benchmarks are unchanged. All 120 numbers are in `benches/history.csv`.
+
 ## [3.15.3] - 2026-12-22
 
 Two kinds of certificate that real CAs issue and sigil refused now parse, and the closeout of 3.15.x. No certificate that 3.15.2

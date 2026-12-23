@@ -9,8 +9,9 @@
 # violation. Non-critical constraints are not merely non-conformant: the CA/B Baseline
 # Requirements long allowed them on technically constrained sub-CAs.
 #
-# Fixtures: tests/data/name_constraints/ (README.md there has the generator and OpenSSL's
-# verdict on each chain).
+# Fixtures: tests/data/name_constraints/ (gen.sh there makes them, README.md has
+# OpenSSL's verdict on each chain). The groups on a directoryName's string types and on excluded ones (3.16.0)
+# make their certificates with tests/certgen.cyr.
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
 include "lib/freelist.cyr"
@@ -29,18 +30,24 @@ include "src/crypto_scratch.cyr"
 include "src/mul64.cyr"
 include "src/types.cyr"
 include "src/error.cyr"
+include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
+include "src/hmac.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/bignum.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
 include "src/x509.cyr"
 include "src/rsa.cyr"
+include "tests/certgen.cyr"
 
 var NOW = 1800000000;   # 2027-01-15, inside every fixture's window
 
@@ -77,8 +84,175 @@ fn _chain(leaf, inter, root): i64 {
     return x509_verify_chain(leaf, &arr, 1, root, NOW);
 }
 
+var g_k = 0;        # the one key of the certificates made here
+var g_cn = 0;       # their CA's name
+
+fn _made(w, what): i64 {
+    var c = x509_cert_alloc();
+    if (x509_parse(cg_ptr(w), cg_len(w), c) != 1) { cg_die("does not parse:", what); }
+    return c;
+}
+# A trust anchor with a nameConstraints that permits, or excludes (`form` 1), the directory name `base`.
+fn _dir_ca(base, form): i64 {
+    var g = cg_new(0);
+    cg_dir(g, base);
+    var x = cg_exts_ca(0 - 1, g_k, g_k);
+    if (form == 1) { cg_ext_nc(x, CG_CRIT, 0, g); } else { cg_ext_nc(x, CG_CRIT, g, 0); }
+    return _made(cg_cert(1, g_cn, g_k, g_cn, g_k, x), "the CA");
+}
+# The verdict on a leaf named `subject` under `ca`, with the extensions `more` (a writer, or 0) besides
+# the usual ones.
+fn _dir_leaf(ca, subject, more): i64 {
+    var x = cg_exts_leaf(g_k, g_k);
+    if (more != 0) { cg_put(x, more); }
+    return x509_verify_chain(_made(cg_cert(2, g_cn, g_k, subject, g_k, x), "a leaf"), 0, 0, ca, NOW);
+}
+# C, O and CN with O's value of string type `tag`; `cn` 0 leaves the CN out.
+fn _org(tag, o, cn): i64 {
+    var n = cg_name_new();
+    cg_rdn(n, "C", CG_PRINTABLE, "US");
+    cg_rdn(n, "O", tag, o);
+    if (cn != 0) { cg_rdn(n, "CN", CG_UTF8, cn); }
+    return n;
+}
+# The same with O's value given in hex.
+fn _org_hex(tag, hex, cn): i64 {
+    var n = cg_name_new();
+    cg_rdn(n, "C", CG_PRINTABLE, "US");
+    cg_rdn_hex(n, "O", tag, hex);
+    if (cn != 0) { cg_rdn(n, "CN", CG_UTF8, cn); }
+    return n;
+}
+
+fn run_string_types(): i64 {
+    test_group("a permitted directoryName: UTF8String and PrintableString hold the same text (3.16.0)");
+    # RFC 5280 §7.1 compares the text. OpenSSL and Mozilla's pkix accept such a pair too; a CA that
+    # writes its constraint one way and its customers' subjects the other got every one refused.
+    var u = _dir_ca(_org(CG_UTF8, "Good Org", 0), 0);
+    var p = _dir_ca(_org(CG_PRINTABLE, "Good Org", 0), 0);
+    assert_eq(_dir_leaf(u, _org(CG_UTF8, "Good Org", "a"), 0), 1, "UTF8String under itself: verifies");
+    assert_eq(_dir_leaf(p, _org(CG_PRINTABLE, "Good Org", "a"), 0), 1, "PrintableString under itself: verifies");
+    assert_eq(_dir_leaf(u, _org(CG_PRINTABLE, "Good Org", "a"), 0), 1,
+      "PrintableString under UTF8String: verifies (3.15.3: 0)");
+    assert_eq(_dir_leaf(p, _org(CG_UTF8, "Good Org", "a"), 0), 1,
+      "UTF8String under PrintableString: verifies (3.15.3: 0)");
+    assert_eq(_dir_leaf(p, _org(CG_UTF8, "Good Org", 0), 0), 1, "the base itself: verifies");
+    var g = cg_new(0);
+    cg_dir(g, _org(CG_PRINTABLE, "Good Org", "b"));
+    var san = cg_new(0);
+    cg_ext_san(san, CG_PLAIN, g);
+    assert_eq(_dir_leaf(u, _org(CG_UTF8, "Good Org", "a"), san), 1, "a directoryName in the subjectAltName: verifies");
+    g = cg_new(0);
+    cg_dir(g, _org(CG_PRINTABLE, "Evil Org", "b"));
+    san = cg_new(0);
+    cg_ext_san(san, CG_PLAIN, g);
+    assert_eq(_dir_leaf(u, _org(CG_UTF8, "Good Org", "a"), san), 0, "  ...one outside: REFUSED");
+
+    test_group("  ...and nothing else is let through");
+    assert_eq(_dir_leaf(u, _org(CG_PRINTABLE, "Evil Org", "a"), 0), 0, "other text: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_PRINTABLE, "Good Org2", "a"), 0), 0, "longer text: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_PRINTABLE, "Good Or", "a"), 0), 0, "shorter text: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_PRINTABLE, "good org", "a"), 0), 0, "other case: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_PRINTABLE, "Good  Org", "a"), 0), 0, "two spaces for one: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_IA5, "Good Org", "a"), 0), 0, "an IA5String: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_T61, "Good Org", "a"), 0), 0, "a TeletexString: REFUSED");
+    assert_eq(_dir_leaf(u, _org(CG_BMP, "Good Org", "a"), 0), 0, "a BMPString: REFUSED");
+    var i5 = _dir_ca(_org(CG_IA5, "Good Org", 0), 0);
+    assert_eq(_dir_leaf(i5, _org(CG_IA5, "Good Org", "a"), 0), 1, "an IA5String under itself: verifies");
+    assert_eq(_dir_leaf(i5, _org(CG_UTF8, "Good Org", "a"), 0), 0, "  ...a UTF8String under it: REFUSED");
+    # The two tags are 0x0c and 0x13. Such a byte anywhere else is not one of them.
+    var c0 = _dir_ca(_org_hex(CG_UTF8, "476f0c64", 0), 0);
+    assert_eq(_dir_leaf(c0, _org_hex(CG_UTF8, "476f0c64", "a"), 0), 1,
+      "0x0c in the text, under itself: verifies");
+    assert_eq(_dir_leaf(c0, _org_hex(CG_PRINTABLE, "476f0c64", "a"), 0), 1,
+      "  ...with the other string type: verifies");
+    assert_eq(_dir_leaf(c0, _org_hex(CG_UTF8, "476f1364", "a"), 0), 0, "  ...0x13 there instead: REFUSED");
+    assert_eq(_dir_leaf(c0, _org_hex(CG_PRINTABLE, "476f1364", "a"), 0), 0, "  ...both: REFUSED");
+    var base = cg_name_new();
+    cg_rdn(base, "2.5.4.12", CG_UTF8, "x");
+    var other = cg_name_new();
+    cg_rdn(other, "2.5.4.19", CG_UTF8, "x");
+    var ot = _dir_ca(base, 0);
+    assert_eq(_dir_leaf(ot, base, 0), 1, "title (2.5.4.12) under title: verifies");
+    assert_eq(_dir_leaf(ot, other, 0), 0, "  ...physicalDeliveryOfficeName (2.5.4.19): REFUSED");
+    other = cg_name_new();
+    cg_rdn(other, "2.5.4.19", CG_PRINTABLE, "x");
+    assert_eq(_dir_leaf(ot, other, 0), 0, "  ...with the other string type as well: REFUSED");
+    var two = cg_name_new();                     # one RDN of two attributes
+    var m = cg_open(two, 0x31);
+    cg_attr(two, "O", CG_UTF8, "Good Org");
+    cg_attr(two, "OU", CG_UTF8, "Good Unit");
+    cg_close(two, m);
+    var two_p = cg_name_new();
+    m = cg_open(two_p, 0x31);
+    cg_attr(two_p, "O", CG_UTF8, "Good Org");
+    cg_attr(two_p, "OU", CG_PRINTABLE, "Good Unit");
+    cg_close(two_p, m);
+    var bare = cg_name_new();
+    cg_rdn(bare, "O", CG_UTF8, "Good Org");
+    var tw = _dir_ca(two, 0);
+    assert_eq(_dir_leaf(tw, two_p, 0), 1, "an RDN of two attributes, the second of the other type: verifies");
+    assert_eq(_dir_leaf(tw, bare, 0), 0, "  ...only one of them: REFUSED");
+
+    test_group("a self-issued intermediate is exempt (RFC 5280 §6.1.3(b)), nobody else");
+    # Its own name, a new key: how a CA rolls its key over. The CA permits only O=Good Org.
+    var k2 = cg_key(CG_P256, "name constraints, next key");
+    var roll = _made(cg_cert(3, g_cn, g_k, g_cn, k2, cg_exts_ca(0 - 1, k2, g_k)), "the CA's next key");
+    var next = _made(cg_cert(4, g_cn, k2, _org(CG_UTF8, "Good Org", "a"), g_k, cg_exts_leaf(g_k, k2)), "its leaf");
+    assert_eq(_chain(next, roll, u), 1, "the CA's own name on the next key: verifies");
+    var sub_n = cg_name("Another CA");
+    var sub = _made(cg_cert(3, g_cn, g_k, sub_n, k2, cg_exts_ca(0 - 1, k2, g_k)), "another CA");
+    next = _made(cg_cert(4, sub_n, k2, _org(CG_UTF8, "Good Org", "a"), g_k, cg_exts_leaf(g_k, k2)), "its leaf");
+    assert_eq(_chain(next, sub, u), 0, "another CA's, outside: REFUSED");
+    next = _made(cg_cert(4, g_cn, k2, _org(CG_UTF8, "Evil Org", "a"), g_k, cg_exts_leaf(g_k, k2)), "its leaf");
+    assert_eq(_chain(next, roll, u), 0, "a leaf outside, below the next key: REFUSED");
+    assert_eq(_dir_leaf(u, g_cn, 0), 0, "a leaf with the CA's own name: REFUSED");
+
+    # Two such keys in a row, and the constrained CA itself below a root without constraints.
+    var k3 = cg_key(CG_P256, "name constraints, the key after");
+    var roll2 = _made(cg_cert(5, g_cn, k2, g_cn, k3, cg_exts_ca(0 - 1, k3, k2)), "the key after that");
+    next = _made(cg_cert(4, g_cn, k3, _org(CG_UTF8, "Good Org", "a"), g_k, cg_exts_leaf(g_k, k3)), "its leaf");
+    var two_k: i64[2];
+    two_k[0] = roll;
+    two_k[1] = roll2;
+    assert_eq(x509_verify_chain(next, &two_k, 2, u, NOW), 1, "a second new key below the first: verifies");
+    var evil = _made(cg_cert(4, g_cn, k3, _org(CG_UTF8, "Evil Org", "a"), g_k, cg_exts_leaf(g_k, k3)), "a leaf");
+    assert_eq(x509_verify_chain(evil, &two_k, 2, u, NOW), 0, "  ...a leaf outside, below both: REFUSED");
+    var tk = cg_key(CG_P256, "name constraints, the root above");
+    var tn = cg_name("The Root Above");
+    var above = _made(cg_cert(1, tn, tk, tn, tk, cg_exts_ca(0 - 1, tk, tk)), "the root above");
+    var pg = cg_new(0);
+    cg_dir(pg, _org(CG_UTF8, "Good Org", 0));
+    var ix = cg_exts_ca(0 - 1, g_k, tk);
+    cg_ext_nc(ix, CG_CRIT, pg, 0);
+    two_k[0] = _made(cg_cert(6, tn, tk, g_cn, g_k, ix), "the CA as an intermediate");
+    two_k[1] = roll;
+    next = _made(cg_cert(4, g_cn, k2, _org(CG_UTF8, "Good Org", "a"), g_k, cg_exts_leaf(g_k, k2)), "its leaf");
+    assert_eq(x509_verify_chain(next, &two_k, 2, above, NOW), 1, "the CA's next key when the CA is an intermediate: verifies");
+    next = _made(cg_cert(4, g_cn, k2, _org(CG_UTF8, "Evil Org", "a"), g_k, cg_exts_leaf(g_k, k2)), "its leaf");
+    assert_eq(x509_verify_chain(next, &two_k, 2, above, NOW), 0, "  ...a leaf outside: REFUSED");
+
+    test_group("an excluded directoryName refuses every name below it");
+    # Whether a name is OUTSIDE an excluded one would rest on comparing every spelling of it.
+    var ex = _dir_ca(_org(CG_UTF8, "Evil Org", 0), 1);
+    assert_eq(_dir_leaf(ex, _org(CG_UTF8, "Evil Org", "a"), 0), 0, "the excluded name: REFUSED");
+    assert_eq(_dir_leaf(ex, _org(CG_PRINTABLE, "Evil Org", "a"), 0), 0, "  ...with the other string type: REFUSED");
+    assert_eq(_dir_leaf(ex, _org(CG_UTF8, "Good Org", "a"), 0), 0, "any other name: REFUSED");
+    g = cg_new(0);
+    cg_dns(g, "host.example");
+    san = cg_new(0);
+    cg_ext_san(san, CG_CRIT, g);
+    assert_eq(_dir_leaf(ex, cg_name_new(), san), 1, "an empty subject and a dNSName: verifies");
+    cg_dir(g, _org(CG_UTF8, "Good Org", "a"));
+    san = cg_new(0);
+    cg_ext_san(san, CG_CRIT, g);
+    assert_eq(_dir_leaf(ex, cg_name_new(), san), 0, "  ...with a directoryName beside it: REFUSED");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
+    fl_init();
     var root = _load("root");
     assert(root != 0, "root parses");
 
@@ -154,6 +328,10 @@ fn main(): i64 {
     # i_dns used as the trust anchor: its constraint binds the leaf directly below it.
     assert_eq(x509_verify_chain(_load("l_in"), 0, 0, i_dns, NOW), 1, "inside, anchored at i_dns: verifies");
     assert_eq(x509_verify_chain(_load("l_out"), 0, 0, i_dns, NOW), 0, "outside, anchored at i_dns: REFUSED");
+    # A caller's failed count: none, as ever, and the anchor's constraints still bind.
+    assert_eq(x509_verify_chain(_load("l_in"), 0, 0 - 1, i_dns, NOW), 1, "inside, -1 intermediates: verifies");
+    assert_eq(x509_verify_chain(_load("l_out"), 0, 0 - 1, i_dns, NOW), 0, "outside, -1 intermediates: REFUSED");
+    assert_eq(x509_verify_chain(_load("l_out"), 0, 0x8000000000000000, i_dns, NOW), 0, "  ...nor with the smallest i64");
 
     test_group("x509_name_constraints_check (the export cyrius's verifier calls)");
     assert_eq(x509_name_constraints_check(i_dns, _load("l_in")), 1, "inside: 1");
@@ -220,8 +398,13 @@ fn main(): i64 {
     assert_eq(x509_name_constraints_check(c_int, _load("c_caleaf")), 0,
       "  ...and its commonName is read when it is checked as the leaf");
 
+    g_k = cg_key(CG_P256, "name constraints");
+    g_cn = cg_name("Constraints CA");
+    run_string_types();
+
     return assert_summary();
 }
 
 var exit_code = main();
-sys_exit(exit_code);
+if (exit_code > 100) { exit_code = 100; }
+sys_exit_group(exit_code);

@@ -3,12 +3,13 @@
 #
 # Sigil 3.2.4 — bite 4 of the TEE attestation arc.
 #
-# Test vector below is a synthesized SEV-SNP report:
-#   • Test VCEK keypair generated via openssl secp384r1
-#   • Signed body (672 B) constructed with test fixed-pattern bytes
-#   • Signed via SHA-384 + ECDSA P-384
-#   • Stored in AMD's little-endian r/s padded-72-byte format
-# The script that made it was never in the tree and is lost.
+# The report is synthetic and built here (3.16.0): tests/teegen.cyr lays
+# its fields out from AMD's document, not from src/sev_snp.cyr, and signs
+# it with a P-384 key made from a label. The signer is sigil's own, so the
+# report's SHA-256 is pinned: OpenSSL 4.1.1 verified the signature in
+# exactly those bytes (2026-12-22, `openssl dgst -sha384 -verify`). After a
+# change, print the new ones with cg_print and ask it again. A real report
+# is in tee_real_vectors.tcyr.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -29,35 +30,44 @@ include "src/crypto_scratch.cyr"
 include "src/mul64.cyr"
 include "src/types.cyr"
 include "src/error.cyr"
-include "lib/random.cyr"
 include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
+include "src/hmac.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
 include "src/x509.cyr"
 include "src/pem.cyr"
+include "src/rsa.cyr"
 include "src/sev_snp.cyr"
+include "tests/certgen.cyr"
+include "tests/teegen.cyr"
 
-var VCEK_PUB_HEX = "2ff9fbf34a7ddba6a51840a81955f7a3012b723caacfc8de6aacde1be2965ef6e992869a9bebe69db3d362da2105510f5e9b44184fb5472ebd6b129413d4fc77e0523f8280907fefb407abf6f44bf8389baa8bc4bcbc2acc395d7b7239bf4be7";
-var REPORT_HEX = "02000000050000000000030000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0000000001000000050201000000000000000000000000000000000000000000ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000050201000000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222050201000000000001320100320101000502010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f89a046bd86d6f75394472122531eeb005fa55bd060e777730096a2e512a76cb7d5efdf0e53be3d6dea8bf9f7215c2df000000000000000000000000000000000000000000000000a450ca746ed85f0fa28aab0c319fe8141165e1b728fb0ebf29b6e1f6dc55d651c5ac483ac0b96eccc2814995fef8bc3b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 var REPORT_LEN = 1184;
+var REPORT_SHA256 = "67e9c4f3ccc566d40843b81203aceeb6315f27710987c80147345bf3c53640ce";
 
-# Test helpers extracted into separate fns to keep main() small —
-# Cyrius's single-pass compiler appears to struggle with very long
-# function bodies that pile up local var declarations (the same
-# code body inlined in main() segfaults at the first parse call; the
-# same body split across helpers below runs cleanly).
+# The report before it is signed; each field the tests read has its own
+# octet. GUEST_SVN 5, VMPL 0, REPORT_DATA cc, MEASUREMENT dd, HOST_DATA ee
+# and REPORT_ID 11 are tg_snp's.
+fn report(vcek): i64 {
+    var b = tg_snp(vcek, "05020000000001d1", "22");
+    tg_set(b, "FAMILY_ID", "aa");
+    return tg_set(b, "IMAGE_ID", "bb");
+}
 
-fn run_parse_tests(report_buf, vcek_pk): i64 {
+fn run_parse_tests(w): i64 {
     test_group("snp_report_parse — happy path");
     var r = snp_report_alloc();
-    assert_eq(snp_report_parse(report_buf, REPORT_LEN, r), 1, "parse OK");
+    assert_eq(snp_report_parse(cg_ptr(w), REPORT_LEN, r), 1, "parse OK");
     assert_eq(snp_report_version(r), SNP_VERSION_V2, "version v2");
     assert_eq(snp_report_signature_algo(r), SNP_SIG_ECDSA_P384_SHA384,
         "signature_algo == ECDSA P-384 / SHA-384");
@@ -86,100 +96,82 @@ fn run_parse_tests(report_buf, vcek_pk): i64 {
     return 0;
 }
 
-fn run_malformed_tests(report_buf): i64 {
+fn run_malformed_tests(vcek, w): i64 {
     test_group("snp_report_parse — malformed rejection");
     var rbad = snp_report_alloc();
-    assert_eq(snp_report_parse(report_buf, 0, rbad), 0, "empty buffer rejected");
-    assert_eq(snp_report_parse(report_buf, 100, rbad), 0, "truncated rejected");
-    assert_eq(snp_report_parse(report_buf, REPORT_LEN - 1, rbad), 0,
+    assert_eq(snp_report_parse(cg_ptr(w), 0, rbad), 0, "empty buffer rejected");
+    assert_eq(snp_report_parse(cg_ptr(w), 100, rbad), 0, "truncated rejected");
+    assert_eq(snp_report_parse(cg_ptr(w), REPORT_LEN - 1, rbad), 0,
         "1-byte short rejected");
-    assert_eq(snp_report_parse(report_buf, REPORT_LEN + 1, rbad), 0,
+    assert_eq(snp_report_parse(cg_ptr(w), REPORT_LEN + 1, rbad), 0,
         "1-byte long rejected");
 
-    var rv = alloc(REPORT_LEN);
-    memcpy(rv, report_buf, REPORT_LEN);
-    store8(rv, 0x03);
-    assert_eq(snp_report_parse(rv, REPORT_LEN, rbad), 0, "non-v2 version rejected");
-
-    var rs = alloc(REPORT_LEN);
-    memcpy(rs, report_buf, REPORT_LEN);
-    store8(rs + 0x34, 0x02);
-    assert_eq(snp_report_parse(rs, REPORT_LEN, rbad), 0, "non-ECDSA-P384/SHA-384 algo rejected");
+    # Signed with the wrong number in them, so nothing else is amiss.
+    var rv = tg_make(tg_num(report(vcek), "VERSION", 3));
+    assert_eq(snp_report_parse(cg_ptr(rv), REPORT_LEN, rbad), 0, "non-v2 version rejected");
+    var rs = tg_make(tg_num(report(vcek), "SIGNATURE_ALGO", 2));
+    assert_eq(snp_report_parse(cg_ptr(rs), REPORT_LEN, rbad), 0, "non-ECDSA-P384/SHA-384 algo rejected");
     return 0;
 }
 
-fn run_verify_tests(report_buf, vcek_pk): i64 {
-    test_group("snp_report_verify — happy path");
+# snp_report_verify's answer for the bytes `w`, which must parse.
+fn verify(w, vcek_pk): i64 {
     var r = snp_report_alloc();
-    snp_report_parse(report_buf, REPORT_LEN, r);
-    assert_eq(snp_report_verify(r, vcek_pk), 1, "synthesized report verifies with VCEK");
+    if (snp_report_parse(cg_ptr(w), cg_len(w), r) != 1) { return 0 - 1; }
+    return snp_report_verify(r, vcek_pk);
+}
+
+fn run_verify_tests(w, vcek_pk): i64 {
+    test_group("snp_report_verify — happy path");
+    assert_eq(verify(w, vcek_pk), 1, "synthesized report verifies with VCEK");
     return 0;
 }
 
-fn run_tamper_tests(report_buf, vcek_pk): i64 {
+# How many of the 24 octets above a 48-octet number at offset `at` make the
+# report refused when they are not zero.
+fn padding_refused(w, at, vcek_pk): i64 {
+    var n = 0;
+    var i = at + 48;
+    while (i < at + 72) {
+        if (verify(cg_flip(w, i), vcek_pk) == 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn run_tamper_tests(b, w, vcek): i64 {
     test_group("snp_report_verify — tamper rejection");
+    var vcek_pk = cg_pub(vcek) + 1;                   # X || Y, after the 04
 
     # Tampered VCEK (likely makes it off-curve)
-    var vcek_bad = alloc(96);
-    memcpy(vcek_bad, vcek_pk, 96);
-    store8(vcek_bad, (load8(vcek_bad) & 0xFF) ^ 0x01);
-    var r0 = snp_report_alloc();
-    snp_report_parse(report_buf, REPORT_LEN, r0);
-    assert_eq(snp_report_verify(r0, vcek_bad), 0, "tampered VCEK rejected");
+    var vcek_bad = cg_flip(cg_from(vcek_pk, 96), 0);
+    assert_eq(verify(w, cg_ptr(vcek_bad)), 0, "tampered VCEK rejected");
 
-    # Tampered measurement
-    var rbuf_t1 = alloc(REPORT_LEN);
-    memcpy(rbuf_t1, report_buf, REPORT_LEN);
-    store8(rbuf_t1 + 0x90, (load8(rbuf_t1 + 0x90) & 0xFF) ^ 0x01);
-    var rt1 = snp_report_alloc();
-    snp_report_parse(rbuf_t1, REPORT_LEN, rt1);
-    assert_eq(snp_report_verify(rt1, vcek_pk), 0, "tampered measurement rejected");
+    assert_eq(verify(cg_flip(w, tg_at(b, "MEASUREMENT")), vcek_pk), 0, "tampered measurement rejected");
+    assert_eq(verify(cg_flip(w, tg_at(b, "REPORT_DATA")), vcek_pk), 0, "tampered report_data rejected");
+    assert_eq(verify(cg_flip(w, tg_at(b, "SIGNATURE_R")), vcek_pk), 0, "tampered sig.r rejected");
+    assert_eq(verify(cg_flip(w, tg_at(b, "SIGNATURE_S")), vcek_pk), 0, "tampered sig.s rejected");
 
-    # Tampered report_data
-    var rbuf_t2 = alloc(REPORT_LEN);
-    memcpy(rbuf_t2, report_buf, REPORT_LEN);
-    store8(rbuf_t2 + 0x50, (load8(rbuf_t2 + 0x50) & 0xFF) ^ 0x01);
-    var rt2 = snp_report_alloc();
-    snp_report_parse(rbuf_t2, REPORT_LEN, rt2);
-    assert_eq(snp_report_verify(rt2, vcek_pk), 0, "tampered report_data rejected");
-
-    # Tampered sig.r
-    var rbuf_t3 = alloc(REPORT_LEN);
-    memcpy(rbuf_t3, report_buf, REPORT_LEN);
-    store8(rbuf_t3 + 0x2A0, (load8(rbuf_t3 + 0x2A0) & 0xFF) ^ 0x01);
-    var rt3 = snp_report_alloc();
-    snp_report_parse(rbuf_t3, REPORT_LEN, rt3);
-    assert_eq(snp_report_verify(rt3, vcek_pk), 0, "tampered sig.r rejected");
-
-    # Tampered sig.s
-    var rbuf_t4 = alloc(REPORT_LEN);
-    memcpy(rbuf_t4, report_buf, REPORT_LEN);
-    store8(rbuf_t4 + 0x2E8, (load8(rbuf_t4 + 0x2E8) & 0xFF) ^ 0x01);
-    var rt4 = snp_report_alloc();
-    snp_report_parse(rbuf_t4, REPORT_LEN, rt4);
-    assert_eq(snp_report_verify(rt4, vcek_pk), 0, "tampered sig.s rejected");
-
-    # Non-zero padding in sig.r high bytes
-    var rbuf_t5 = alloc(REPORT_LEN);
-    memcpy(rbuf_t5, report_buf, REPORT_LEN);
-    store8(rbuf_t5 + 0x2A0 + 48, 0x01);
-    var rt5 = snp_report_alloc();
-    snp_report_parse(rbuf_t5, REPORT_LEN, rt5);
-    assert_eq(snp_report_verify(rt5, vcek_pk), 0,
-        "non-zero padding in sig.r rejected (defense in depth)");
+    # The numbers stay as they are, so the signature itself still holds.
+    assert_eq(padding_refused(w, tg_at(b, "SIGNATURE_R"), vcek_pk), 24,
+        "non-zero padding in sig.r rejected (defense in depth), any octet of it");
+    assert_eq(padding_refused(w, tg_at(b, "SIGNATURE_S"), vcek_pk), 24,
+        "non-zero padding in sig.s rejected, any octet of it");
     return 0;
 }
 
 fn main() {
     alloc_init();
-    _p384_init();
-    var report_buf = hex_decode(REPORT_HEX, 2 * REPORT_LEN);
-    var vcek_pk    = hex_decode(VCEK_PUB_HEX, 192);
+    fl_init();
+    var vcek = cg_key(CG_P384, "sev_snp.tcyr VCEK");
+    var b = report(vcek);
+    var w = tg_make(b);
+    assert_streq(cg_sum(w), REPORT_SHA256, "the report is the one OpenSSL verified");
 
-    run_parse_tests(report_buf, vcek_pk);
-    run_malformed_tests(report_buf);
-    run_verify_tests(report_buf, vcek_pk);
-    run_tamper_tests(report_buf, vcek_pk);
+    run_parse_tests(w);
+    run_malformed_tests(vcek, w);
+    run_verify_tests(w, cg_pub(vcek) + 1);
+    run_tamper_tests(b, w, vcek);
 
     return assert_summary();
 }

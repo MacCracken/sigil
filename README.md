@@ -146,7 +146,7 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 
 - **`x509.cyr`** — minimal X.509 cert parser + chain walker (P-256, P-384,
   RSA and Ed25519 SPKIs; ECDSA-SHA256/384/512, RSA-PKCS#1-SHA256/384/512,
-  RSASSA-PSS-SHA256/384 and Ed25519 chain-link signatures)
+  RSASSA-PSS-SHA256/384/512 and Ed25519 chain-link signatures)
 - **`pem.cyr`** — RFC 4648 base64 + PEM block decoder: `pem_decode_certs_into` (all-or-nothing,
   for attestation chains and any caller that wants a specific certificate) and, since 3.13.7,
   `pem_decode_certs_lenient_into` for trust bundles (a malformed block is skipped and counted,
@@ -193,7 +193,7 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 
 ### System integration
 
-- **`tpm.cyr`** — TPM interface (runtime detection, PCR measurement)
+- **`tpm.cyr`** — TPM interface (runtime detection, seal / unseal, random bytes) over `tpm_core.cyr`, which reads and extends PCRs
 - **`ima.cyr`** — Linux IMA state: active, measurement count, policy (over `ima_core.cyr`,
   which reads the measurement lists)
 - **`secureboot.cyr`** — Secure Boot state (over `secureboot_core.cyr`: EFI variables, enrolled
@@ -428,7 +428,7 @@ against Intel's root, a real AMD Milan report with its KDS chain).
 as the parallel-verify race detector — run mutex-off since 3.6. Tests and
 fuzz harnesses write only inside a private per-run directory under
 `$TMPDIR` (`tests/scratch.cyr`). The whole suite ran on aarch64 Linux, arm64
-and x86_64 macOS and Windows at 3.13.8, 3.13.9, 3.15.1 and 3.15.3; other releases ran
+and x86_64 macOS and Windows at 3.13.8, 3.13.9, 3.15.1, 3.15.3 and 3.16.0; other releases ran
 at most single tests there (state.md, "Bootstrap / verification hosts"); `sh scripts/cass-rooted-paths.sh` is the planted
 Windows run of `rooted_paths.tcyr`.
 

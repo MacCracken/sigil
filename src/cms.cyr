@@ -28,9 +28,9 @@
 #     bytes as they are. One SignerInfo. A message with several signers has no single answer to "did it
 #     verify"; timestamp tokens (RFC 3161 §2.4.2) and Authenticode both require exactly one.
 #   - digests SHA-256 / SHA-384 / SHA-512; signatures RSA PKCS#1 v1.5 (rsaEncryption or the
-#     combined OIDs), RSASSA-PSS with SHA-256 / SHA-384, ECDSA P-256 / P-384 with SHA-256 /
-#     SHA-384 / SHA-512 (the last since 3.14.11), Ed25519 with SHA-512 (RFC 8419). The
-#     signature's hash must be digestAlgorithm's. SHA-1 is never accepted.
+#     combined OIDs), RSASSA-PSS with SHA-256 / SHA-384 / SHA-512 (the last since 3.16.0), ECDSA
+#     P-256 / P-384 with SHA-256 / SHA-384 / SHA-512 (the last since 3.14.11), Ed25519 with
+#     SHA-512 (RFC 8419). The signature's hash must be digestAlgorithm's. SHA-1 is never accepted.
 #   - the signer named by issuerAndSerialNumber (v1) or subjectKeyIdentifier (v3).
 #
 # What a verify checks beyond the signature:
@@ -256,6 +256,7 @@ fn _cms_sig_alg(der, end, pos, dig, out_next): i64 {
     if (algo == X509_SIG_ECDSA_SHA512) { want = 64; }
     if (algo == X509_SIG_RSA_PSS_SHA256) { want = 32; }
     if (algo == X509_SIG_RSA_PSS_SHA384) { want = 48; }
+    if (algo == X509_SIG_RSA_PSS_SHA512) { want = 64; }
     if (algo == X509_SIG_ED25519) { want = 64; }
     if (want != dig) { return 0 - 1; }
     return algo;
@@ -850,7 +851,8 @@ fn _cms_timestamping_ok(m, c): i64 {
 # come in any order and may hold strangers, duplicates and cross-signed twins. Names alone decide
 # the candidates (depth first); each complete path is judged by x509_verify_chain's rules, which check
 # every signature, date, CA bit, path length and name constraint. At most _CMS_MAX_TRIES paths are
-# judged and _CMS_MAX_STEPS candidates looked at. Returns 1 if a path verifies, else 0. A refused
+# judged and _CMS_MAX_STEPS candidates looked at, and all of them together share one
+# X509_NC_TOTAL_MAX of nameConstraints work (3.16.0). Returns 1 if a path verifies, else 0. A refused
 # candidate is normal here (3.14.9): it is not logged, only its reason kept in *why, the last one's.
 fn _cms_path_ok(leaf, certs, n, root, now_unix, why): i64 {
     var path: i64[CMS_MAX_PATH];                 # path[0] issued the leaf, path[k] issued path[k - 1]
@@ -859,6 +861,7 @@ fn _cms_path_ok(leaf, certs, n, root, now_unix, why): i64 {
     var depth = 0;                               # intermediates on the path
     var steps = 0;
     var tries = 0;
+    var spent = 0;
     var cur = leaf;
     next[0] = 0;
     var fresh = 1;                               # `cur` was just put on the path
@@ -868,7 +871,7 @@ fn _cms_path_ok(leaf, certs, n, root, now_unix, why): i64 {
             if (_x509_issuer_matches(cur, root) == 1) {
                 var k = 0;
                 while (k < depth) { inters[k] = path[depth - 1 - k]; k = k + 1; }   # root end first
-                if (_x509_chain_ok(leaf, &inters, depth, root, now_unix, why) == 1) { return 1; }
+                if (_x509_chain_ok_in(leaf, &inters, depth, root, now_unix, &spent, why) == 1) { return 1; }
                 tries = tries + 1;
                 if (tries >= _CMS_MAX_TRIES) { return 0; }
             }
@@ -926,7 +929,8 @@ enum CmsArenaSize { _CMS_ARENA_BYTES = 32768; }
 
 # Verifies the parsed message `m`: the signer's key signed it, the signer's certificate chains to
 # the trusted root root_der[0 .. root_len), every certificate on the path is valid at `now_unix`
-# (Unix seconds; 0 skips the dates), and the signer fits `purpose`.
+# (Unix seconds; X509_TIME_UNCHECKED skips the dates, and any other time below 1 is refused, as in
+# x509_verify_chain), and the signer fits `purpose`.
 #
 # Content: a message that carries it takes `content` 0 and `content_len` 0, and afterwards
 # cms_content_ptr is what was signed; a detached message takes the content here.

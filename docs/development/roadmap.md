@@ -3,7 +3,7 @@
 What is still open, by version, and nothing else. Shipped work is in [CHANGELOG.md](../../CHANGELOG.md) (per version),
 [state.md](state.md) ("Recently shipped") and the closed-cycle documents ([3.0](3.0-scope.md), [3.2](3.2-scope.md),
 [3.2 TEE arc](3.2-tee-arc.md)). Grouped by version after 3.14.11 (2026-12-21), each item checked against the source,
-cyrius 6.8.0 and the consumers' repositories. 3.15.x is finished; 3.15.3 is its closeout.
+cyrius 6.8.0 and the consumers' repositories. 3.15.x and 3.16.0 are finished.
 3.16.x was sized against the code, OpenSSL 4.1.1, EDK2 and 10,472 public CA certificates on 2026-12-22, and its entries
 below say what that corrected.
 
@@ -27,57 +27,7 @@ Not tied to a version: [waiting on cyrius](#waiting-on-cyrius), [consumers](#con
 
 ## 3.16.x — Certificates, signatures and keys
 
-Three releases, in this order (approved 2026-12-22). *Decided* items are settled and ready to build.
-
-### 3.16.0 — X.509
-
-- [ ] **In-tree generators**, first. `tests/certgen.cyr` builds and signs certificates inside a test with sigil's own
-      deterministic signers, for shapes and refusals; OpenSSL-made or real material stays for interoperability and for what
-      sigil cannot sign (SHA-512, SHA-1, PSS with SHA-512). Pinned hashes of certificates both make byte for byte tie the two
-      together. `tests/data/x509_interop/gen.py` (3.15.3) is the OpenSSL half. The scripts behind the synthetic TEE fixtures and
-      several X.509 ones are lost, so those cannot be extended today. `tests/data/authenticode/gen_signedattrs_fixture.py`
-      needs a Python package that is not installed here; make it need only OpenSSL.
-- [ ] **The name-constraint work cap** [X509-NC-1]. *Decided:* `X509_NC_CHECK_MAX` goes from 2^16 to 2^19, with a new total of
-      2^20 for a whole chain and a whole CMS path search. The total comes with or before the raise: a hostile CMS message costs
-      about 1 s today, if its sender holds a CA under the caller's root, and would cost about 7 s at 2^19 without it. The
-      weights recorded for the chains that need more are Dell 275,831, Bavaria 212,812 and Deutsche Post DHL 110,975; all are
-      expired or revoked, and only Bavaria's CAs could be fetched again. The heaviest live public CA weighs 126.
-      Each CA and the certificate below it are checked twice today; drop one, or both count against the total. cyrius looks at
-      its own total (2^20) when it folds this: it charges an over-cap check at the cap, so at 2^19 two of them use it up and a
-      third, valid candidate is never tried. Two of its texts name the old cap.
-- [ ] **Names that differ only in string type.** Under a permitted directoryName, a PrintableString and a UTF8String with the
-      same bytes count as equal, as Mozilla's verifier has it. The issuer / subject link and the self-issued test stay byte for
-      byte, and an excluded directoryName still refuses every named certificate below it; no test covers that last rule, and
-      one is added. No real chain is known that only this refuses: the Virginia Tech one is signed with SHA-1.
-- [ ] **Extensions.** Refuse any repeated extension, with at most 64 in a certificate (the comparison is quadratic: 7,000
-      extensions fit a TLS flight). *Decided:* also refuse bytes after an extension's value (3.15.3 does so for a critical
-      subjectAltName), a second extension list, and an empty list. None of the 10,472 has any of these.
-- [ ] **Subject public key.** *Decided:* refuse extra bytes and wrong parameters inside a certificate's SubjectPublicKeyInfo. In
-      `x509.cyr` only: `rsa_pubkey_from_der` keeps its answers.
-- [ ] **RSASSA-PSS:** accept SHA-512 (one real root needs it), and check the salt length a signature really uses, not only the
-      one its certificate states. ⚠ Breaking for a caller of `rsa_pss_verify_*` with another salt length; TLS 1.3 requires this
-      one.
-- [ ] **Every EKU purpose in one accessor** (server, client, code signing, e-mail, time stamping, any). `x509_cert_eku` keeps its
-      answers. Authenticode has required codeSigning of a signer that carries an EKU since 3.14.1, through a DER walker of its
-      own that this replaces.
-
-- [ ] **Unused functions.** *Decided 2026-12-22:* remove the 19 that 3.15.3's closeout found nothing calls, in sigil or in any
-      consumer: `_sha512_rotr`, `sha512_ch`, `sha512_maj`, `sha512_bsig0`, `sha512_bsig1`, `sha512_ssig0`, `sha512_ssig1`;
-      `pcr_measurement_new`, `pcr_expected`, `pcr_actual`, `pcr_set_actual`, `attestation_result_new`, `attest_measurements`;
-      `der_skip`; `dmverity_is_name_char`, `luks_is_name_char`; `certpin_check_pin_expiry`, `certpin_entry_set_backups`;
-      `sigil_err_module_not_loaded`. ⚠ Breaking for a caller nobody knows of; the public ones join cyrius's list under
-      [consumers](#consumers).
-- [ ] **Decide: an explicit way to skip the dates** [X509-TIME-1]. `x509_verify_chain` skips the validity dates when `now_unix` is
-      0, which is also what a failed clock can read. cyrius's TLS refuses such a clock since 6.7.22; other callers must do so
-      themselves. Add a value that says "unchecked" and refuse 0? ⚠ Breaking for a caller that passes 0 on purpose.
-- [ ] **Decide: smaller leftovers.** Nine functions that only tests call: `_ima_count_lines_fd`, `_ima_read_log_fd`,
-      `_rev_entry_from_jsonl`, `_sg_u256_clone`, `_sg_u256_from`, `_sg_u256_from_hex`, `_sgx_quote_sigs_ok`,
-      `_tdx_quote_sigs_ok`, `_sigil_lazy_scratch`. (The seven slow reference versions that tests compare the fast ones with
-      stay.) And 12 public constants nothing reads: `BN_MAX_LIMBS`, `TLS12_PRF_SEED_MAX`, `TDX_AK_SIZE`, `TDX_ECDSA_SIG_SIZE`, `TDX_QUOTE_SIGNED_PREFIX_SIZE`, `SNP_SIG_PADDED_S_LEN`,
-      `SNP_SIG_RESERVED_LEN`, `EFI_AUTH_CTX_SIZE`, `CERTPIN_ERROR`, `ECDH_P256_PRIV_LEN`, `ECDH_P384_PRIV_LEN`, `X509_GN_RID`.
-      Remove them with the rest, or keep those that name a size or a code for callers?
-
-The stricter rules reach a TLS server's own certificate too, since cyrius parses it with the same code.
+Two releases are left, in this order (approved 2026-12-22); 3.16.0, X.509, is in the CHANGELOG.
 
 ### 3.16.1 — CMS and private keys
 
@@ -104,7 +54,7 @@ The stricter rules reach a TLS server's own certificate too, since cyrius parses
       subjectAltName, so it cannot check who signed except by naming the certificate to `cms_verify_signer`. Add them?
 - [ ] **Two certificates for one signer.** `cms_verify` takes the first certificate that matches the SignerInfo and never tries
       another, so a message that lists an expired or untrusted twin first is refused; OpenSSL refuses it too. Try each? It
-      multiplies the path search, so it needs 3.16.0's total first.
+      multiplies the path search; the constraint work of one message is bounded since 3.16.0, its signature checks are not.
 - [ ] **Public functions that derive the public key** from a P-256 or P-384 scalar, so that a TLS server can check its key against
       its certificate when it loads them?
 
@@ -229,14 +179,22 @@ Checked against 6.8.0. Each is picked up by whichever version is open when cyriu
 - [ ] **cyrius**, when it next folds sigil: its `removed_symbol_census` gate wants a row in `docs/retired-symbols.allow` for each
       public function 3.15.x removed: `mldsa_power2round`, `mldsa_decompose`, `der_ctx`, `der_int_bytes`,
       `agnosys_read_fd_to_str` and `agnosys_uname` (3.15.0); `der_set`, `agnosys_cstr_starts_with` and
-      `agnosys_json_emit_cstr_or_null` (3.15.1). None has a caller there. The gate sees them only after
-      `cyrius api-surface --update`. The version in its `README.md` and `docs/ecosystem.md` moves too.
+      `agnosys_json_emit_cstr_or_null` (3.15.1); and the 18 in 3.16.0's Breaking section (CHANGELOG). None has a caller there.
+      The gate sees them only after `cyrius api-surface --update`. The version in its `README.md` and `docs/ecosystem.md` moves too.
       The fold brings its users 3.15.3's certificates: its live client refuses Let's Encrypt's two short-lived test hosts with
       3.14.10 and connects with 3.15.3. It also refuses peer and CA certificates with RSA keys under 2,048 bits (3.15.0), which
       is breaking. No cyrius test covers either; `fuzz/sigil_x509.fcyr` lacks 3.15.3's four seeds.
-      Found there while checking, and cyrius's to fix: a TLS server loads a private key that does not match its certificate; a
-      DER key is parsed again on every accept; `_tn_why_link` repeats a name-constraint check outside the budget when the log is
-      on; `_tn_cert_san_match` does not hold the name list to its extension, so it reads on past a malformed one.
+      ⚠ 3.16.0 refuses a time of 0, which cyrius's TLS passes for a program that called `tls_native_set_time_unchecked`: that mode
+      then refuses every certificate, and 67 rows of two cyrius tests fail. One line in the same commit repairs it; filed in
+      cyrius as `docs/development/issues/2026-12-22-sigil-3-16-0-refuses-time-0-tls-time-unchecked-mode.md`.
+      The same fold needs a look at its own constraint total, `_TN_CHAIN_NC_MAX`: a check over sigil's limit is charged at the
+      limit, so two of them use the total up (`2026-12-22-sigil-3-16-0-over-limit-constraint-checks-use-up-the-tls-path-budget.md`
+      there). It can drop its own clientAuth reader (`_tn_cert_eku_client_auth`) for `x509_cert_eku_purposes`. A server's own
+      certificate meets 3.16.0's stricter parser too.
+      Four findings in its TLS that do not depend on the fold are filed there as well (2026-12-22, all Low): the hostname check
+      reads past a malformed subjectAltName (whether that is a ledger entry is cyrius's to judge), a key that is not the
+      certificate's loads without a word, the log blames nameConstraints for a bad signature, and a DER key is parsed on every
+      accept (under a microsecond; it matters only if 3.16.1's key check is taken).
 - [ ] **libro** pins `[deps.sigil]`, `[deps.sigil_tpm]` (3.13.15) and `[deps.sigil_tsa]` (3.14.8) to one tag, 3.14.11 or
       later. That gives its TPM build 3.14.1's repairs, and FreeTSA's tokens verify. `dist/sigil-cms.cyr` must replace its
       eight source modules: since 3.14.9 two of them include `src/log.cyr`, which a consumer does not have.

@@ -7,7 +7,7 @@ blobs nobody can regenerate.
 
 | File | What |
 |---|---|
-| `ac_key.hex` | DER PKCS#1 RSA-2048 private key (the "db" signer) |
+| `ac_key.hex` | DER PKCS#8 RSA-2048 private key (the "db" signer) |
 | `ac_cert.hex` | its self-signed X.509 cert, `CN=Sigil Authenticode Test db` |
 | `gen_signedattrs_fixture.py` | regenerates the `ATTRS_HEX` third-party-shape fixture |
 | `gen_openssl_fixture.py` | regenerates the OpenSSL-signed `OSSL_NOATTR_HEX` / `OSSL_ATTR_HEX` fixtures in `authenticode_hardening.tcyr` |
@@ -64,9 +64,11 @@ openssl smime -verify -binary -noverify -inform DER -in <p7.der> \
 sigil's own signer never emits CMS `signedAttrs`, so signing-then-verifying
 cannot exercise the branch of `authenticode_pe_verify` that handles
 third-party binaries. The script builds one with an **independent**
-implementation (its own DER writer + `cryptography`'s RSA signer), computing
-the Authenticode image hash straight from the specification. Run it from a
-directory holding `ac_key.hex` and `ac_cert.hex`:
+implementation (its own DER writer + `openssl dgst -sha256 -sign`), computing
+the Authenticode image hash straight from the specification. It needs Python's
+standard library and the `openssl` command (through 3.15.3 it needed the Python
+package `cryptography`). Run it from a directory holding `ac_key.hex` and
+`ac_cert.hex`:
 
 ```
 python3 gen_signedattrs_fixture.py     # writes attrs_signed.hex
@@ -75,6 +77,13 @@ python3 gen_signedattrs_fixture.py     # writes attrs_signed.hex
 then paste the result into the `ATTRS_HEX` literal in
 `tests/tcyr/authenticode.tcyr`, updating the `hex_decode` length argument to
 match.
+
+PKCS#1 v1.5 signatures have no randomness, so a run gives the bytes the test
+already holds. In this directory, after a run, this prints 1:
+
+```
+grep -c "ATTRS_HEX = \"$(cat attrs_signed.hex)\"" ../../tcyr/authenticode.tcyr
+```
 
 ## Why `gen_openssl_fixture.py` exists
 

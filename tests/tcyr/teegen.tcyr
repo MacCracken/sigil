@@ -1,0 +1,590 @@
+# teegen.tcyr — tests/teegen.cyr, the builder other tests get their quotes and reports from (3.16.0).
+#
+# What it builds must be what the hardware makes, so the layouts are held to real evidence first: from the
+# values real quotes and a real report carry, the builder has to put the same bytes in the same places,
+# with its own sizes, types, versions and enclave identities. The signatures in them are checked at the
+# places and over the spans the builder says. Then sigil has to read what it builds: every pointer the
+# accessors of src/sgx.cyr, src/tdx.cyr and src/sev_snp.cyr give is where the builder put the field, the
+# evidence verifies, and evidence with one thing wrong, signed so, does not.
+#
+# The real vectors are read from the two files that have them, whose headers say where they come from.
+# No real SGX quote is among them: version 3's order of fields is held to the documents alone, its header
+# and its report body to the TDX quotes, which have the same.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/pem.cyr"
+include "src/rsa.cyr"
+include "src/sgx.cyr"
+include "src/tdx.cyr"
+include "src/sev_snp.cyr"
+include "tests/certgen.cyr"
+include "tests/teegen.cyr"
+include "tests/reap.cyr"
+
+var REAL = "tests/tcyr/tee_real_vectors.tcyr";
+var REAL5 = "tests/tcyr/tdx_v5.tcyr";
+
+# -> writer: the hex constant `name` of the test file `path`: `var NAME = "..."` on one line.
+fn real(path, name): i64 {
+    var n = 0;
+    var t = file_read_whole(path, &n);
+    if (t == 0) { cg_die("cannot read", path); }
+    var k = cg_new(0);
+    cg_raw(k, "\nvar ", 5);
+    cg_raw(k, name, strlen(name));
+    cg_raw(k, " = \"", 4);
+    var l = cg_len(k);
+    var i = 0;
+    while (i + l < n) {
+        if (memeq(t + i, cg_ptr(k), l) == 1) {
+            var e = i + l;
+            while (e < n && load8(t + e) != 34) { e = e + 1; }
+            store8(t + e, 0);
+            return cg_from_hex(t + i + l);
+        }
+        i = i + 1;
+    }
+    cg_die("no such constant:", name);
+    return 0;
+}
+
+# The field `name` of the finished evidence `w`, laid out as `q` says.
+fn at(q, w, name): i64 { return cg_ptr(w) + tg_at(q, name); }
+fn hex_at(q, w, name): i64 { return cg_hexstr(cg_from(at(q, w, name), tg_size(q, name))); }
+fn all_are(p, n, v): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) != v) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Give `q` the fields of the real `w` that are its machine's own: `names`, one space between them.
+fn take(q, w, names): i64 {
+    var one[64];
+    var n = 0;
+    var i = 0;
+    while (1 == 1) {
+        var c = load8(names + i);
+        if (c != 32 && c != 0) {
+            store8(&one + n, c);
+            n = n + 1;
+        } else {
+            store8(&one + n, 0);
+            tg_set(q, &one, hex_at(q, w, &one));
+            n = 0;
+        }
+        if (c == 0) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A real quote against the builder's own: `q` is a fresh one of the same version and body type. `more` are
+# fields of the longer bodies to take over.
+fn real_quote(w, q, more, what): i64 {
+    test_group(what);
+    # The authentication data is 32 octets in all of them, and the certificates run to the end.
+    var c = tg_at(q, "CERT_DATA");
+    tg_swap(q, "CERT_DATA", cg_from(cg_ptr(w) + c, cg_len(w) - c));
+    # Not taken over: versions, types, sizes, the key type, Intel's vendor ID, MRSIGNER, ISVPRODID and
+    # ATTRIBUTES, the authentication data, and all that is zero (MRSIGNERSEAM, the reserved ones, ...).
+    take(q, w, "USER_DATA TEE_TCB_SVN MRSEAM TDATTRIBUTES XFAM MRTD MRCONFIGID RTMR0 RTMR1 RTMR2 RTMR3");
+    take(q, w, "REPORTDATA QUOTE_SIGNATURE ATTESTATION_KEY QE_REPORT_SIGNATURE");
+    take(q, w, "QE.CPUSVN QE.MRENCLAVE QE.ISVSVN QE.REPORTDATA");
+    if (load8(more) != 0) { take(q, w, more); }
+    var b = tg_make(q);
+    assert_eq(cg_len(b), cg_len(w), "the same length");
+    assert_streq(cg_sum(b), cg_sum(w), "from its values the builder makes the same bytes");
+
+    var ak = at(q, w, "ATTESTATION_KEY");
+    var x = cg_from(ak, 64);
+    cg_raw(x, at(q, w, "AUTH_DATA"), tg_size(q, "AUTH_DATA"));
+    var h[32];
+    sha256(cg_ptr(x), cg_len(x), &h);
+    assert_eq(memeq(&h, at(q, w, "QE.REPORTDATA"), 32), 1, "the QE report vouches for the attestation key");
+    assert_eq(all_are(at(q, w, "QE.REPORTDATA") + 32, 32, 0), 1, "  ...in the first 32 of the 64 octets");
+    assert_eq(ecdsa_p256_verify(ak, cg_ptr(w), tg_at(q, "SIGNATURE_SIZE"), at(q, w, "QUOTE_SIGNATURE")), 1,
+      "the attestation key signed all up to SIGNATURE_SIZE");
+    var chain[64];
+    memset(&chain, 0, 64);
+    assert_eq(pem_decode_certs(at(q, w, "CERT_DATA"), tg_size(q, "CERT_DATA"), &chain, 4), 3,
+      "three certificates in PEM");
+    var pck = x509_cert_alloc();
+    assert_eq(x509_parse(load64(&chain), load64(&chain + 8), pck), 1, "  the first parses");
+    assert_eq(ecdsa_p256_verify(x509_cert_pubkey(pck), at(q, w, "QE.CPUSVN"), 384,
+        at(q, w, "QE_REPORT_SIGNATURE")), 1, "  ...and its key signed the QE report's 384 octets");
+    # The processor refuses a TD whose XFAM lacks x87 or SSE state (bits 0 and 1).
+    assert_eq(load8(at(q, w, "XFAM")) & 3, 3, "XFAM has its two fixed bits");
+    assert_eq(load8(at(q, w, "TDATTRIBUTES")) & 1, 0, "the TD is not a DEBUG one");
+    return q;
+}
+
+fn run_real(): i64 {
+    var k = cg_key(CG_P256, "teegen test");
+    var none = cg_new(0);
+    var w = real(REAL, "TDX_QUOTE_HEX");
+    real_quote(w, tg_tdx(4, TG_TD10, k, k, none), "", "a real version 4 quote");
+    w = real(REAL5, "REAL_TD15_HEX");
+    var q = real_quote(w, tg_tdx(5, TG_TD15, k, k, none), "TEE_TCB_SVN_2", "a real version 5 quote, TDX 1.5 body");
+    # A module updated while the TD ran: the same version, a higher SVN in the first octet.
+    assert_eq(load8(at(q, w, "TEE_TCB_SVN")), 7, "TEE_TCB_SVN: 7 when the TD was launched");
+    assert_eq(load8(at(q, w, "TEE_TCB_SVN_2")), 13, "TEE_TCB_SVN_2: 13 now");
+    w = real(REAL5, "REAL_TD15EX_HEX");
+    q = real_quote(w, tg_tdx(5, TG_TD15EX, k, k, none), "TEE_TCB_SVN_2 TD_ID", "a real version 5 quote, extended body");
+    # Its MRCONFIGID is 01, 32 octets of a digest and 15 zeros, the shape Phala's dstack writes; MROWNER
+    # and MROWNERCONFIG after it are zero.
+    assert_eq(load8(at(q, w, "MRCONFIGID")), 1, "MRCONFIGID starts with 01");
+    assert_eq(all_are(at(q, w, "MRCONFIGID") + 33, 15, 0), 1, "  ...and ends in 15 zeros");
+
+    test_group("a real SEV-SNP report and its VCEK");
+    w = real(REAL, "SNP_REPORT_HEX");
+    var vk = cg_key(CG_P384, "teegen test");
+    q = tg_snp(vk, "0200000000000544", "00");
+    take(q, w, "GUEST_SVN POLICY PLATFORM_INFO REPORT_DATA MEASUREMENT HOST_DATA REPORT_ID CHIP_ID");
+    take(q, w, "CURRENT_BUILD CURRENT_MINOR COMMITTED_BUILD COMMITTED_MINOR SIGNATURE_R SIGNATURE_S");
+    var b = tg_make(q);
+    assert_eq(cg_len(w), 1184, "1,184 octets");
+    assert_eq(cg_len(b), 1184, "  the builder's too");
+    assert_eq(load8(at(q, w, "CURRENT_MAJOR")), 1, "firmware 1.49.3: CURRENT_MAJOR");
+    assert_eq(load8(at(q, w, "CURRENT_MINOR")), 49, "  ...CURRENT_MINOR");
+    assert_eq(load8(at(q, w, "CURRENT_BUILD")), 3, "  ...CURRENT_BUILD");
+    assert_streq(cg_sum(b), cg_sum(w), "from its values the builder makes the same bytes");
+    # Its certificate has AMD's extensions and no others. They run from octet 497 to the TBS's end.
+    var der = real(REAL, "VCEK_DER_HEX");
+    var x = tg_amd_exts(hex_at(q, w, "REPORTED_TCB"), hex_at(q, w, "CHIP_ID"));
+    assert_eq(cg_len(x), 274, "from REPORTED_TCB and CHIP_ID: 274 octets of extensions");
+    assert_eq(memeq(cg_ptr(x), cg_ptr(der) + 497, 274), 1, "  ...the ones in the real certificate");
+    var pk = real(REAL, "VCEK_PUB_HEX");
+    var s[96];
+    var i = 0;
+    while (i < 48) {
+        store8(&s + 47 - i, load8(at(q, w, "SIGNATURE_R") + i));
+        store8(&s + 95 - i, load8(at(q, w, "SIGNATURE_S") + i));
+        i = i + 1;
+    }
+    assert_eq(ecdsa_p384_verify(cg_ptr(pk), cg_ptr(w), tg_at(q, "SIGNATURE_R"), &s), 1,
+      "its key signed all up to SIGNATURE_R");
+    return 0;
+}
+
+# The documents' offsets that the sizes have to add up to.
+fn off(q, name, want): i64 { return assert_eq(tg_at(q, name), want, name); }
+
+fn run_offsets(): i64 {
+    var k = cg_key(CG_P256, "teegen test");
+    var none = cg_new(0);
+    test_group("offsets: SGX quote, header 48 and body 384 octets");
+    var q = tg_sgx(k, k, none);
+    off(q, "QE_VENDOR_ID", 12);
+    off(q, "CPUSVN", 48);
+    off(q, "MISCSELECT", 48 + 16);
+    off(q, "ATTRIBUTES", 48 + 48);
+    off(q, "MRENCLAVE", 48 + 64);
+    off(q, "MRSIGNER", 48 + 128);
+    off(q, "ISVPRODID", 48 + 256);
+    off(q, "ISVSVN", 48 + 258);
+    off(q, "REPORTDATA", 48 + 320);
+    off(q, "SIGNATURE_SIZE", 432);
+    off(q, "QE.CPUSVN", 436 + 128);
+    off(q, "QE_REPORT_SIGNATURE", 436 + 512);
+    off(q, "AUTH_SIZE", 436 + 576);
+    off(q, "CERT_TYPE", 436 + 578 + 32);
+    test_group("offsets: TD quote body");
+    q = tg_tdx(5, TG_TD15EX, k, k, none);
+    off(q, "BODY_TYPE", 48);
+    off(q, "TEE_TCB_SVN", 54);
+    off(q, "MRSIGNERSEAM", 54 + 64);
+    off(q, "TDATTRIBUTES", 54 + 120);
+    off(q, "MRTD", 54 + 136);
+    off(q, "RTMR0", 54 + 328);
+    off(q, "REPORTDATA", 54 + 520);
+    off(q, "TEE_TCB_SVN_2", 54 + 584);
+    off(q, "TD_ID", 54 + 649);
+    off(q, "SIGNATURE_SIZE", 54 + 885);
+    test_group("offsets: SEV-SNP report");
+    q = tg_snp(cg_key(CG_P384, "teegen test"), "00", "00");
+    off(q, "POLICY", 0x08);
+    off(q, "FAMILY_ID", 0x10);
+    off(q, "VMPL", 0x30);
+    off(q, "SIGNATURE_ALGO", 0x34);
+    off(q, "CURRENT_TCB", 0x38);
+    off(q, "KEY_INFO", 0x48);
+    off(q, "RESERVED_4C", 0x4C);
+    off(q, "REPORT_DATA", 0x50);
+    off(q, "MEASUREMENT", 0x90);
+    off(q, "HOST_DATA", 0xC0);
+    off(q, "ID_KEY_DIGEST", 0xE0);
+    off(q, "AUTHOR_KEY_DIGEST", 0x110);
+    off(q, "REPORT_ID", 0x140);
+    off(q, "REPORT_ID_MA", 0x160);
+    off(q, "REPORTED_TCB", 0x180);
+    off(q, "RESERVED_188", 0x188);
+    off(q, "CHIP_ID", 0x1A0);
+    off(q, "COMMITTED_TCB", 0x1E0);
+    off(q, "CURRENT_BUILD", 0x1E8);
+    off(q, "CURRENT_MINOR", 0x1E9);
+    off(q, "CURRENT_MAJOR", 0x1EA);
+    off(q, "RESERVED_1EB", 0x1EB);
+    off(q, "COMMITTED_BUILD", 0x1EC);
+    off(q, "COMMITTED_MINOR", 0x1ED);
+    off(q, "COMMITTED_MAJOR", 0x1EE);
+    off(q, "RESERVED_1EF", 0x1EF);
+    off(q, "LAUNCH_TCB", 0x1F0);
+    off(q, "RESERVED_1F8", 0x1F8);
+    off(q, "SIGNATURE_R", 0x2A0);
+    off(q, "SIGNATURE_S", 0x2E8);
+    off(q, "RESERVED_330", 0x330);
+    return 0;
+}
+
+# sigil's pointer `p` to a field of the evidence `w` is where the builder put it.
+fn same(q, w, p, name): i64 { return assert_eq(p - cg_ptr(w), tg_at(q, name), name); }
+
+fn sgx(w): i64 {
+    var q = sgx_quote_alloc();
+    if (sgx_quote_parse(cg_ptr(w), cg_len(w), q) != 1) { return 0; }
+    return q;
+}
+# verify_full's answer for quote `w`; -1 when it does not parse.
+fn sgx_full(w, p): i64 {
+    var q = sgx(w);
+    if (q == 0) { return 0 - 1; }
+    return sgx_quote_verify_full(q, cg_ptr(tg_root(p)), cg_len(tg_root(p)), CG_NOW);
+}
+# The three signature checks alone, whoever the quoting enclave is.
+fn sgx_sigs(w, p): i64 {
+    var q = sgx(w);
+    if (q == 0) { return 0 - 1; }
+    return _sgx_quote_sigs_ok(q, cg_pub(tg_leaf_key(p)) + 1);
+}
+
+fn run_sgx(): i64 {
+    var p = tg_intel_pki();
+    var ak = cg_key(CG_P256, "teegen test ak");
+    var pck = tg_leaf_key(p);
+    test_group("SGX quote, version 3: good");
+    var b = tg_sgx(ak, pck, tg_pem(p));
+    var w = tg_make(b);
+    assert_streq(cg_sum(tg_make(tg_sgx(ak, pck, tg_pem(p)))), cg_sum(w), "the same calls give the same bytes");
+    var q = sgx(w);
+    assert(q != 0, "parses");
+    if (q == 0) { return 0; }
+    assert_eq(sgx_full(w, p), 1, "verifies to its root");
+    assert_eq(sgx_quote_verify_with_pck(q, cg_pub(pck) + 1), 1, "  ...and under its PCK");
+    assert_eq(sgx_quote_is_debug(q), 0, "not a DEBUG enclave");
+    same(b, w, sgx_quote_report_body_ptr(q), "CPUSVN");
+    same(b, w, sgx_quote_attributes_ptr(q), "ATTRIBUTES");
+    same(b, w, sgx_quote_mr_enclave_ptr(q), "MRENCLAVE");
+    same(b, w, sgx_quote_mr_signer_ptr(q), "MRSIGNER");
+    same(b, w, sgx_quote_report_data_ptr(q), "REPORTDATA");
+    same(b, w, sgx_quote_ecdsa_sig_ptr(q), "QUOTE_SIGNATURE");
+    same(b, w, sgx_quote_ak_ptr(q), "ATTESTATION_KEY");
+    same(b, w, sgx_quote_qe_vendor_id_ptr(q), "QE_VENDOR_ID");
+    same(b, w, sgx_quote_qe_report_ptr(q), "QE.CPUSVN");
+    same(b, w, sgx_quote_qe_attributes_ptr(q), "QE.ATTRIBUTES");
+    same(b, w, sgx_quote_qe_mr_signer_ptr(q), "QE.MRSIGNER");
+    same(b, w, sgx_quote_qe_report_sig_ptr(q), "QE_REPORT_SIGNATURE");
+    same(b, w, sgx_quote_qe_auth_data_ptr(q), "AUTH_DATA");
+    same(b, w, sgx_quote_cert_data_ptr(q), "CERT_DATA");
+    assert_eq(sgx_quote_isv_prod_id(q), 42, "ISVPRODID");
+    assert_eq(sgx_quote_isv_svn(q), 7, "ISVSVN");
+    assert_eq(sgx_quote_qe_isv_prod_id(q), 1, "QE.ISVPRODID");
+    assert_eq(sgx_quote_qe_isv_svn(q), 8, "QE.ISVSVN");
+    tg_num(b, "QE.MISCSELECT", 0x01020304);
+    tg_num(b, "QE.ISVPRODID", 0x0506);
+    q = sgx(tg_make(b));
+    assert_eq(sgx_quote_qe_misc_select(q), 0x01020304, "QE.MISCSELECT, a number that is not a palindrome");
+    assert_eq(sgx_quote_qe_isv_prod_id(q), 0x0506, "  ...and QE.ISVPRODID");
+
+    test_group("SGX quote, version 3: refused");
+    assert_eq(sgx_full(cg_flip(w, tg_at(b, "MRENCLAVE")), p), 0, "MRENCLAVE changed after signing");
+    assert_eq(sgx_full(cg_flip(w, tg_at(b, "QE.ISVSVN")), p), 0, "the QE report changed after signing");
+    assert_eq(sgx_full(cg_flip(w, tg_at(b, "CERT_SIZE")), p), 0 - 1, "a wrong CERT_SIZE does not parse");
+    b = tg_set(tg_sgx(ak, pck, tg_pem(p)), "QE.MRSIGNER", TG_TDQE_MRSIGNER);
+    w = tg_make(b);
+    assert_eq(sgx_sigs(w, p), 1, "the TD-QE's MRSIGNER: every signature good");
+    assert_eq(sgx_full(w, p), 0, "  ...refused, it is not the QE3");
+    w = tg_make(tg_ak(tg_sgx(ak, pck, tg_pem(p)), cg_key(CG_P256, "teegen test attacker")));
+    assert_eq(sgx_full(w, p), 0, "another attestation key, the QE report still the first one's: refused");
+    q = sgx(w);
+    assert_eq(ecdsa_p256_verify(sgx_quote_ak_ptr(q), cg_ptr(w), 432, sgx_quote_ecdsa_sig_ptr(q)), 1,
+      "  ...though that key signed it");
+
+    test_group("fields of another length");
+    b = tg_swap(tg_sgx(ak, pck, tg_pem(p)), "AUTH_DATA", cg_from("20 octets of auth ..", 20));
+    w = tg_make(b);
+    assert_eq(sgx_full(w, p), 1, "20 octets of authentication data verify");
+    assert_eq(sgx_quote_qe_auth_data_len(sgx(w)), 20, "  ...AUTH_SIZE says so");
+    b = tg_num(tg_sgx(ak, pck, tg_pem(p)), "AUTH_SIZE", 31);
+    assert_eq(sgx_full(tg_make(b), p), 0 - 1, "a size the test sets stays: AUTH_SIZE 31 does not parse");
+    return 0;
+}
+
+fn tdx(w): i64 {
+    var q = tdx_quote_alloc();
+    if (tdx_quote_parse(cg_ptr(w), cg_len(w), q) != 1) { return 0; }
+    return q;
+}
+fn tdx_full(w, p): i64 {
+    var q = tdx(w);
+    if (q == 0) { return 0 - 1; }
+    return tdx_quote_verify_full(q, cg_ptr(tg_root(p)), cg_len(tg_root(p)), CG_NOW);
+}
+
+fn tdx_common(b, w, q): i64 {
+    if (q == 0) { return assert(0, "sigil's pointers: the quote does not parse"); }
+    same(b, w, tdx_quote_td_body_ptr(q), "TEE_TCB_SVN");
+    same(b, w, tdx_quote_tee_tcb_svn_ptr(q), "TEE_TCB_SVN");
+    same(b, w, tdx_quote_mrseam_ptr(q), "MRSEAM");
+    same(b, w, tdx_quote_mrseamsigner_ptr(q), "MRSIGNERSEAM");
+    same(b, w, tdx_quote_seam_attributes_ptr(q), "SEAMATTRIBUTES");
+    same(b, w, tdx_quote_td_attributes_ptr(q), "TDATTRIBUTES");
+    same(b, w, tdx_quote_xfam_ptr(q), "XFAM");
+    same(b, w, tdx_quote_mrtd_ptr(q), "MRTD");
+    same(b, w, tdx_quote_mrconfigid_ptr(q), "MRCONFIGID");
+    same(b, w, tdx_quote_mrowner_ptr(q), "MROWNER");
+    same(b, w, tdx_quote_mrownerconfig_ptr(q), "MROWNERCONFIG");
+    same(b, w, tdx_quote_rtmr0_ptr(q), "RTMR0");
+    same(b, w, tdx_quote_rtmr1_ptr(q), "RTMR1");
+    same(b, w, tdx_quote_rtmr2_ptr(q), "RTMR2");
+    same(b, w, tdx_quote_rtmr3_ptr(q), "RTMR3");
+    same(b, w, tdx_quote_report_data_ptr(q), "REPORTDATA");
+    same(b, w, tdx_quote_ecdsa_sig_ptr(q), "QUOTE_SIGNATURE");
+    same(b, w, tdx_quote_ak_ptr(q), "ATTESTATION_KEY");
+    same(b, w, tdx_quote_qe_vendor_id_ptr(q), "QE_VENDOR_ID");
+    same(b, w, tdx_quote_qe_report_ptr(q), "QE.CPUSVN");
+    same(b, w, tdx_quote_qe_attributes_ptr(q), "QE.ATTRIBUTES");
+    same(b, w, tdx_quote_qe_mr_signer_ptr(q), "QE.MRSIGNER");
+    same(b, w, tdx_quote_qe_report_sig_ptr(q), "QE_REPORT_SIGNATURE");
+    same(b, w, tdx_quote_qe_auth_data_ptr(q), "AUTH_DATA");
+    return same(b, w, tdx_quote_cert_data_ptr(q), "CERT_DATA");
+}
+
+fn run_tdx(): i64 {
+    var p = tg_intel_pki();
+    var ak = cg_key(CG_P256, "teegen test ak");
+    var pck = tg_leaf_key(p);
+    var pem = tg_pem(p);
+    test_group("TDX quote, version 4: good");
+    var b = tg_tdx(4, TG_TD10, ak, pck, pem);
+    var w = tg_make(b);
+    var q = tdx(w);
+    assert(q != 0, "parses");
+    if (q == 0) { return 0; }
+    assert_eq(tdx_full(w, p), 1, "verifies to its root");
+    tdx_common(b, w, q);
+    assert_eq(tdx_quote_qe_isv_prod_id(q), 2, "QE.ISVPRODID");
+    assert_eq(tdx_quote_qe_isv_svn(q), 4, "QE.ISVSVN");
+    assert_eq(tdx_quote_qe_misc_select(tdx(tg_make(tg_num(b, "QE.MISCSELECT", 0x01020304)))), 0x01020304,
+      "QE.MISCSELECT");
+
+    test_group("TDX quote, version 4: refused");
+    assert_eq(tdx_full(cg_flip(w, tg_at(b, "MRTD")), p), 0, "MRTD changed after signing");
+    w = tg_make(tg_set(tg_tdx(4, TG_TD10, ak, pck, pem), "QE.MRSIGNER", TG_QE3_MRSIGNER));
+    assert_eq(_tdx_quote_sigs_ok(tdx(w), cg_pub(pck) + 1), 1, "the QE3's MRSIGNER: every signature good");
+    assert_eq(tdx_full(w, p), 0, "  ...refused, it is not the TD-QE");
+    b = tg_tdx(4, TG_TD10, ak, pck, pem);
+    tg_drop(tg_drop(b, "OUTER_TYPE"), "OUTER_SIZE");
+    assert_eq(tdx_full(tg_make(b), p), 0 - 1, "without the type 6 certification data it does not parse");
+    var ak384 = cg_key(CG_P384, "teegen test ak");
+    b = tg_tdx(4, TG_TD10, ak384, pck, pem);
+    w = tg_make(b);
+    assert_eq(ecdsa_p384_verify(at(b, w, "ATTESTATION_KEY"), cg_ptr(w), 632, at(b, w, "QUOTE_SIGNATURE")), 1,
+      "a P-384 attestation key signs its quote");
+    assert_eq(load8(cg_ptr(w) + 2), 3, "  ...ATT_KEY_TYPE 3");
+    assert_eq(tdx_full(w, p), 0 - 1, "  ...which sigil does not take");
+
+    test_group("TDX quote, version 5: good");
+    w = tg_make(tg_tdx(5, TG_TD10, ak, pck, pem));
+    assert_eq(tdx_full(w, p), 1, "a TDX 1.0 body");
+    b = tg_tdx(5, TG_TD15, ak, pck, pem);
+    w = tg_make(b);
+    assert_eq(tdx_full(w, p), 1, "a TDX 1.5 body");
+    tdx_common(b, w, tdx(w));
+    b = tg_tdx(5, TG_TD15EX, ak, pck, pem);
+    w = tg_make(b);
+    q = tdx(w);
+    assert_eq(tdx_full(w, p), 1, "an extended TDX 1.5 body");
+    tdx_common(b, w, q);
+    if (q == 0) { return 0; }
+    same(b, w, tdx_quote_tee_tcb_svn2_ptr(q), "TEE_TCB_SVN_2");
+    same(b, w, tdx_quote_mrservicetd_ptr(q), "MRSERVICETD");
+    same(b, w, tdx_quote_vmid_ptr(q), "VMID");
+    same(b, w, tdx_quote_td_id_ptr(q), "TD_ID");
+    same(b, w, tdx_quote_dev_info_ptr(q), "DEV_INFO");
+    same(b, w, tdx_quote_init_servtd_hash_ptr(q), "INIT_SERVTD_HASH");
+    same(b, w, tdx_quote_init_servtd_attributes_ptr(q), "INIT_SERVTD_ATTR");
+    same(b, w, tdx_quote_init_cpu_svn_ptr(q), "INIT_CPUSVN");
+    same(b, w, tdx_quote_init_tee_tcb_svn_ptr(q), "INIT_TEE_TCB_SVN");
+    same(b, w, tdx_quote_init_fmspc_ptr(q), "INIT_FMSPC");
+    same(b, w, tdx_quote_cur_servtd_hash_ptr(q), "CUR_SERVTD_HASH");
+    same(b, w, tdx_quote_cur_servtd_attributes_ptr(q), "CUR_SERVTD_ATTR");
+
+    test_group("TDX quote, version 5: refused");
+    assert_eq(tdx_full(cg_flip(w, tg_at(b, "CUR_SERVTD_ATTR") + 7), p), 0, "the body's last octet changed");
+    b = tg_num(tg_tdx(5, TG_TD15, ak, pck, pem), "BODY_TYPE", TG_TD10);
+    w = tg_make(b);
+    assert_eq(ecdsa_p256_verify(at(b, w, "ATTESTATION_KEY"), cg_ptr(w), 54 + 648, at(b, w, "QUOTE_SIGNATURE")), 1,
+      "a TDX 1.5 body said to be a TDX 1.0 one, and signed so");
+    assert_eq(tdx_full(w, p), 0 - 1, "  ...does not parse");
+    b = tg_num(tg_tdx(5, TG_TD15, ak, pck, pem), "BODY_SIZE", 647);
+    assert_eq(tdx_full(tg_make(b), p), 0 - 1, "nor does one that says it has 647 octets");
+    return 0;
+}
+
+fn snp(w): i64 {
+    var r = snp_report_alloc();
+    if (snp_report_parse(cg_ptr(w), cg_len(w), r) != 1) { return 0; }
+    return r;
+}
+fn snp_full(w, p): i64 {
+    var r = snp(w);
+    if (r == 0) { return 0 - 1; }
+    var pem = tg_pem(p);
+    var root = tg_root(p);
+    return snp_report_verify_full(r, cg_ptr(pem), cg_len(pem), cg_ptr(root), cg_len(root), CG_NOW);
+}
+
+fn run_snp(): i64 {
+    var tcb = "03000000000008d1";                # BOOT_LOADER 3, SNP 8, MICROCODE 0xD1
+    var p = tg_amd_pki(tcb, "a5");
+    var vk = tg_leaf_key(p);
+    test_group("SEV-SNP report, version 2: good");
+    var b = tg_snp(vk, tcb, "a5");
+    var w = tg_make(b);
+    var r = snp(w);
+    assert(r != 0, "parses");
+    if (r == 0) { return 0; }
+    assert_eq(snp_full(w, p), 1, "verifies to its root");
+    same(b, w, snp_report_family_id_ptr(r), "FAMILY_ID");
+    same(b, w, snp_report_image_id_ptr(r), "IMAGE_ID");
+    same(b, w, snp_report_data_ptr(r), "REPORT_DATA");
+    same(b, w, snp_report_measurement_ptr(r), "MEASUREMENT");
+    same(b, w, snp_report_host_data_ptr(r), "HOST_DATA");
+    same(b, w, snp_report_id_key_digest_ptr(r), "ID_KEY_DIGEST");
+    same(b, w, snp_report_author_key_digest_ptr(r), "AUTHOR_KEY_DIGEST");
+    same(b, w, snp_report_report_id_ptr(r), "REPORT_ID");
+    same(b, w, snp_report_report_id_ma_ptr(r), "REPORT_ID_MA");
+    same(b, w, snp_report_chip_id_ptr(r), "CHIP_ID");
+    same(b, w, snp_report_sig_r_ptr(r), "SIGNATURE_R");
+    same(b, w, snp_report_sig_s_ptr(r), "SIGNATURE_S");
+    tg_num(b, "GUEST_SVN", 0x01020304);
+    tg_num(b, "VMPL", 3);
+    tg_num(b, "POLICY", 0x3001f);
+    tg_num(b, "PLATFORM_INFO", 0x25);
+    tg_set(b, "CURRENT_TCB", "04000000000009d2");
+    w = tg_make(b);
+    r = snp(w);
+    assert_eq(snp_full(w, p), 1, "with other values it is signed again");
+    assert_eq(snp_report_guest_svn(r), 0x01020304, "GUEST_SVN");
+    assert_eq(snp_report_vmpl(r), 3, "VMPL");
+    assert_eq(snp_report_policy(r), 0x3001f, "POLICY");
+    assert_eq(snp_report_platform_info(r), 0x25, "PLATFORM_INFO");
+    assert_eq(snp_report_current_tcb(r), 0xd209000000000004, "CURRENT_TCB");
+    assert_eq(snp_report_reported_tcb(r), 0xd108000000000003, "REPORTED_TCB");
+
+    test_group("SEV-SNP report, version 2: refused");
+    assert_eq(snp_full(cg_flip(w, tg_at(b, "MEASUREMENT")), p), 0, "MEASUREMENT changed after signing");
+    assert_eq(snp_full(cg_flip(w, tg_at(b, "SIGNATURE_S")), p), 0, "a bit of the signature changed");
+    var other = tg_new_leaf(p, vk, tg_amd_exts("03000000000008d0", "a5"));
+    assert_eq(snp_full(w, other), 0, "the VCEK's certificate is for an older microcode");
+    other = tg_new_leaf(p, vk, tg_amd_exts(tcb, "a4"));
+    assert_eq(snp_full(w, other), 0, "  ...for another chip");
+    other = tg_new_leaf(p, vk, 0);
+    assert_eq(snp_full(w, other), 0, "  ...has none of AMD's extensions");
+    w = tg_make(tg_num(tg_snp(vk, tcb, "a5"), "VERSION", 3));
+    assert_eq(snp_full(w, p), 0 - 1, "version 3 does not parse");
+    return 0;
+}
+
+# A mistake in a test must end it, not give it other evidence than it asked for. Each runs in a child,
+# whose message shows above its row. 0 from the child means that nothing stopped it.
+fn mistake(which): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    var pid = sys_fork();
+    if (pid < 0) { return 3000; }
+    if (pid == 0) {
+        var k = cg_key(CG_P256, "teegen test");
+        var none = cg_new(0);
+        var q = tg_sgx(k, k, none);
+        if (which == 1) { tg_set(q, "MRENCLAV", "aa"); }
+        if (which == 2) { tg_set(q, "MRENCLAVE", "aabb"); }
+        if (which == 3) { tg_num(q, "ISVSVN", 65536); }
+        if (which == 4) { tg_at(q, "BODY_TYPE"); }
+        if (which == 5) { tg_tdx(4, TG_TD15, k, k, none); }
+        if (which == 6) { tg_snp(k, "00", "00"); }
+        if (which == 7) { tg_make(tg_ak(q, cg_key(CG_P384, "teegen test"))); }
+        if (which == 8) { tg_make(none); }
+        sys_exit(0);
+    }
+    return test_reap(pid, 10000);
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    return 1;
+    #endif
+}
+fn run_mistakes(): i64 {
+    test_group("a mistake ends the test with status 1");
+    #ifdef CYRIUS_TARGET_WIN
+    println("  SKIP: needs fork");
+    return 0;
+    #endif
+    assert_eq(mistake(1), 1, "a field that is not there");
+    assert_eq(mistake(2), 1, "a value of the wrong length");
+    assert_eq(mistake(3), 1, "a number that does not fit");
+    assert_eq(mistake(4), 1, "a version 5 field in a version 3 quote");
+    assert_eq(mistake(5), 1, "a TDX 1.5 body in version 4");
+    assert_eq(mistake(6), 1, "a P-256 VCEK");
+    assert_eq(mistake(7), 1, "an attestation key of another kind");
+    assert_eq(mistake(8), 1, "something that is no quote");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+    run_offsets();
+    run_real();
+    run_sgx();
+    run_tdx();
+    run_snp();
+    run_mistakes();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

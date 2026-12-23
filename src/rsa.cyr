@@ -1,6 +1,6 @@
 # rsa.cyr -- RSA signatures (RFC 8017): PKCS#1 v1.5 (§8.2 / §9.2) and PSS
-# (§8.1 / §9.1), verification and signing, SHA-256 / SHA-384 (plus SHA-512
-# v1.5 verify for X.509 links), and RSA public / private key DER parsing.
+# (§8.1 / §9.1), verification and signing, SHA-256 / SHA-384 (SHA-512:
+# verification only), and RSA public / private key DER parsing.
 #
 # VERIFY recovers `m = s^e mod n` from the signature with the PUBLIC key (n, e)
 # and checks the encoding. Every operand is public, so it runs on the bignum
@@ -988,15 +988,15 @@ fn rsa_pkcs1v15_sign_sha384(key, msg, msg_len, sig_out): i64 {
 }
 
 # ================================================================
-# RSASSA-PSS (RFC 8017 §8.1 / §9.1), SHA-256 and SHA-384 (3.6.5)
+# RSASSA-PSS (RFC 8017 §8.1 / §9.1), SHA-256 and SHA-384 (3.6.5), and SHA-512 to verify (3.16.0)
 # ================================================================
 # The modern TLS 1.3 RSA signature scheme (`rsa_pss_rsae_sha256` /
 # `_sha384`, RFC 8446 §4.2.3). MGF1 uses the SAME hash as the message
 # digest. Sign uses a fresh random salt of length hLen (the TLS 1.3
-# convention; equals the digest length). Verify is salt-length-agnostic
-# (EMSA-PSS-VERIFY recovers the salt from the 0x01 separator in DB), so
-# it accepts any conformant salt length — matching OpenSSL's
-# RSA_PSS_SALTLEN_AUTO.
+# convention; equals the digest length). Verify takes that salt length only,
+# as RFC 8446 §4.2.3 requires and as sigil's certificates state it: until
+# 3.16.0 it took whatever length the signature had been made with (OpenSSL's
+# RSA_PSS_SALTLEN_AUTO).
 #
 # SCOPE / TIMING: PSS verify is entirely public (signature, public key).
 # PSS sign reuses `_rsa_raw_sign` (blinding + CRT + verify-after-sign, the
@@ -1006,23 +1006,24 @@ fn rsa_pkcs1v15_sign_sha384(key, msg, msg_len, sig_out): i64 {
 # zeroization beyond the raw signer's own is required. The public PSS
 # signers burn the stack after signing, as the v1.5 signers do.
 
-# hLen for a hash id: 0 = SHA-256 (32), 1 = SHA-384 (48).
+# hLen for a hash id: 0 = SHA-256 (32), 1 = SHA-384 (48), 2 = SHA-512 (64, verify only).
 fn _rsa_pss_hlen(hid): i64 {
     if (hid == 1) { return 48; }
+    if (hid == 2) { return 64; }
     return 32;
 }
 
 # Dispatch hash by id into `out` (hLen bytes).
 fn _rsa_pss_hash(hid, msg, msg_len, out): i64 {
     if (hid == 1) { sha384(msg, msg_len, out); return 48; }
+    if (hid == 2) { sha512(msg, msg_len, out); return 64; }
     sha256(msg, msg_len, out);
     return 32;
 }
 
 # PSS scratch. Verify: emLen <= 1024 (RSA-8192, 3.14.0); dbLen = emLen-hLen-1 <= 1023.
-# Sign: emLen <= 512 (RSA-4096). The M' buffer holds (8 zero octets) || mHash || salt: for
-# verify the recovered salt can be as long as dbLen - 1, so size for the worst case
-# (8 + hLen + 1024 - hLen - 2 = 1,030).
+# Sign: emLen <= 512 (RSA-4096). The M' buffer holds (8 zero octets) || mHash || salt, the salt as
+# long as the hash: 8 + 64 + 64 at most.
 # 3.12.6: the whole PSS workspace is now function-scope (per-call, therefore
 # per-thread) — no lane, no 63-lane ceiling. It was banked across `cbank()`
 # lanes (quirk #1); with two threads on one lane, PSS verify accepted 798 of
@@ -1033,12 +1034,11 @@ fn _rsa_pss_hash(hid, msg, msg_len, out): i64 {
 # they need no wipe — only privacy. The SECRET residue is `_rsa_raw_sign`'s,
 # wiped in its own frames and by the sign entry points' stack burn.
 #   `_rsa_mgf1`            seedc/blk       136 B   (shared by sign + verify)
-#   `_rsa_emsa_pss_verify` dbmask/db/M'/H  3,152 B
+#   `_rsa_emsa_pss_verify` dbmask/db/M'/H  2,248 B
 #   `_rsa_pss_verify`      EM + mHash      1,088 B
 #   `_rsa_pss_sign`        6 buffers       2,264 B
 # 12 banked globals deleted = 196,096 B (191.5 KiB) of .bss, replaced by 14
-# function-scope buffers totalling 6,640 B per call (4,664 B until 3.14.0
-# sized verify for RSA-8192).
+# function-scope buffers totalling 5,736 B per call.
 
 # MGF1 (RFC 8017 §B.2.1) with the id-`hid` hash. Writes `mask_len` bytes
 # of mask to `mask_out`. seed is `seed_len` bytes.
@@ -1102,22 +1102,23 @@ fn _rsa_pss_rand(out, n): i64 {
 }
 
 # EMSA-PSS-VERIFY (RFC 8017 §9.1.2) on the `emlen`-byte encoded message
-# at `em` (embits = modBits-1). `mhash` is the hLen-byte message digest.
-# Salt-length-agnostic. Returns 1 if consistent, else 0.
+# at `em` (embits = modBits-1). `mhash` is the hLen-byte message digest, and
+# the salt must be hLen bytes too (3.16.0). Returns 1 if consistent, else 0.
 fn _rsa_emsa_pss_verify(hid, em, emlen, embits, mhash, hlen): i64 {
     # Step 4: rightmost octet must be 0xbc.
     if ((load8(em + emlen - 1) & 0xFF) != 0xbc) { return 0; }
 
+    # DB = PS (zero octets) || 0x01 || salt; step 3 asks for room for the last two.
     var dblen = emlen - hlen - 1;
-    if (dblen < 1) { return 0; }
+    var pslen = dblen - 1 - hlen;
+    if (pslen < 0) { return 0; }
     var hptr = em + dblen;                  # H = next hLen octets
 
-    # Function-scope: per-call, per-thread. 3,152 B of a 122,880 B budget (1,688 until 3.14.0
-    # sized them for RSA-8192). PSS verify is entirely public, so these need no wipe — they
-    # need only to not be shared. (3.12.6)
+    # Function-scope: per-call, per-thread. 2,248 B of a 122,880 B budget. PSS verify is entirely
+    # public, so these need no wipe — they need only to not be shared. (3.12.6)
     var dbmaskbuf[1024];
     var dbbuf[1024];
-    var mprimebuf[1040];
+    var mprimebuf[136];
     var phbuf[64];
     var dbmask = &dbmaskbuf;
     var db     = &dbbuf;
@@ -1138,28 +1139,20 @@ fn _rsa_emsa_pss_verify(hid, em, emlen, embits, mhash, hlen): i64 {
     }
     store8(db, (load8(db) & 0xFF) & (tmask ^ 0xFF));
 
-    # Step 10 (salt-agnostic): DB = (zero octets) || 0x01 || salt. Scan
-    # left; every octet before the first 0x01 must be zero.
-    var sep = 0 - 1;
+    # Step 10: PS all zero, then the 0x01, so that the salt is the last hLen octets.
     i = 0;
-    while (i < dblen) {
-        if (sep < 0) {
-            var v = load8(db + i) & 0xFF;
-            if (v == 0x01) { sep = i; }
-            else { if (v != 0x00) { return 0; } }
-        }
+    while (i < pslen) {
+        if ((load8(db + i) & 0xFF) != 0x00) { return 0; }
         i = i + 1;
     }
-    if (sep < 0) { return 0; }              # no 0x01 separator
-    var slen = dblen - 1 - sep;             # recovered salt length
-    if (slen < 0) { return 0; }
+    if ((load8(db + pslen) & 0xFF) != 0x01) { return 0; }
 
     # Step 12-14: M' = (0x)00*8 || mHash || salt ; H' = Hash(M').
     var j = 0;
     while (j < 8) { store8(mprime + j, 0); j = j + 1; }
     memcpy(mprime + 8, mhash, hlen);
-    memcpy(mprime + 8 + hlen, db + sep + 1, slen);
-    _rsa_pss_hash(hid, mprime, 8 + hlen + slen, ph);
+    memcpy(mprime + 8 + hlen, db + pslen + 1, hlen);
+    _rsa_pss_hash(hid, mprime, 8 + hlen + hlen, ph);
 
     # Constant-time compare H' against the embedded H.
     return ct_eq_bytes(hptr, ph, hlen);
@@ -1188,9 +1181,15 @@ fn _rsa_pss_verify(hid, n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len): i
     if (emlen < hlen + 2) { return 0; }     # cannot hold H || 0xbc + minimum DB
     if (emlen > n_len) { return 0; }        # (cannot happen for valid n)
 
-    # EM is the low `emlen` octets of the k-byte RSAVP1 output (the top
-    # n_len-emlen octets are zero by I2OSP). _rsa_recover_em wrote k bytes.
-    var em = rem + (n_len - emlen);
+    # EM is the low `emlen` octets of the k bytes _rsa_recover_em wrote. A modulus of 8m + 1 bits
+    # leaves one octet above it, and s^e mod n can be 1 there: "invalid signature" (RFC 8017 §8.1.2
+    # step 2c). Not looked at until 3.16.0.
+    var above = n_len - emlen;
+    var hi = 0;
+    var i = 0;
+    while (i < above) { hi = hi | (load8(rem + i) & 0xFF); i = i + 1; }
+    if (hi != 0) { return 0; }
+    var em = rem + above;
 
     _rsa_pss_hash(hid, msg, msg_len, mhash);
     return _rsa_emsa_pss_verify(hid, em, emlen, embits, mhash, hlen);
@@ -1268,14 +1267,22 @@ fn _rsa_pss_sign(hid, key, msg, msg_len, sig_out): i64 {
     return _rsa_raw_sign(key, pem, sig_out);
 }
 
-# Verify an RSASSA-PSS signature over SHA-256(msg). Returns 1 iff valid.
+# Verify an RSASSA-PSS signature over SHA-256(msg), salted with 32 bytes. Returns 1 iff valid; a
+# signature with another salt length is refused (3.16.0).
 fn rsa_pss_verify_sha256(n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len): i64 {
     return _rsa_pss_verify(0, n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len);
 }
 
-# Verify an RSASSA-PSS signature over SHA-384(msg). Returns 1 iff valid.
+# Verify an RSASSA-PSS signature over SHA-384(msg), salted with 48 bytes. Returns 1 iff valid; a
+# signature with another salt length is refused (3.16.0).
 fn rsa_pss_verify_sha384(n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len): i64 {
     return _rsa_pss_verify(1, n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len);
+}
+
+# Verify an RSASSA-PSS signature over SHA-512(msg), salted with 64 bytes. Returns 1 iff valid
+# (3.16.0). A modulus under 1,034 bits has no room for one and answers 0.
+fn rsa_pss_verify_sha512(n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len): i64 {
+    return _rsa_pss_verify(2, n_be, n_len, e_be, e_len, msg, msg_len, sig, sig_len);
 }
 
 # Sign SHA-256(msg) with RSASSA-PSS (salt = 32 bytes). Returns k, or -1.

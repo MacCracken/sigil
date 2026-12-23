@@ -52,6 +52,7 @@ include "src/ecdsa_p384.cyr"
 include "src/ec_ct.cyr"
 include "src/ecdh.cyr"
 include "tests/regdump.cyr"
+include "tests/timing.cyr"
 
 # Decodes a hex C-string into a fresh buffer.
 fn _h(s): i64 { return hex_decode(s, strlen(s)); }
@@ -615,27 +616,6 @@ fn _cc_worker(arg): i64 {
 }
 
 # ---------------- timing smoke ----------------
-# In-place insertion sort of n i64 values; returns the median.
-fn _median(arr, n): i64 {
-    var i = 1;
-    while (i < n) {
-        var v = load64(arr + i * 8);
-        var j = i - 1;
-        var moving = 1;
-        while (moving == 1) {
-            if (j < 0) { moving = 0; }
-            else {
-                if (load64(arr + j * 8) > v) {
-                    store64(arr + (j + 1) * 8, load64(arr + j * 8));
-                    j = j - 1;
-                } else { moving = 0; }
-            }
-        }
-        store64(arr + (j + 1) * 8, v);
-        i = i + 1;
-    }
-    return load64(arr + (n / 2) * 8);
-}
 
 var _time_fail = 0;   # timed derives that did not return 0
 
@@ -643,7 +623,7 @@ var _time_fail = 0;   # timed derives that did not return 0
 # _time_fail, so the timing group cannot pass on the time of a refusal. (Under the 6.6.9
 # pin on Intel macOS, clock_now_ns writes through a stale rdx — cyrius's Intel-Mac clock stale-register bug, fixed in
 # 6.6.10 — and rdx holds `peer` here: the clock read corrupted the key, every timed derive
-# failed in ~15 us, and the medians compared four refusals.)
+# failed in ~15 us, and the test compared the times of four refusals.)
 fn _time_shared(c, priv, peer, out): i64 {
     var w = _w(c);
     var t0 = clock_now_ns();
@@ -653,39 +633,39 @@ fn _time_shared(c, priv, peer, out): i64 {
     return dt;
 }
 
-# Medians over interleaved rounds for four private scalars of very different Hamming
+# The fastest of interleaved rounds for four private scalars of very different Hamming
 # weight and bit length: 1, 2^k (a single high bit), 0x55..55 (half weight), n - 1.
-# Asserts every median lies within [0.75, 1.33] of the n - 1 median (wide on purpose: CI
+# Asserts every one lies within [0.75, 1.33] of that of n - 1 (wide on purpose: CI
 # runners are noisy, and a leak of the kind this guards against is a factor, not percent). A ladder or window
 # that skipped work on zero bits, or arithmetic that branched on operand values, shows up
 # here as a gap of several times that (the 3.13.0 ladder ran k = 1 in < 1% of k = n - 1).
 fn _timing(c, d1, dhi, dhalf, dmax, peer, label): i64 {
     var w = _w(c);
     var z = alloc(w);
-    var t = alloc(4 * 8 * 16);
+    var t = tm_rows(4);
     _time_fail = 0;
     _time_shared(c, dmax, peer, z);
     var R = 9;
     var r = 0;
-    while (r < R) {
+    while (tm_more(t, 4, r, R) == 1) {
         var o = 0;
         while (o < 4) {
             var which = (r + o) % 4;
-            if (which == 0) { store64(t + (0 * 16 + r) * 8, _time_shared(c, d1, peer, z)); }
-            if (which == 1) { store64(t + (1 * 16 + r) * 8, _time_shared(c, dhi, peer, z)); }
-            if (which == 2) { store64(t + (2 * 16 + r) * 8, _time_shared(c, dhalf, peer, z)); }
-            if (which == 3) { store64(t + (3 * 16 + r) * 8, _time_shared(c, dmax, peer, z)); }
+            if (which == 0) { tm_keep(t, 0, _time_shared(c, d1, peer, z)); }
+            if (which == 1) { tm_keep(t, 1, _time_shared(c, dhi, peer, z)); }
+            if (which == 2) { tm_keep(t, 2, _time_shared(c, dhalf, peer, z)); }
+            if (which == 3) { tm_keep(t, 3, _time_shared(c, dmax, peer, z)); }
             o = o + 1;
         }
         r = r + 1;
     }
-    var m1 = _median(t + 0 * 128, R);
-    var mh = _median(t + 1 * 128, R);
-    var m5 = _median(t + 2 * 128, R);
-    var mx = _median(t + 3 * 128, R);
+    var m1 = load64(t + 0 * 8);
+    var mh = load64(t + 1 * 8);
+    var m5 = load64(t + 2 * 8);
+    var mx = load64(t + 3 * 8);
     sys_write(1, "    ", 4);
     sys_write(1, label, strlen(label));
-    sys_write(1, " medians ns: d=1 ", 17);
+    sys_write(1, " fastest ns: d=1 ", 17);
     fmt_int(m1);
     sys_write(1, "  d=2^k ", 8);
     fmt_int(mh);
@@ -695,12 +675,12 @@ fn _timing(c, d1, dhi, dhalf, dmax, peer, label): i64 {
     fmt_int(mx);
     sys_write(1, "\n", 1);
     assert_eq(_time_fail, 0, "every timed derive succeeded");
-    assert_gte(m1 * 4, mx * 3, "d=1 median >= 0.75x d=n-1");
-    assert_lte(m1 * 3, mx * 4, "d=1 median <= 1.33x d=n-1");
-    assert_gte(mh * 4, mx * 3, "d=2^k median >= 0.75x d=n-1");
-    assert_lte(mh * 3, mx * 4, "d=2^k median <= 1.33x d=n-1");
-    assert_gte(m5 * 4, mx * 3, "d=0x55.. median >= 0.75x d=n-1");
-    assert_lte(m5 * 3, mx * 4, "d=0x55.. median <= 1.33x d=n-1");
+    assert_gte(m1 * 4, mx * 3, "d=1 fastest >= 0.75x d=n-1");
+    assert_lte(m1 * 3, mx * 4, "d=1 fastest <= 1.33x d=n-1");
+    assert_gte(mh * 4, mx * 3, "d=2^k fastest >= 0.75x d=n-1");
+    assert_lte(mh * 3, mx * 4, "d=2^k fastest <= 1.33x d=n-1");
+    assert_gte(m5 * 4, mx * 3, "d=0x55.. fastest >= 0.75x d=n-1");
+    assert_lte(m5 * 3, mx * 4, "d=0x55.. fastest <= 1.33x d=n-1");
     return 0;
 }
 

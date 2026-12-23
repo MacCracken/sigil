@@ -18,7 +18,7 @@
 #      2^383, the values around 2^bits - n, n - 2, n - 1, n) and random k, and
 #      return the affine point (Z = 1) or the point at infinity.
 #   2. RFC 6979 KATs through ecdsa_p{256,384}_sign (byte-identical output).
-#   3. Timing of the scalar-multiply entry: median over interleaved runs, small
+#   3. Timing of the scalar-multiply entry: fastest of interleaved runs, small
 #      k (1, 2^16) vs full-length k (n - 1), within [0.75, 1.33].
 #   4. Timing of the whole signing core with chosen (k, d): (1, 1) vs
 #      (n - 1, n - 1), within the same band — this covers k^-1 mod n and the
@@ -52,38 +52,18 @@ include "src/sha384.cyr"
 include "src/hmac.cyr"
 include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
+include "tests/u256_make.cyr"
 include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/ecdsa_p384.cyr"
 include "src/ec_ct.cyr"
 include "src/ecdsa_sign.cyr"
+include "tests/timing.cyr"
 
 # ----------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------
-
-# In-place insertion sort of `n` i64 values; returns the median.
-fn _tm_median(arr, n): i64 {
-    var i = 1;
-    while (i < n) {
-        var v = load64(arr + i * 8);
-        var j = i - 1;
-        var moving = 1;
-        while (moving == 1) {
-            if (j < 0) { moving = 0; }
-            else {
-                if (load64(arr + j * 8) > v) {
-                    store64(arr + (j + 1) * 8, load64(arr + j * 8));
-                    j = j - 1;
-                } else { moving = 0; }
-            }
-        }
-        store64(arr + (j + 1) * 8, v);
-        i = i + 1;
-    }
-    return load64(arr + (n / 2) * 8);
-}
 
 # ---------------- P-256 ----------------
 
@@ -171,7 +151,7 @@ fn _tm384_time(k): i64 {
 fn _tm_print3(label, a, b, c): i64 {
     sys_write(1, "    ", 4);
     sys_write(1, label, strlen(label));
-    sys_write(1, " medians ns: k=1 ", 17);
+    sys_write(1, " fastest ns: k=1 ", 17);
     fmt_int(a);
     sys_write(1, "  k=2^16 ", 9);
     fmt_int(b);
@@ -188,11 +168,11 @@ fn _tm_band(a, b, label): i64 {
     return 0;
 }
 
-# Prints two medians.
+# Prints two times.
 fn _tm_print2(label, a, b): i64 {
     sys_write(1, "    ", 4);
     sys_write(1, label, strlen(label));
-    sys_write(1, " medians ns: low ", 17);
+    sys_write(1, " fastest ns: low ", 17);
     fmt_int(a);
     sys_write(1, "  high ", 7);
     fmt_int(b);
@@ -351,12 +331,12 @@ fn main() {
     # Group 3 — timing ratio on the scalar-multiply entry
     # ============================================================
     # Rounds interleave the three scalars (rotating the order each round) so
-    # host noise lands on all of them alike; the median discards outliers.
+    # host noise lands on all of them alike; tests/timing.cyr has the rest.
     # The band [0.75, 1.33] is generous on purpose: the 3.13.0 ladder ran
     # k = 1 in < 1% of the n - 1 time, and the engine measures within ~1%.
     test_group("scalar-mult timing independent of k");
 
-    var t = alloc(3 * 8 * 16);            # 3 rows x up to 16 samples
+    var t = tm_rows(3);
     var k256_1   = _sg_u256_from(1);
     var k256_16  = _sg_u256_from(0x10000);
     var k256_nm1 = _sg_u256_from_hex(
@@ -364,23 +344,23 @@ fn main() {
     _tm256_time(k256_nm1);                # warm
     var R = 11;
     var r = 0;
-    while (r < R) {
+    while (tm_more(t, 3, r, R) == 1) {
         var o = 0;
         while (o < 3) {
             var which = (r + o) % 3;
-            if (which == 0) { store64(t + (0 * 16 + r) * 8, _tm256_time(k256_1)); }
-            if (which == 1) { store64(t + (1 * 16 + r) * 8, _tm256_time(k256_16)); }
-            if (which == 2) { store64(t + (2 * 16 + r) * 8, _tm256_time(k256_nm1)); }
+            if (which == 0) { tm_keep(t, 0, _tm256_time(k256_1)); }
+            if (which == 1) { tm_keep(t, 1, _tm256_time(k256_16)); }
+            if (which == 2) { tm_keep(t, 2, _tm256_time(k256_nm1)); }
             o = o + 1;
         }
         r = r + 1;
     }
-    var m1   = _tm_median(t + 0 * 128, R);
-    var m16  = _tm_median(t + 1 * 128, R);
-    var mfull = _tm_median(t + 2 * 128, R);
+    var m1   = load64(t + 0 * 8);
+    var m16  = load64(t + 1 * 8);
+    var mfull = load64(t + 2 * 8);
     _tm_print3("p256", m1, m16, mfull);
-    _tm_band(m1, mfull, "p256 k=1 median within [0.75, 1.33]x k=n-1");
-    _tm_band(m16, mfull, "p256 k=2^16 median within [0.75, 1.33]x k=n-1");
+    _tm_band(m1, mfull, "p256 k=1 fastest within [0.75, 1.33]x k=n-1");
+    _tm_band(m16, mfull, "p256 k=2^16 fastest within [0.75, 1.33]x k=n-1");
 
     var k384_1   = u384_from(1);
     var k384_16  = u384_from(0x10000);
@@ -388,24 +368,25 @@ fn main() {
       "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972");
     _tm384_time(k384_nm1);                # warm
     R = 7;
+    t = tm_rows(3);
     r = 0;
-    while (r < R) {
+    while (tm_more(t, 3, r, R) == 1) {
         var o = 0;
         while (o < 3) {
             var which = (r + o) % 3;
-            if (which == 0) { store64(t + (0 * 16 + r) * 8, _tm384_time(k384_1)); }
-            if (which == 1) { store64(t + (1 * 16 + r) * 8, _tm384_time(k384_16)); }
-            if (which == 2) { store64(t + (2 * 16 + r) * 8, _tm384_time(k384_nm1)); }
+            if (which == 0) { tm_keep(t, 0, _tm384_time(k384_1)); }
+            if (which == 1) { tm_keep(t, 1, _tm384_time(k384_16)); }
+            if (which == 2) { tm_keep(t, 2, _tm384_time(k384_nm1)); }
             o = o + 1;
         }
         r = r + 1;
     }
-    m1    = _tm_median(t + 0 * 128, R);
-    m16   = _tm_median(t + 1 * 128, R);
-    mfull = _tm_median(t + 2 * 128, R);
+    m1    = load64(t + 0 * 8);
+    m16   = load64(t + 1 * 8);
+    mfull = load64(t + 2 * 8);
     _tm_print3("p384", m1, m16, mfull);
-    _tm_band(m1, mfull, "p384 k=1 median within [0.75, 1.33]x k=n-1");
-    _tm_band(m16, mfull, "p384 k=2^16 median within [0.75, 1.33]x k=n-1");
+    _tm_band(m1, mfull, "p384 k=1 fastest within [0.75, 1.33]x k=n-1");
+    _tm_band(m16, mfull, "p384 k=2^16 fastest within [0.75, 1.33]x k=n-1");
 
     # ============================================================
     # Group 4 — timing of the whole signing core with chosen (k, d)
@@ -420,19 +401,20 @@ fn main() {
     var sg = alloc(96);
     _tm_core(256, lo256, lo256, e256, sg);   # warm
     R = 11;
+    t = tm_rows(3);
     r = 0;
-    while (r < R) {
+    while (tm_more(t, 2, r, R) == 1) {
         if ((r & 1) == 0) {
-            store64(t + (0 * 16 + r) * 8, _tm_core(256, lo256, lo256, e256, sg));
-            store64(t + (1 * 16 + r) * 8, _tm_core(256, hi256, hi256, e256, sg));
+            tm_keep(t, 0, _tm_core(256, lo256, lo256, e256, sg));
+            tm_keep(t, 1, _tm_core(256, hi256, hi256, e256, sg));
         } else {
-            store64(t + (1 * 16 + r) * 8, _tm_core(256, hi256, hi256, e256, sg));
-            store64(t + (0 * 16 + r) * 8, _tm_core(256, lo256, lo256, e256, sg));
+            tm_keep(t, 1, _tm_core(256, hi256, hi256, e256, sg));
+            tm_keep(t, 0, _tm_core(256, lo256, lo256, e256, sg));
         }
         r = r + 1;
     }
-    var mlo = _tm_median(t + 0 * 128, R);
-    var mhi = _tm_median(t + 1 * 128, R);
+    var mlo = load64(t + 0 * 8);
+    var mhi = load64(t + 1 * 8);
     _tm_print2("p256 sign core", mlo, mhi);
     assert_eq(_tm_core_fail, 0, "p256 every timed signing core succeeded");
     _tm_band(mlo, mhi, "p256 sign core (k,d)=(1,1) within [0.75, 1.33]x (n-1,n-1)");
@@ -442,19 +424,20 @@ fn main() {
     var hi384 = _tm_be(384, "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972");
     _tm_core(384, lo384, lo384, e384, sg);   # warm
     R = 7;
+    t = tm_rows(3);
     r = 0;
-    while (r < R) {
+    while (tm_more(t, 2, r, R) == 1) {
         if ((r & 1) == 0) {
-            store64(t + (0 * 16 + r) * 8, _tm_core(384, lo384, lo384, e384, sg));
-            store64(t + (1 * 16 + r) * 8, _tm_core(384, hi384, hi384, e384, sg));
+            tm_keep(t, 0, _tm_core(384, lo384, lo384, e384, sg));
+            tm_keep(t, 1, _tm_core(384, hi384, hi384, e384, sg));
         } else {
-            store64(t + (1 * 16 + r) * 8, _tm_core(384, hi384, hi384, e384, sg));
-            store64(t + (0 * 16 + r) * 8, _tm_core(384, lo384, lo384, e384, sg));
+            tm_keep(t, 1, _tm_core(384, hi384, hi384, e384, sg));
+            tm_keep(t, 0, _tm_core(384, lo384, lo384, e384, sg));
         }
         r = r + 1;
     }
-    mlo = _tm_median(t + 0 * 128, R);
-    mhi = _tm_median(t + 1 * 128, R);
+    mlo = load64(t + 0 * 8);
+    mhi = load64(t + 1 * 8);
     _tm_print2("p384 sign core", mlo, mhi);
     assert_eq(_tm_core_fail, 0, "p384 every timed signing core succeeded");
     _tm_band(mlo, mhi, "p384 sign core (k,d)=(1,1) within [0.75, 1.33]x (n-1,n-1)");

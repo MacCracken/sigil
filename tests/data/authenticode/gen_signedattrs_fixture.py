@@ -9,8 +9,8 @@ and `authenticode_pe_verify` has to accept both. A sign-then-verify test
 cannot reach that branch at all, because sigil never produces it.
 
 So this script builds a signed PE with an INDEPENDENT implementation -- a
-hand-rolled DER writer plus `cryptography`'s RSA signer -- using the
-third-party shape throughout:
+hand-rolled DER writer plus OpenSSL's RSA signer -- using the third-party
+shape throughout:
 
   * signedAttrs present, so per RFC 5652 5.4 the signature covers
     DER(SET OF Attribute): the [0] IMPLICIT span with tag 0xA0 re-encoded
@@ -24,20 +24,20 @@ opinion, not against itself.
 
 USAGE
 -----
-Needs `ac_key.hex` / `ac_cert.hex` (the DER RSA key + self-signed cert used by
-tests/tcyr/authenticode.tcyr, generated with the openssl commands recorded in
-that file's fixture comment) in the working directory. Emits
+Needs Python's standard library, the openssl command, and `ac_key.hex` /
+`ac_cert.hex` (the DER RSA key + self-signed cert used by
+tests/tcyr/authenticode.tcyr, see README.md) in the working directory. Emits
 `attrs_signed.hex`; paste it into the `ATTRS_HEX` literal in the tcyr, and
-update the length argument to `hex_decode`.
+update the length argument to `hex_decode`. PKCS#1 v1.5 has no randomness, so
+the same key and certificate give the same bytes on every run. openssl is run
+with an explicit argv (no shell).
 
 These are THROWAWAY test keys. Never used to sign anything real.
 """
 
-import hashlib, struct
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+import hashlib, os, struct, subprocess, tempfile
 
-# ---- minimal DER writer (independent of sigil) ----
+# ---- minimal DER writer / reader (independent of sigil) ----
 def L(n):
     if n < 128: return bytes([n])
     b = n.to_bytes((n.bit_length()+7)//8, 'big')
@@ -62,6 +62,15 @@ def INT(n):
 def NULL(): return T(0x05, b'')
 def CTX(n, content, constructed=True):
     return bytes([(0xA0 if constructed else 0x80)|n]) + L(len(content)) + content
+
+def tlv(buf, pos):
+    """(tag, content_start, end) of the TLV at pos; definite lengths only."""
+    tag = buf[pos]; b1 = buf[pos+1]
+    if b1 < 0x80:
+        return tag, pos+2, pos+2+b1
+    n = b1 & 0x7f
+    ln = int.from_bytes(buf[pos+2:pos+2+n], 'big')
+    return tag, pos+2+n, pos+2+n+ln
 
 OID_SIGNED_DATA   = '1.2.840.113549.1.7.2'
 OID_SPC_INDIRECT  = '1.3.6.1.4.1.311.2.1.4'
@@ -116,14 +125,25 @@ signed_attrs_set = SET(attr_ct, attr_md)
 # hash the 0x31 form while the file stores the 0xA0 form.
 signed_attrs_implicit = bytes([0xA0]) + signed_attrs_set[1:]
 
-key  = serialization.load_der_private_key(bytes.fromhex(open('ac_key.hex').read().strip()), password=None)
+key  = bytes.fromhex(open('ac_key.hex').read().strip())
 cert = bytes.fromhex(open('ac_cert.hex').read().strip())
-sig = key.sign(signed_attrs_set, padding.PKCS1v15(), hashes.SHA256())
+with tempfile.TemporaryDirectory() as tmp:
+    key_path = os.path.join(tmp, 'key.der')
+    open(key_path, 'wb').write(key)
+    sig = subprocess.run(['openssl', 'dgst', '-sha256', '-keyform', 'DER', '-sign', key_path],
+                         input=signed_attrs_set, stdout=subprocess.PIPE, check=True).stdout
 
 # ---- issuerAndSerialNumber, copied verbatim out of the cert ----
-from cryptography import x509 as X
-c = X.load_der_x509_certificate(cert)
-ias = SEQ(c.issuer.public_bytes(), INT(c.serial_number))
+# TBSCertificate starts: [0] version, serialNumber, signature, issuer.
+pos = tlv(cert, tlv(cert, 0)[1])[1]
+fields = []
+for want in (0xA0, 0x02, 0x30, 0x30):
+    tag, _, end = tlv(cert, pos)
+    assert tag == want, hex(tag)
+    fields.append(cert[pos:end])
+    pos = end
+_, serial, _, issuer = fields
+ias = SEQ(issuer, serial)
 
 signer_info = SEQ(
     INT(1), ias,

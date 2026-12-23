@@ -412,10 +412,6 @@ var _OID_ATTR_MSGDIGEST[9];    # 1.2.840.113549.1.9.4
 var _OID_RSA_SHA256[9];        # 1.2.840.113549.1.1.11  sha256WithRSAEncryption
 var _OID_ECDSA_SHA256[8];      # 1.2.840.10045.4.3.2    ecdsa-with-SHA256
 var _OID_EC_PUBKEY[7];         # 1.2.840.10045.2.1      id-ecPublicKey
-# 3.14.1 (AUTH-4): the chain-mode signer's extendedKeyUsage check.
-var _OID_EXT_KEY_USAGE[3];     # 2.5.29.37              extendedKeyUsage
-var _OID_KP_CODE_SIGNING[8];   # 1.3.6.1.5.5.7.3.3      id-kp-codeSigning
-var _OID_ANY_EKU[4];           # 2.5.29.37.0            anyExtendedKeyUsage
 var _ac_oids_ready = 0;   # 0 / 1 building / 2 published (_sigil_once_*)
 
 fn _ob(p, i, b): i64 { store8(p + i, b); return 0; }
@@ -452,13 +448,6 @@ fn _ac_oids_init(): i64 {
     p = &_OID_EC_PUBKEY;                                      # 1.2.840.10045.2.1
     _ob(p,0,0x2a);_ob(p,1,0x86);_ob(p,2,0x48);_ob(p,3,0xce);
     _ob(p,4,0x3d);_ob(p,5,0x02);_ob(p,6,0x01);
-    p = &_OID_EXT_KEY_USAGE;                                  # 2.5.29.37
-    _ob(p,0,0x55);_ob(p,1,0x1d);_ob(p,2,0x25);
-    p = &_OID_KP_CODE_SIGNING;                                # 1.3.6.1.5.5.7.3.3
-    _ob(p,0,0x2b);_ob(p,1,0x06);_ob(p,2,0x01);_ob(p,3,0x05);
-    _ob(p,4,0x05);_ob(p,5,0x07);_ob(p,6,0x03);_ob(p,7,0x03);
-    p = &_OID_ANY_EKU;                                        # 2.5.29.37.0
-    _ob(p,0,0x55);_ob(p,1,0x1d);_ob(p,2,0x25);_ob(p,3,0x00);
     _sigil_once_publish(&_ac_oids_ready);
     return 0;
 }
@@ -780,7 +769,7 @@ enum AcReason {
     AC_VERR_ATTRS = 9;    # signedAttrs malformed or its messageDigest mismatched
     AC_VERR_SIGNATURE = 10;   # signature verify failed
     AC_VERR_TRUST = 11;   # signer cert not trusted (or, chain mode, unfit for code signing)
-    AC_VERR_EXPIRED = 12;   # signer cert outside its validity window
+    AC_VERR_EXPIRED = 12;   # signer cert outside its validity window, or no time given
 }
 
 # Internal: the text of AC_VERR_* reason `e`, for the log (3.14.9).
@@ -1196,86 +1185,24 @@ fn _ac_find_signer_cert(p7, p7_len, d, c, arena, out_off, out_len): i64 {
     return 0;
 }
 
-# Chain mode's signer-purpose check on the signer certificate's DER (3.14.1,
-# AUTH-4). x509_verify_chain leaves the leaf's keyUsage and extendedKeyUsage
-# to the consumer's walker, and this is that walker. Returns 1 when the cert
-# may sign code:
+# Chain mode's signer-purpose check on the parsed signer certificate (3.14.1, AUTH-4).
+# x509_verify_chain leaves the leaf's keyUsage and extendedKeyUsage to the consumer. Returns 1
+# when the certificate may sign code:
 #   * keyUsage absent, or present with digitalSignature (RFC 5280 §4.2.1.3);
-#     read from x509's parse (`ku`, the x509_cert_key_usage encoding);
 #   * extendedKeyUsage absent, or present and listing id-kp-codeSigning or
-#     anyExtendedKeyUsage (RFC 5280 §4.2.1.12; Windows' Authenticode rule).
-#     x509.cyr records only serverAuth / anyEKU, so the extension is read here.
-# A second extendedKeyUsage extension, or one that does not parse, is 0.
-fn _ac_leaf_fit_for_code(der, der_len, ku): i64 {
-    if ((ku & 0x100) != 0) {
+#     anyExtendedKeyUsage (RFC 5280 §4.2.1.12; Windows' Authenticode rule),
+#     however many others stand beside it (more than 65 refused it until 3.16.0).
+# Until 3.16.0 the second read the extension from the DER again; x509_parse now records every
+# purpose, and refuses a second extension or one that does not parse.
+fn _ac_leaf_fit_for_code(c): i64 {
+    var ku = x509_cert_key_usage(c);
+    if (ku != 0) {
         if ((ku & 0x80) == 0) { return 0; }
     }
-    var c1 = 0; var n1 = 0;
-    if (der_walk(der, der_len, 0, 0x30, &c1, &n1) < 0) { return 0; }      # Certificate
-    var t1 = 0; var t2 = 0;
-    if (der_walk(der, n1, c1, 0x30, &t1, &t2) < 0) { return 0; }          # tbsCertificate
-    # Skip tbs fields to the extensions [3] (0xA3), whatever their tags.
-    var cur = t1;
-    var ext_c = 0 - 1; var ext_n = 0;
-    var guard = 0;
-    while (cur < t2) {
-        if (guard > 12) { return 0; }
-        guard = guard + 1;
-        var tag = load8(der + cur) & 0xFF;
-        var fc = 0; var fn2 = 0;
-        if (der_walk(der, t2, cur, tag, &fc, &fn2) < 0) { return 0; }
-        if (tag == 0xA3) { ext_c = fc; ext_n = fn2; }
-        cur = fn2;
-    }
-    if (ext_c < 0) { return 1; }                     # no extensions at all
-    var xc = 0; var xn = 0;
-    if (der_walk(der, ext_n, ext_c, 0x30, &xc, &xn) < 0) { return 0; }    # Extensions
-    var seen = 0;
-    var ok = 1;
-    cur = xc;
-    guard = 0;
-    while (cur < xn) {
-        if (guard > 64) { return 0; }
-        guard = guard + 1;
-        var ec = 0; var en = 0;
-        if (der_walk(der, xn, cur, 0x30, &ec, &en) < 0) { return 0; }      # Extension
-        var oc = 0; var on = 0;
-        var ol = der_walk(der, en, ec, 0x06, &oc, &on);
-        if (ol < 0) { return 0; }
-        if (_oid_eq(der, oc, ol, &_OID_EXT_KEY_USAGE, 3) == 1) {
-            if (seen != 0) { return 0; }             # RFC 5280 §4.2: at most one
-            seen = 1;
-            var vp = on;
-            if (vp < en) {
-                if ((load8(der + vp) & 0xFF) == 0x01) {                      # critical BOOLEAN
-                    var bc = 0; var bn = 0;
-                    if (der_walk(der, en, vp, 0x01, &bc, &bn) < 0) { return 0; }
-                    vp = bn;
-                }
-            }
-            var vc = 0; var vn = 0;
-            if (der_walk(der, en, vp, 0x04, &vc, &vn) < 0) { return 0; }   # extnValue
-            if (vn != en) { return 0; }
-            var sc = 0; var sn = 0;
-            if (der_walk(der, vn, vc, 0x30, &sc, &sn) < 0) { return 0; }   # KeyPurposeId SEQ
-            if (sn != vn) { return 0; }
-            ok = 0;
-            var pc = sc;
-            var g2 = 0;
-            while (pc < sn) {
-                if (g2 > 64) { return 0; }
-                g2 = g2 + 1;
-                var kc = 0; var kn = 0;
-                var kl = der_walk(der, sn, pc, 0x06, &kc, &kn);
-                if (kl < 0) { return 0; }
-                if (_oid_eq(der, kc, kl, &_OID_KP_CODE_SIGNING, 8) == 1) { ok = 1; }
-                if (_oid_eq(der, kc, kl, &_OID_ANY_EKU, 4) == 1) { ok = 1; }
-                pc = kn;
-            }
-        }
-        cur = en;
-    }
-    return ok;
+    var eku = x509_cert_eku_purposes(c);
+    if (eku == 0) { return 1; }
+    if ((eku & (X509_EKU_CODE_SIGNING | X509_EKU_ANY)) == 0) { return 0; }
+    return 1;
 }
 
 # Verify the SignerInfo signature. Two shapes, dispatched on whether
@@ -1387,7 +1314,8 @@ fn _ac_verify_sig(p7, p7_len, d, c, out_reason): i64 {
 # `trust_len` is the trust anchor; `mode` is 0 for anchor-equality (the signer
 # cert must BE the anchor) or 1 for chain verification (the signer cert must
 # chain to the anchor as root). Returns 1 / 0 and always writes an AC_VERR_*
-# (AC_VOK on success); for AC_VERR_TRUST in chain mode, *detail says why in words (for the log).
+# (AC_VOK on success); for AC_VERR_TRUST in chain mode, and AC_VERR_EXPIRED when no time was given,
+# *detail says why in words (for the log).
 fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out_reason, detail): i64 {
     store64(out_reason, AC_VERR_PE);
     if (pe_len < 0x40) { return 0; }
@@ -1452,19 +1380,17 @@ fn _ac_pe_verify_in(pe, pe_len, trust_der, trust_len, now_unix, mode, arena, out
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
         # The chain is sound; the leaf must also be FOR code signing (AUTH-4).
-        if (_ac_leaf_fit_for_code(p7 + cert_off, cert_len, x509_cert_key_usage(c)) != 1) {
+        if (_ac_leaf_fit_for_code(c) != 1) {
             _sigil_why(detail, "its certificate is not for code signing");
             store64(out_reason, AC_VERR_TRUST); return 0;
         }
     }
 
-    # Validity window. `now_unix == 0` opts out, matching x509_verify_chain.
-    # In chain mode x509_verify_chain already applied it.
+    # Validity window; in chain mode the chain check already applied it.
     if (mode == 0) {
-        if (now_unix != 0) {
-            if (_x509_in_window(c, now_unix) != 1) {
-                store64(out_reason, AC_VERR_EXPIRED); return 0;
-            }
+        if (_x509_in_window(c, now_unix) != 1) {
+            if (_x509_time_given(now_unix) == 0) { _sigil_why(detail, "no time was given to check the dates at"); }
+            store64(out_reason, AC_VERR_EXPIRED); return 0;
         }
     }
 
@@ -1496,8 +1422,9 @@ fn _ac_pe_verify_core(pe, pe_len, trust_der, trust_len, now_unix, mode, out_reas
 
 # Verify an Authenticode-signed PE32/PE32+ image against a trusted X.509
 # certificate that must BE the signer (UEFI `db` holding a leaf cert — the
-# gnoboot case). `now_unix == 0` disables the validity-window check, the same
-# opt-out `x509_verify_chain` offers. Returns 1 iff every check passes, 0
+# gnoboot case). `now_unix` X509_TIME_UNCHECKED disables the validity-window
+# check, as in `x509_verify_chain`; 0, or another negative time, is refused with
+# AC_VERR_EXPIRED (3.16.0; AC_VERR_TRUST in chain mode). Returns 1 iff every check passes, 0
 # otherwise — including every malformed-input case.
 fn authenticode_pe_verify(pe, pe_len, trust_der, trust_len, now_unix): i64 {
     var r = 0;

@@ -4,7 +4,7 @@
 #
 # Tests the new secp384r1 path in _xp_parse_spki:
 #   1. A P-384 VCEK leaf cert parses to curve=P-384, pubkey_len=96.
-#   2. The extracted pubkey matches the openssl-derived raw bytes.
+#   2. The extracted pubkey matches a published key's raw bytes.
 #   3. The P-384 leaf chains correctly under a P-256 root via
 #      x509_verify_chain (chain-link sig is still ECDSA-SHA256
 #      since the root signed with P-256).
@@ -12,8 +12,12 @@
 #      issuer.
 #   5. A P-384 issuer's own signature verifies (3.6.7).
 #
-# Fixture: a P-384 cert under the P-256 root the TEE fixtures had until
-# 3.14.1 regenerated those under another one. Its script is lost.
+# The certificates are synthetic and built here (3.16.0,
+# tests/certgen.cyr). The signer is sigil's own, so their SHA-256 is
+# pinned: OpenSSL 4.1.1 verified exactly those bytes, the VCEK under the
+# P-256 root and the P-384 leaf under the P-384 CA (2026-12-22, `openssl
+# verify -x509_strict -attime 1800000000`). After a change, print the new
+# ones with cg_print and ask it again.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -34,49 +38,62 @@ include "src/crypto_scratch.cyr"
 include "src/mul64.cyr"
 include "src/types.cyr"
 include "src/error.cyr"
+include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
+include "src/hmac.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/bignum.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
 include "src/x509.cyr"
 include "src/rsa.cyr"
+include "tests/certgen.cyr"
 
-# The P-256 root (see the header).
-var ROOT_DER_LEN = 425;
-var ROOT_DER_HEX = "308201a53082014aa00302010202146eb7f1bdf9e70eaf1a249c81e0dfef196f4d9b6c300a06082a8648ce3d040302301e311c301a06035504030c13536967696c20534758205465737420526f6f74301e170d3236303532323232313131365a170d3336303531393232313131365a301e311c301a06035504030c13536967696c20534758205465737420526f6f743059301306072a8648ce3d020106082a8648ce3d030107034200047cac643174559edf412ec1e6835e970f11e251e236ea753101221dbde033758b706f0124cccb503f0a1417b4742ad4792ca0741c40414a61a47402326db35cfea3663064301d0603551d0e04160414d8dc667128d3ab2da779b58cb5cad072bcd79294301f0603551d23041830168014d8dc667128d3ab2da779b58cb5cad072bcd7929430120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020349003046022100de5497b9a682b6e56d6c23386f7ba5e0c604bcd921d5d5af4d62de74e267462f022100f086da5097b88c98655bd7c2aaa10c2be651b5031f294d8cbf3d01c3405b88a3";
+var CERTS_SHA256 = "050e73b91830cd5391438cfab4bb07377b2d82e81a784ed2bef008921660a3fd";
 
-# P-384 VCEK leaf cert signed by the root.
-var VCEK_DER_LEN = 451;
-var VCEK_DER_HEX = "308201bf30820165a0030201020214123e1be0a69ed2584ca4506de3c2512d9f11fc84300a06082a8648ce3d040302301e311c301a06035504030c13536967696c20534758205465737420526f6f74301e170d3236303532323232343433345a170d3237303532323232343433345a30223120301e06035504030c17536967696c205345562d534e502054657374205643454b3076301006072a8648ce3d020106052b8104002203620004a519623d0ce2c586308cd29613307b021377b40bfa2ea7b82356ad23afa18a7633b9c62634dcc5c2e0be0d7d1837e44426e7e2a1f44761668b3bc76d5b4bb30089f9118ebdcaa69da461ade37c12afd21d85dd0e36772e78aafbeb8d8cddc65ca360305e300c0603551d130101ff04023000300e0603551d0f0101ff040403020780301d0603551d0e04160414e12c78023c706c8dc7d169dcd1c24198cee11ace301f0603551d23041830168014d8dc667128d3ab2da779b58cb5cad072bcd79294300a06082a8648ce3d0403020348003045022100cbeab818c74d0ff8fd7129012140f21be208fb9989c5033c5aaa6ca8a9f7422702204dfd8dabeb779b8e00d49a40159b74e58a28101b5cf8356cc9d1aa3bb96e339a";
+# The VCEK's key pair is RFC 6979 A.2.6's: the private key x, and the raw
+# 96-byte Qx||Qy pubkey the RFC gives for it.
+var VCEK_KEY_HEX = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8"
+    + "96d5724e4c70a825f872c9ea60d2edf5";
+var VCEK_PUB_HEX = "ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64"
+    + "def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c62189"
+    + "6708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720";
 
-# Expected raw 96-byte Qx||Qy pubkey (derived via `openssl ec -pubout`).
-var VCEK_PUB_HEX = "a519623d0ce2c586308cd29613307b021377b40bfa2ea7b82356ad23afa18a7633b9c62634dcc5c2e0be0d7d1837e44426e7e2a1f44761668b3bc76d5b4bb30089f9118ebdcaa69da461ade37c12afd21d85dd0e36772e78aafbeb8d8cddc65c";
-
-var NOW_IN_WINDOW = 1782518400;   # 2026-06-27, well inside both certs
-
-fn bytes_eq(a, b, len): i64 {
-    var i = 0;
-    while (i < len) {
-        if ((load8(a + i) & 0xFF) != (load8(b + i) & 0xFF)) { return 0; }
-        i = i + 1;
-    }
-    return 1;
+# -> writer: a self-signed root with the name `cn`, for one intermediate at
+# most.
+fn root_cert(cn, k): i64 {
+    var n = cg_name(cn);
+    return cg_cert(1, n, k, n, k, cg_exts_ca(1, k, k));
 }
 
 fn main() {
     alloc_init();
-    _p256_init();
-    _p384_init();
+    fl_init();
 
-    var root_der = hex_decode(ROOT_DER_HEX, 2 * ROOT_DER_LEN);
-    var vcek_der = hex_decode(VCEK_DER_HEX, 2 * VCEK_DER_LEN);
-    var vcek_pub_expected = hex_decode(VCEK_PUB_HEX, 192);
+    var rk = cg_key(CG_P256, "x509_p384.tcyr root");
+    var vk = cg_key_hex(CG_P384, VCEK_KEY_HEX);
+    var ck = cg_key(CG_P384, "x509_p384.tcyr CA");
+    var lk = cg_key(CG_P384, "x509_p384.tcyr leaf");
+    var root_der = root_cert("P-256 Test Root", rk);
+    var vcek_der = cg_cert(2, cg_name("P-256 Test Root"), rk, cg_name("Test VCEK"), vk, cg_exts_leaf(vk, rk));
+    var ca_der = root_cert("P-384 Test Root", ck);
+    var x = cg_new(0);
+    cg_ext_ski(x, lk);
+    cg_ext_aki(x, ck);
+    var leaf_der = cg_cert(2, cg_name("P-384 Test Root"), ck, cg_name("P-384 Test Leaf"), lk, x);
+    var all = cg_from(cg_ptr(root_der), cg_len(root_der));
+    cg_put(all, vcek_der);
+    cg_put(all, ca_der);
+    cg_put(all, leaf_der);
+    assert_streq(cg_sum(all), CERTS_SHA256, "the certificates are the ones OpenSSL verified");
 
     # ============================================================
     # Group 1 — P-384 SPKI parsing
@@ -84,15 +101,13 @@ fn main() {
     test_group("x509_parse — P-384 leaf SPKI");
 
     var vcek = x509_cert_alloc();
-    assert_eq(x509_parse(vcek_der, VCEK_DER_LEN, vcek), 1, "P-384 cert parses");
+    assert_eq(x509_parse(cg_ptr(vcek_der), cg_len(vcek_der), vcek), 1, "P-384 cert parses");
     assert_eq(x509_cert_curve(vcek), X509_CURVE_P384, "curve = P-384");
     assert_eq(x509_cert_pubkey_len(vcek), 96, "pubkey_len = 96");
     assert_eq(x509_cert_is_ca(vcek), 0, "VCEK is end-entity (CA=FALSE)");
     assert_eq(x509_cert_sig_algo(vcek), X509_SIG_ECDSA_SHA256, "VCEK signed by ECDSA-SHA256");
-
-    var pk = x509_cert_pubkey(vcek);
-    assert_eq(bytes_eq(pk, vcek_pub_expected, 96), 1,
-      "extracted P-384 pubkey matches openssl reference");
+    assert_streq(cg_hexstr(cg_from(x509_cert_pubkey(vcek), 96)), VCEK_PUB_HEX,
+      "extracted P-384 pubkey is the one in RFC 6979");
 
     # ============================================================
     # Group 2 — P-256 root
@@ -100,7 +115,7 @@ fn main() {
     test_group("x509_parse — P-256 root for reference");
 
     var root = x509_cert_alloc();
-    assert_eq(x509_parse(root_der, ROOT_DER_LEN, root), 1, "root parses");
+    assert_eq(x509_parse(cg_ptr(root_der), cg_len(root_der), root), 1, "root parses");
     assert_eq(x509_cert_curve(root), X509_CURVE_P256, "root curve = P-256");
     assert_eq(x509_cert_pubkey_len(root), 64, "root pubkey_len = 64");
 
@@ -110,9 +125,9 @@ fn main() {
     test_group("x509_verify_chain — P-256 root signs P-384 leaf");
 
     var inters = alloc(0);
-    assert_eq(x509_verify_chain(vcek, inters, 0, root, NOW_IN_WINDOW), 1,
+    assert_eq(x509_verify_chain(vcek, inters, 0, root, CG_NOW), 1,
       "P-256 root → P-384 leaf chain verifies");
-    assert_eq(x509_verify_chain(vcek, inters, 0, root, 0), 1,
+    assert_eq(x509_verify_chain(vcek, inters, 0, root, X509_TIME_UNCHECKED), 1,
       "now_unix=0 disables time check (still verifies)");
 
     # ============================================================
@@ -121,43 +136,46 @@ fn main() {
     # Off-diagonal links ARE now supported — a P-384 issuer can sign a
     # SHA-256 child (see x509_offdiag.tcyr). But `vcek` was actually signed
     # by the P-256 root, so its stored signature is 64 bytes. Verifying it
-    # against the P-384 `vcek`-as-issuer must still be REJECTED: a P-384
-    # issuer's r,s are 96 bytes, so the 64-byte signature cannot match that
-    # width — the link did not happen. (Genuine off-diagonal P-384-issuer
-    # green paths live in x509_offdiag.tcyr; the diagonal P-384 path is
-    # Group 5.)
+    # against a P-384 issuer must still be REJECTED: a P-384 issuer's r,s
+    # are 96 bytes, so the 64-byte signature cannot match that width — the
+    # link did not happen. (Genuine off-diagonal P-384-issuer green paths
+    # live in x509_offdiag.tcyr; the diagonal P-384 path is Group 5.)
     test_group("x509_verify_chain — 64-byte sig vs P-384 issuer rejected");
 
     var leaf_clone = x509_cert_alloc();
     memcpy(leaf_clone, vcek, 256);
-    assert_eq(x509_verify_chain(leaf_clone, inters, 0, vcek, NOW_IN_WINDOW), 0,
+    assert_eq(x509_verify_chain(leaf_clone, inters, 0, vcek, CG_NOW), 0,
       "64-byte (P-256-signed) child rejected against a P-384 issuer");
+    # That issuer is no CA and has another name. This one is the root's
+    # namesake, so only its key is in the way.
+    var namesake_der = root_cert("P-256 Test Root", ck);
+    var namesake = x509_cert_alloc();
+    assert_eq(x509_parse(cg_ptr(namesake_der), cg_len(namesake_der), namesake), 1,
+      "a P-384 CA named like the root parses");
+    assert_eq(x509_verify_chain(vcek, inters, 0, namesake, CG_NOW), 0,
+      "  ...and the same child is rejected against it");
 
     # ============================================================
     # Group 5 — P-384 chain-link green path (3.6.7)
     # ============================================================
-    # Real P-384 CA (secp384r1, self-signed ecdsa-with-SHA384) signing a
-    # P-384 leaf with ecdsa-with-SHA384. Generated 2026-06-04 via OpenSSL
-    # 3.6.2; `openssl verify -CAfile ca.crt leaf.crt` -> OK.
+    # A P-384 CA (secp384r1, self-signed ecdsa-with-SHA384) signing a
+    # P-384 leaf with ecdsa-with-SHA384.
     test_group("x509_verify_chain — P-384 CA signs P-384 leaf (SHA-384)");
 
-    var P384CA_HEX = "308201ea3082016fa003020102021417ee35f250c82bbec682a8ffbd8aa30faa80ed1b300a06082a8648ce3d04030330223120301e06035504030c17536967696c2050333834205465737420526f6f74204341301e170d3236303630343139303533375a170d3336303630313139303533375a30223120301e06035504030c17536967696c2050333834205465737420526f6f742043413076301006072a8648ce3d020106052b81040022036200042416473a014113093400b498a8edcc95652e0eb95a942424b036a89e2aa60e68040538f532b2964799a2c54c95167acf7d6e1f1bcc32253b7bf08a70b99360a0523f5646c327bb8a7cc0a5fbc7e99afc8e8ad1768bc46ab987a896987f6ef3fca3663064301d0603551d0e04160414d0f4bbf4b22ab82bf16774d78ed404bf1b8677e9301f0603551d23041830168014d0f4bbf4b22ab82bf16774d78ed404bf1b8677e930120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106300a06082a8648ce3d0403030369003066023100c8f711376d5f3638373beb00fc791a996e58c65ee1daafe71ccfadaed8d270222f0fedd249d3a9d7146d4ff01be895e40231008a4b64acc617b56f1cdef4b6ef5948aec1a539e10b961f86e5286b2a57682bfdb0b50e3626f609aebd215fe501edd12d";
-    var P384LEAF_HEX = "308201c230820148a003020102021456337429790e1d4ded5e8d5b7094c6c82e8e1099300a06082a8648ce3d04030330223120301e06035504030c17536967696c2050333834205465737420526f6f74204341301e170d3236303630343139303533375a170d3237303630343139303533375a301f311d301b06035504030c14536967696c20503338342054657374204c6561663076301006072a8648ce3d020106052b8104002203620004aee2a49377abc2e59dfaa0abddffe90275dd7df607ed3aa0c68e8597ad0f19d3e30669dd78d0301cd608132db5d88e350b8f573e3ba182ecf50579c22c859238cd9beb431cc7268a9f86b6c7641c7fb14d5b28c4b4dbe4023fc42bf30090e444a3423040301d0603551d0e04160414d572dca5e15b6c59ed1f40789ce173b72c1425fa301f0603551d23041830168014d0f4bbf4b22ab82bf16774d78ed404bf1b8677e9300a06082a8648ce3d0403030368003065023100b685e14cc416526d6f4f04d3d6258ecd5212a935252a589ace54a842275fc223db83fd3eab8fc7d6d758e4458008724c023008f899436fb287ebde2e409072fa48a825645f568de9958b1e764d0f46c9aa67188d393b3e92b1004049d4d78057d202";
     var p384ca = x509_cert_alloc();
     var p384leaf = x509_cert_alloc();
-    assert_eq(x509_parse(hex_decode(P384CA_HEX, 988), 494, p384ca), 1, "P-384 CA parses");
+    assert_eq(x509_parse(cg_ptr(ca_der), cg_len(ca_der), p384ca), 1, "P-384 CA parses");
     assert_eq(x509_cert_curve(p384ca), X509_CURVE_P384, "P-384 CA curve = P-384");
     assert_eq(x509_cert_is_ca(p384ca), 1, "P-384 CA basicConstraints CA:TRUE");
-    assert_eq(x509_parse(hex_decode(P384LEAF_HEX, 908), 454, p384leaf), 1, "P-384 leaf parses");
+    assert_eq(x509_parse(cg_ptr(leaf_der), cg_len(leaf_der), p384leaf), 1, "P-384 leaf parses");
     assert_eq(x509_cert_sig_algo(p384leaf), X509_SIG_ECDSA_SHA384, "leaf sig algo = ECDSA-SHA384");
-    assert_eq(x509_verify_chain(p384leaf, inters, 0, p384ca, 1782864000), 1,
+    assert_eq(x509_verify_chain(p384leaf, inters, 0, p384ca, CG_NOW), 1,
       "P-384 CA → P-384 leaf (SHA-384) chain verifies");
     assert_eq(_x509_verify_link(p384leaf, p384ca), 1, "direct P-384 link verify");
     # Tamper the leaf's last signature byte → reject.
     var p384leaf_bad = x509_cert_alloc();
-    var bad_der = hex_decode(P384LEAF_HEX, 908);
-    store8(bad_der + 453, (load8(bad_der + 453) ^ 0x01) & 0xFF);
-    assert_eq(x509_parse(bad_der, 454, p384leaf_bad), 1, "tampered P-384 leaf parses");
+    var bad_der = cg_flip(leaf_der, 0 - 1);
+    assert_eq(x509_parse(cg_ptr(bad_der), cg_len(bad_der), p384leaf_bad), 1, "tampered P-384 leaf parses");
     assert_eq(_x509_verify_link(p384leaf_bad, p384ca), 0, "tampered P-384 signature rejected");
 
     # ============================================================
@@ -166,10 +184,9 @@ fn main() {
     # An ECDSA-SHA384 cert allocates a 96-byte raw_sig (r||s); via _into
     # it must come from the arena, leaving the GLOBAL heap unchanged
     # across a reset+parse loop. Warm-up parse first (init-once tables).
-    var p384_der = hex_decode(P384LEAF_HEX, 908);
     var arena = arena_new(8192);
     var wc = x509_cert_alloc_into(arena);
-    assert_eq(x509_parse_into(p384_der, 454, wc, arena), 1, "P-384 leaf parses via _into");
+    assert_eq(x509_parse_into(cg_ptr(leaf_der), cg_len(leaf_der), wc, arena), 1, "P-384 leaf parses via _into");
     assert_eq(x509_cert_sig_algo(wc), X509_SIG_ECDSA_SHA384, "_into P-384 leaf sig algo");
     var g0 = alloc_used();
     var li = 0;
@@ -178,7 +195,7 @@ fn main() {
         arena_reset(arena);
         var c2 = x509_cert_alloc_into(arena);
         if (c2 == 0) { bad = bad + 1; }
-        if (x509_parse_into(p384_der, 454, c2, arena) != 1) { bad = bad + 1; }
+        if (x509_parse_into(cg_ptr(leaf_der), cg_len(leaf_der), c2, arena) != 1) { bad = bad + 1; }
         li = li + 1;
     }
     assert_eq(bad, 0, "50 P-384 x509_parse_into iterations all succeed");

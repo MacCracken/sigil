@@ -1,0 +1,152 @@
+# cms_path_budget.tcyr — the nameConstraints work one CMS message may cause (3.16.0)
+#
+# A message brings the certificates its path is built from, and cms_verify judges up to eight paths.
+# Each one's nameConstraints checks were bounded, their sum was not: whoever holds a CA the root
+# certified can send many certificates for that CA's key, all heavy with constraints, and a signer
+# with as many names. All the paths of one search now share X509_NC_TOTAL_MAX.
+#
+# tests/certgen.cyr makes the certificates and messages. `heavy` CAs weigh 1,024 and the signer
+# below them has 512 names, so each path through one costs 2^19, half of the total.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+include "src/cms.cyr"
+include "tests/certgen.cyr"
+
+var g_rk = 0;
+var g_rn = 0;
+var g_root = 0;
+var g_ik = 0;
+var g_in = 0;
+var g_sk = 0;
+var g_signer = 0;
+var g_ns = 0;       # what the last verdict took
+
+# A certificate for the one CA key: `units` dNSName subtrees "a", excluded, and then `last`, excluded
+# too unless 0. The serial number tells them apart.
+fn ca(serial, units, last): i64 {
+    var g = cg_new(0);
+    var i = 0;
+    while (i < units) { cg_dns(g, "a"); i = i + 1; }
+    if (last != 0) { cg_dns(g, last); }
+    var x = cg_exts_ca(0 - 1, g_ik, g_rk);
+    cg_ext_nc(x, CG_CRIT, 0, g);
+    return cg_cert(serial, g_rn, g_rk, g_in, g_ik, x);
+}
+
+# cms_verify's reason for the signer's message carrying the `n` CA certificates cas[0 .. n), in order.
+fn verdict(cas, n): i64 {
+    var msg = cg_cms("sigil", 5, g_signer, g_sk);
+    var i = 0;
+    while (i < n) { cg_cms_add(msg, load64(cas + 8 * i)); i = i + 1; }
+    var w = cg_cms_make(msg);
+    var m = cms_alloc();
+    if (cms_parse(cg_ptr(w), cg_len(w), m) != 1) { return 0 - 1; }
+    var why = 99;
+    var t = clock_now_ns();
+    var r = cms_verify(m, 0, 0, 0, 0, cg_ptr(g_root), cg_len(g_root), CG_NOW, CMS_PURPOSE_ANY, &why);
+    g_ns = clock_now_ns() - t;
+    if ((r == 1) != (why == CMS_VOK)) { return 98; }
+    return why;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+    g_rk = cg_key(CG_P256, "path budget root");
+    g_ik = cg_key(CG_P256, "path budget ca");
+    g_sk = cg_key(CG_P256, "path budget signer");
+    g_rn = cg_name("Path Budget Root");
+    g_in = cg_name("Path Budget CA");
+    g_root = cg_cert(1, g_rn, g_rk, g_rn, g_rk, cg_exts_ca(0 - 1, g_rk, g_rk));
+    var x = cg_exts_leaf(g_sk, g_ik);
+    var names = cg_new(0);
+    var i = 0;
+    while (i < 509) { cg_dns(names, "zz"); i = i + 1; }
+    cg_dns(names, "own.b");
+    cg_ext_san(x, CG_PLAIN, names);
+    g_signer = cg_cert(9, g_in, g_ik, cg_name("signer"), g_sk, x);
+
+    var good = ca(2, 1024, 0);
+    var bad = ca(3, 1023, "b");                  # excludes the signer's own.b, the last subtree of all
+    var bad2 = ca(4, 1023, "b");
+    var c: i64[8];
+
+    test_group("the paths of one message share X509_NC_TOTAL_MAX");
+    assert_eq(X509_NC_TOTAL_MAX, 2 * X509_NC_CHECK_MAX, "two checks at X509_NC_CHECK_MAX fit in it");
+    c[0] = good;
+    assert_eq(verdict(&c, 1), CMS_VOK, "one path at 2^19: verifies");
+    c[0] = bad;
+    assert_eq(verdict(&c, 1), CMS_VERR_TRUST, "one whose CA excludes the signer's name: REFUSED");
+    c[1] = good;
+    assert_eq(verdict(&c, 2), CMS_VOK, "  ...the good CA certificate after it, 2^20 together: verifies");
+    c[1] = bad2;
+    c[2] = good;
+    assert_eq(verdict(&c, 3), CMS_VERR_TRUST, "  ...after two of them: REFUSED, the work is spent");
+    c[0] = good;
+    c[1] = bad;
+    c[2] = bad2;
+    assert_eq(verdict(&c, 3), CMS_VOK, "  ...before them: verifies");
+    c[0] = ca(5, 10, "b");
+    c[1] = ca(6, 10, "b");
+    c[2] = ca(7, 10, "b");
+    c[3] = good;
+    assert_eq(verdict(&c, 4), CMS_VOK, "three light ones before it: verifies");
+
+    test_group("a hostile message costs no more than the total");
+    i = 0;
+    while (i < 8) { c[i] = ca(10 + i, 1023, "b"); i = i + 1; }
+    verdict(&c, 2);
+    var best2 = g_ns;
+    assert_eq(verdict(&c, 8), CMS_VERR_TRUST, "eight certificates of that CA, all heavy: REFUSED");
+    var best8 = g_ns;
+    i = 0;
+    while (i < 4) {
+        verdict(&c, 2);
+        if (g_ns < best2) { best2 = g_ns; }
+        verdict(&c, 8);
+        if (g_ns < best8) { best8 = g_ns; }
+        i = i + 1;
+    }
+    # Two of them use the total up; the other six cost their signatures. Each its best of five.
+    assert_lt(best8, 2 * best2, "  ...in under twice the time two of them take (3.16.0's cap alone: four times)");
+    sys_write(1, "  two: ", 7); fmt_int(best2 / 1000); sys_write(1, " us, eight: ", 12); fmt_int(best8 / 1000);
+    sys_write(1, " us\n", 4);
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 100) { exit_code = 100; }
+sys_exit_group(exit_code);

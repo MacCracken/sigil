@@ -28,12 +28,12 @@ enum CertPinResult {
 # Pin set struct
 # 6 fields * 8 = 48 bytes. expires == 0 means no expiry.
 #
-# The pins/backups array+count pairs ship 3-arg convenience setters
-# (`set_pins(e, ptr, count)`, `set_backups(e, ptr, count)`) in the
-# 1.0 surface. Those would collide with derive's auto-generated
-# 2-arg setters. Resolved by naming the array-pointer fields
-# `pins_arr` / `backups_arr`; the 1.0 `pins`/`backups` getters and
-# 3-arg setters stay as thin wrappers delegating through derive.
+# The 1.0 surface has a 3-arg `set_pins(e, ptr, count)`, which would
+# collide with derive's 2-arg setter for a field named `pins`, so the
+# array-pointer fields are `pins_arr` / `backups_arr` and the 1.0
+# `pins` / `backups` getters and `set_pins` are thin wrappers. Backup
+# pins are set with derive's two setters, `set_backups_arr` and
+# `set_backup_count` (`set_backups` had no caller; removed in 3.16.0).
 # ================================================================
 
 #derive(accessors)
@@ -53,8 +53,8 @@ fn certpin_entry_new(host, expires): i64 {
     return e;
 }
 
-# 1.0 API preservation — `pins`/`backups` getters + 3-arg
-# `set_pins`/`set_backups` setters delegate through derive accessors.
+# 1.0 API preservation — the `pins`/`backups` getters and the 3-arg
+# `set_pins` delegate through derive accessors.
 fn certpin_entry_pins(e): i64 { return certpin_entry_pins_arr(e); }
 # Accessor: the backup-pin array of a cert-pin entry.
 fn certpin_entry_backups(e): i64 { return certpin_entry_backups_arr(e); }
@@ -64,13 +64,6 @@ fn certpin_entry_set_pins(e, pins_ptr, count): i64 {
     certpin_entry_set_pin_count(e, count);
     return 0;
 }
-# Set the backup pin set on a cert-pin entry.
-fn certpin_entry_set_backups(e, backups_ptr, count): i64 {
-    certpin_entry_set_backups_arr(e, backups_ptr);
-    certpin_entry_set_backup_count(e, count);
-    return 0;
-}
-
 # CertPinSet — 3 fields * 8 = 24 bytes. Same `entries`/3-arg
 # setter collision as PinnedCert; resolved with the same
 # `entries_arr` rename + thin wrappers for the 1.0 surface.
@@ -188,10 +181,20 @@ fn certpin_find_entry(pin_set, host): i64 {
     return 0;
 }
 
+# 1 if `t` is a time, or X509_TIME_UNCHECKED (x509.cyr's, by value: this file needs no X.509 module);
+# else 0. The rule of _x509_time_given, which certificates' dates are held to.
+fn _cp_time_given(t): bool {
+    if (t > 0) { return true; }
+    if (t == 0x8000000000000000) { return true; }
+    return false;
+}
+
 # Verify a certificate pin against a pin set.
 # host: the server's DNS name, matched case-insensitively with one trailing '.' ignored.
 # actual_pin: the base64-encoded SPKI SHA-256 hash from the presented cert.
-# current_time: unix timestamp (0 to skip expiry check).
+# current_time: unix timestamp. 0 and every other negative or zero value is no time, and pins with an
+# expiry are then CERTPIN_EXPIRED (3.16.0; until then they counted as valid, and clock_epoch_secs
+# answers 0 on agnos when it cannot read the clock). X509_TIME_UNCHECKED skips the expiry on purpose.
 # Returns a CertPinResult constant. With sigil's log on (3.14.9), CERTPIN_EXPIRED and
 # CERTPIN_MISMATCH are one event naming the host; a host with no pin is not refused.
 fn certpin_verify_pin(host, actual_pin, pin_set, current_time): i64 {
@@ -203,6 +206,10 @@ fn certpin_verify_pin(host, actual_pin, pin_set, current_time): i64 {
     # Check expiry
     var expires = certpin_entry_expires(entry);
     if (expires != 0) {
+        if (_cp_time_given(current_time) == 0) {
+            _sigil_log_warn("certpin_verify_pin", "no time was given to check the pins' expiry at", host);
+            return CERTPIN_EXPIRED;
+        }
         if (current_time > expires) {
             _sigil_log_warn("certpin_verify_pin", "the host's pins have expired", host);
             return CERTPIN_EXPIRED;
@@ -599,12 +606,4 @@ fn certpin_info_new(): i64 {
     if (c == 0) { return 0; }
     memset(c, 0, 56);
     return c;
-}
-
-# Check pin expiry against current time.
-# Returns 1 if expired, 0 if not expired or no expiry set.
-fn certpin_check_pin_expiry(entry, current_time): i64 {
-    var expires = certpin_entry_expires(entry);
-    if (expires == 0) { return 0; }
-    return current_time > expires;
 }

@@ -1,0 +1,458 @@
+# x509_exact.tcyr — a certificate's extensions and public key hold what they say and nothing else (3.16.0)
+#
+# Until 3.16.0 x509_parse left some bytes unread: a second instance of any extension it does not
+# use, whatever followed an extension's value (a critical flag there was missed), a second extension
+# list, an empty one, and bytes or wrong parameters in an EC or RSA SubjectPublicKeyInfo. Such a
+# certificate reads one way here and another way elsewhere. It is refused now, and so is one with
+# more than X509_MAX_EXTENSIONS extensions. Each refused certificate below stands beside one that
+# differs in that one point and verifies. x509_cert_eku_purposes is here too.
+#
+# tests/certgen.cyr makes the certificates; what a real CA issues is in x509_interop.tcyr.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+include "tests/certgen.cyr"
+
+var g_rk = 0;       # the root's key, its name, itself parsed
+var g_rn = 0;
+var g_root = 0;
+var g_lk = 0;       # the leaf's key
+
+fn parse(w): i64 {
+    var c = x509_cert_alloc();
+    if (x509_parse(cg_ptr(w), cg_len(w), c) != 1) { return 0; }
+    return c;
+}
+
+fn leaf(exts): i64 { return cg_req(2, g_rn, g_rk, cg_name("leaf"), g_lk, exts); }
+
+# The certificate request `c` asks for: 1 when it verifies under the root, 0 when x509_parse refuses
+# it, -1 when it parses and does not verify.
+fn verdict(c): i64 { return judged(cg_make(c)); }
+fn judged(w): i64 {
+    var l = parse(w);
+    if (l == 0) { return 0; }
+    if (x509_verify_chain(l, 0, 0, g_root, CG_NOW) != 1) { return 0 - 1; }
+    return 1;
+}
+
+# A leaf's usual four extensions followed by the bytes `more` (hex): the verdict on it.
+fn with(more): i64 {
+    var x = cg_exts_leaf(g_lk, g_rk);
+    cg_hex(x, more);
+    return verdict(leaf(x));
+}
+# A leaf whose extension field [3] holds the bytes `hex`.
+fn field(hex): i64 { return verdict(cg_raw_exts(leaf(0), cg_from_hex(hex))); }
+
+# `n` extensions with empty values, the OIDs 1.2.3.<i>, the last one's <i> being `last`.
+fn many(n, last): i64 {
+    var x = cg_new(16 * n);
+    var i = 0;
+    while (i < n) {
+        var k = i;
+        if (i == n - 1) { k = last; }
+        cg_hex(x, "300806042a03");
+        cg_byte(x, 0x80 | (k >> 7));
+        cg_byte(x, k & 0x7F);
+        cg_hex(x, "0400");
+        i = i + 1;
+    }
+    return x;
+}
+
+# `n` extensions whose OIDs are `len` octets, alike but for the last one, with empty values.
+fn long_ids(n, len): i64 {
+    var x = cg_new(n * (len + 12));
+    var i = 0;
+    while (i < n) {
+        var e = cg_open(x, 0x30);
+        var o = cg_open(x, 0x06);
+        cg_fill(x, 0x2A, len - 1);
+        cg_byte(x, i);
+        cg_close(x, o);
+        cg_hex(x, "0400");
+        cg_close(x, e);
+        i = i + 1;
+    }
+    return x;
+}
+
+# A leaf's verdict with its version field [0] holding the bytes `hex`.
+fn versioned(hex): i64 {
+    var t = cg_tbs(leaf(cg_exts_leaf(g_lk, g_rk)));
+    var n = cg_len(t);
+    var rest = _cg_next(cg_ptr(t), _cg_body(cg_ptr(t), 0, n), n);
+    var w = cg_new(n + 16);
+    var m = cg_open(w, 0x30);
+    cg_wrap(w, 0xA0, cg_from_hex(hex));
+    cg_raw(w, cg_ptr(t) + rest, n - rest);
+    cg_close(w, m);
+    return judged(cg_seal(w, g_rk, CG_BY_KEY));
+}
+
+# A leaf whose SubjectPublicKeyInfo is `spki`.
+fn keyed(spki): i64 { return verdict(cg_set_spki(leaf(cg_exts_leaf(g_lk, g_rk)), spki)); }
+
+# SEQUENCE { SEQUENCE { alg_hex }, BIT STRING { 0, key, key_more }, more } for key `k`.
+fn spki(alg_hex, k, key_more, more): i64 {
+    var w = cg_new(700);
+    var m = cg_open(w, 0x30);
+    cg_wrap(w, 0x30, cg_from_hex(alg_hex));
+    var b = cg_open(w, 0x03);
+    cg_byte(w, 0);
+    cg_raw(w, cg_pub(k), cg_publen(k));
+    cg_hex(w, key_more);
+    cg_close(w, b);
+    cg_hex(w, more);
+    cg_close(w, m);
+    return w;
+}
+
+# The rows every kind of key has: `alg` is its AlgorithmIdentifier's content, `alg_more` the same with
+# a NULL behind it.
+fn key_rows(k, alg, alg_more): i64 {
+    assert_eq(keyed(spki(alg, k, "", "")), 1, "as it should be: verifies");
+    assert_eq(keyed(spki(alg_more, k, "", "")), 0, "a NULL after its parameters: REFUSED");
+    assert_eq(keyed(spki(alg, k, "00", "")), 0, "a byte after the key: REFUSED");
+    var ub = spki(alg, k, "", "");
+    var u = cg_ptr(ub);
+    var ue = cg_len(ub);
+    var bits = _cg_next(u, _cg_body(u, 0, ue), ue);
+    store8(u + _cg_body(u, bits, ue), 1);
+    assert_eq(keyed(ub), 0, "a BIT STRING with an unused bit: REFUSED");
+    assert_eq(keyed(spki(alg, k, "", "0500")), 0, "a NULL after the key's BIT STRING: REFUSED");
+    return 0;
+}
+
+# An RSA SubjectPublicKeyInfo whose RSAPublicKey holds the hex `before`, n, e and the hex `after`;
+# `outside` follows it in the BIT STRING.
+fn rsa_key(k, before, after, outside): i64 {
+    var p = cg_pub(k);
+    var b = _cg_body(p, 0, cg_publen(k));
+    var w = cg_new(700);
+    var m = cg_open(w, 0x30);
+    cg_wrap(w, 0x30, cg_from_hex("06092a864886f70d0101010500"));
+    var s = cg_open(w, 0x03);
+    cg_byte(w, 0);
+    var q = cg_open(w, 0x30);
+    cg_hex(w, before);
+    cg_raw(w, p + b, cg_publen(k) - b);
+    cg_hex(w, after);
+    cg_close(w, q);
+    cg_hex(w, outside);
+    cg_close(w, s);
+    cg_close(w, m);
+    return w;
+}
+
+# An RSA SubjectPublicKeyInfo whose n and e are INTEGERs of the contents `n_led` + the modulus' 256
+# bytes and `e_hex`.
+fn rsa_ints(k, n_led, e_hex): i64 {
+    var p = cg_pub(k);
+    var b = _cg_body(p, 0, cg_publen(k));
+    var nv = _cg_body(p, b, cg_publen(k)) + 1;             # after the sign octet
+    var i = cg_new(300);
+    cg_hex(i, n_led);
+    cg_raw(i, p + nv, 256);
+    var q = cg_new(300);
+    cg_wrap(q, 0x02, i);
+    cg_wrap(q, 0x02, cg_from_hex(e_hex));
+    var s = cg_new(300);
+    cg_byte(s, 0);
+    cg_wrap(s, 0x30, q);
+    var c = cg_new(300);
+    cg_wrap(c, 0x30, cg_from_hex("06092a864886f70d0101010500"));
+    cg_wrap(c, 0x03, s);
+    var w = cg_new(300);
+    cg_wrap(w, 0x30, c);
+    return w;
+}
+
+# An RSA SubjectPublicKeyInfo of the right bytes under a wrong length: `inner` 0 ends the BIT STRING
+# before the RSAPublicKey's last five bytes, which are e; `inner` 1 ends the RSAPublicKey there.
+fn rsa_split(k, inner): i64 {
+    var w = cg_new(700);
+    var m = cg_open(w, 0x30);
+    cg_wrap(w, 0x30, cg_from_hex("06092a864886f70d0101010500"));
+    var n = cg_publen(k);
+    var q = cg_from(cg_pub(k), n);
+    if (load8(cg_ptr(q) + 1) != 0x82) { cg_die("rsa_split: not the length expected", 0); }
+    if (load8(cg_ptr(q) + n - 5) != 0x02) { cg_die("rsa_split: e is not three bytes", 0); }
+    if (inner == 1) { store8(cg_ptr(q) + 3, load8(cg_ptr(q) + 3) - 5); }
+    var l = 1 + n;
+    if (inner == 0) { l = l - 5; }
+    cg_byte(w, 0x03);
+    cg_byte(w, 0x82);
+    cg_byte(w, l >> 8);
+    cg_byte(w, l & 0xFF);
+    cg_byte(w, 0);
+    cg_put(w, q);
+    cg_close(w, m);
+    return w;
+}
+
+# A leaf whose extendedKeyUsage lists `oids`, parsed.
+fn eku_leaf(oids): i64 {
+    var x = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_eku(x, CG_PLAIN, oids);
+    return parse(cg_make(leaf(x)));
+}
+# x509_cert_eku_purposes and x509_cert_eku of that leaf.
+fn eku_row(oids, want, tls): i64 {
+    var c = eku_leaf(oids);
+    if (c == 0) { assert(0, oids); return 0; }
+    assert_eq(x509_cert_eku_purposes(c), want, oids);
+    assert_eq(x509_cert_eku(c), tls, "  ...x509_cert_eku");
+    return 0;
+}
+
+fn run_extensions(): i64 {
+    test_group("an extension appears once");
+    # subjectKeyIdentifier, which x509.cyr does not read, is among the usual four.
+    assert_eq(with(""), 1, "the usual four: verifies");
+    assert_eq(with("300a06032a030404030101ff"), 1, "and a private one: verifies");
+    assert_eq(with("300a06032a030404030101ff300a06032a030404030101ff"), 0,
+      "that one twice: REFUSED (3.15.3: verified)");
+    assert_eq(with("300a06032a030404030101ff300706032a03040400"), 0, "  ...with another value: REFUSED");
+    # The byte behind the first one's OID is 04, the OCTET STRING's tag, and so is this one's last.
+    assert_eq(with("300a06032a030404030101ff300b06042a03040404030101ff"), 1, "one the first is a prefix of: verifies");
+    assert_eq(with("300a06032a030404030101ff300a06032a030504030101ff"), 1, "one with another last byte: verifies");
+    assert_eq(with("300a06032a030404030101ff300a06032a010404030101ff"), 1, "  ...in one before it: verifies");
+    var x = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_ski(x, g_lk);
+    assert_eq(verdict(leaf(x)), 0, "subjectKeyIdentifier twice: REFUSED (3.15.3: verified)");
+    x = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_ku(x, CG_CRIT, CG_KU_SIGN);
+    assert_eq(verdict(leaf(x)), 0, "keyUsage twice: REFUSED");
+    x = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_bc(x, CG_CRIT, 0, 0 - 1);
+    assert_eq(verdict(leaf(x)), 0, "basicConstraints twice: REFUSED");
+    x = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_eku(x, CG_PLAIN, "serverAuth");
+    cg_ext_eku(x, CG_PLAIN, "serverAuth");
+    assert_eq(verdict(leaf(x)), 0, "extendedKeyUsage twice: REFUSED");
+    x = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_dns(x, "a.example");
+    cg_ext_dns(x, "a.example");
+    assert_eq(verdict(leaf(x)), 0, "subjectAltName twice: REFUSED");
+    assert_eq(with("300406000400"), 0, "one whose OID is empty: REFUSED (3.15.3: verified)");
+
+    test_group("at most X509_MAX_EXTENSIONS of them");
+    assert_eq(X509_MAX_EXTENSIONS, 64, "X509_MAX_EXTENSIONS is 64");
+    assert_eq(verdict(leaf(many(64, 63))), 1, "64: verifies");
+    assert_eq(verdict(leaf(many(65, 64))), 0, "65: REFUSED (3.15.3: verified)");
+    assert_eq(verdict(leaf(many(64, 0))), 0, "64, the last the same as the first: REFUSED");
+    assert_eq(verdict(leaf(many(64, 62))), 0, "64, the last the same as the one before it: REFUSED");
+    # 64 KB of them: comparing each with all before it is 20.5 million compares.
+    var big = cg_make(leaf(many(6400, 6399)));
+    var best = 0x7FFFFFFFFFFFFFFF;
+    var k = 0;
+    var c = x509_cert_alloc();
+    while (k < 5) {
+        var t = clock_now_ns();
+        assert_eq(x509_parse(cg_ptr(big), cg_len(big), c), 0, "6,400 of them: REFUSED");
+        t = clock_now_ns() - t;
+        if (t < best) { best = t; }
+        k = k + 1;
+    }
+    assert_lt(best, 20000000, "  ...in under 20 ms (compared all with all: 0.7 s)");
+
+    test_group("an extension's OID has at most X509_MAX_EXTN_ID_LEN octets");
+    assert_eq(X509_MAX_EXTN_ID_LEN, 64, "X509_MAX_EXTN_ID_LEN is 64");
+    assert_eq(verdict(leaf(long_ids(1, 64))), 1, "64: verifies");
+    assert_eq(verdict(leaf(long_ids(1, 65))), 0, "65: REFUSED (3.15.3: verified)");
+    assert_eq(verdict(leaf(long_ids(64, 64))), 1, "64 of them, alike but for the last octet: verifies");
+    big = cg_make(leaf(long_ids(64, 16000)));
+    best = 0x7FFFFFFFFFFFFFFF;
+    k = 0;
+    while (k < 5) {
+        var u = clock_now_ns();
+        assert_eq(x509_parse(cg_ptr(big), cg_len(big), c), 0, "64 of 16,000 octets, 1 MB: REFUSED");
+        u = clock_now_ns() - u;
+        if (u < best) { best = u; }
+        k = k + 1;
+    }
+    assert_lt(best, 20000000, "  ...in under 20 ms (compared with each other: 0.1 s)");
+
+    test_group("nothing follows an extension's value");
+    assert_eq(with("300a06032a03040403040101"), 1, "a private one, not critical: verifies");
+    assert_eq(with("300d06032a030404030401010101ff"), 0,
+      "TRUE after its value, a critical flag misplaced: REFUSED (3.15.3: verified)");
+    assert_eq(with("300d06032a03040101ff0403040101"), 0,
+      "  ...in the right place: REFUSED, a critical one nobody reads");
+    assert_eq(with("300c06032a030404030401010500"), 0, "a NULL after it: REFUSED (3.15.3: verified)");
+    assert_eq(with("300c06032a030404030401010400"), 0, "a second value: REFUSED (3.15.3: verified)");
+    assert_eq(with("300506032a0304"), 0, "no value: REFUSED");
+
+    test_group("one extension list, not empty, and nothing after it");
+    assert_eq(verdict(leaf(0)), 1, "no extensions at all: verifies");
+    assert_eq(field("300a300806032a0304040100"), 1, "a list of one: verifies");
+    assert_eq(field("300a300806032a0304040100300a300806032a0305040100"), 0,
+      "a second list: REFUSED (3.15.3: verified)");
+    assert_eq(field("300a300806032a03040401000500"), 0, "a NULL after the list: REFUSED (3.15.3: verified)");
+    assert_eq(field("3000"), 0, "an empty list: REFUSED (3.15.3: verified)");
+    assert_eq(field(""), 0, "no list: REFUSED");
+    assert_eq(field("300c300806032a03040401000500"), 0, "a NULL in the list: REFUSED");
+    return 0;
+}
+
+fn run_version(): i64 {
+    test_group("the version field holds one INTEGER, 2");
+    assert_eq(versioned("020102"), 1, "as it should be: verifies");
+    assert_eq(versioned("0201020500"), 0, "a NULL after it: REFUSED (3.15.3: verified)");
+    assert_eq(versioned("020102020100"), 0, "a second INTEGER: REFUSED (3.15.3: verified)");
+    assert_eq(versioned("02010200"), 0, "a zero byte after it: REFUSED (3.15.3: verified)");
+    assert_eq(versioned("020101"), 0, "version 2: REFUSED");
+    assert_eq(versioned(""), 0, "empty: REFUSED");
+    return 0;
+}
+
+fn run_keys(): i64 {
+    test_group("SubjectPublicKeyInfo: P-256");
+    var p256 = "06072a8648ce3d020106082a8648ce3d030107";
+    key_rows(g_lk, p256, "06072a8648ce3d020106082a8648ce3d0301070500");
+    assert_eq(keyed(spki("06072a8648ce3d0201", g_lk, "", "")), 0, "no curve: REFUSED");
+    assert_eq(keyed(spki("06072a8648ce3d020106052b81040022", g_lk, "", "")), 0, "the other curve: REFUSED");
+
+    test_group("SubjectPublicKeyInfo: P-384");
+    key_rows(cg_key(CG_P384, "exact p384"), "06072a8648ce3d020106052b81040022",
+      "06072a8648ce3d020106052b810400220500");
+
+    test_group("SubjectPublicKeyInfo: Ed25519");
+    var ed = cg_key(CG_ED25519, "exact ed25519");
+    key_rows(ed, "06032b6570", "06032b65700500");
+    assert_eq(keyed(spki("06032b6570" + "06032b6570", ed, "", "")), 0, "an OID for parameters: REFUSED");
+
+    test_group("SubjectPublicKeyInfo: RSA");
+    var rsa = cg_rsa_key(0);
+    key_rows(rsa, "06092a864886f70d0101010500", "06092a864886f70d01010105000500");
+    assert_eq(keyed(spki("06092a864886f70d010101", rsa, "", "")), 0, "no parameters: REFUSED (3.15.3: verified)");
+    assert_eq(keyed(spki("06092a864886f70d0101010400", rsa, "", "")), 0, "an OCTET STRING for the NULL: REFUSED");
+    assert_eq(keyed(spki("06092a864886f70d010101050100", rsa, "", "")), 0, "a NULL one byte long: REFUSED");
+    assert_eq(keyed(rsa_key(rsa, "", "", "")), 1, "RSAPublicKey put together here, n and e: verifies");
+    assert_eq(keyed(rsa_key(rsa, "", "020103", "")), 0, "a third INTEGER after e: REFUSED (3.15.3: verified)");
+    assert_eq(keyed(rsa_key(rsa, "", "0500", "")), 0, "a NULL after e: REFUSED (3.15.3: verified)");
+    assert_eq(keyed(rsa_key(rsa, "020100", "", "")), 0, "a version before n: REFUSED");
+    assert_eq(keyed(rsa_ints(rsa, "00", "010001")), 1, "each INTEGER put together here: verifies");
+    assert_eq(keyed(rsa_ints(rsa, "", "010001")), 0, "n without its sign octet, so negative: REFUSED (3.15.3: verified)");
+    assert_eq(keyed(rsa_ints(rsa, "00", "810001")), 0, "a negative e: REFUSED (3.15.3: verified)");
+    assert_eq(keyed(rsa_ints(rsa, "00", "")), 0, "an empty e: REFUSED");
+    assert_eq(keyed(rsa_ints(rsa, "0000", "00010001")), 1, "zero octets in front of n and e: verifies, as in OpenSSL");
+    assert_eq(keyed(rsa_split(rsa, 0)), 0, "the BIT STRING ends before e does: REFUSED");
+    assert_eq(keyed(rsa_split(rsa, 1)), 0, "the RSAPublicKey ends before e: REFUSED");
+    assert_eq(keyed(rsa_key(rsa, "", "", "0500")), 0, "a NULL after the RSAPublicKey: REFUSED (3.15.3: verified)");
+    return 0;
+}
+
+# A leaf signed RSASSA-PSS with `sig`, salted with `salt` octets, its AlgorithmIdentifiers saying so:
+# the verdict under a root with that RSA key.
+fn salted(rsa, root, sig, salt): i64 {
+    var c = cg_req(2, g_rn, rsa, cg_name("leaf"), g_lk, cg_exts_leaf(g_lk, rsa));
+    cg_salt(cg_sig(c, sig), salt);
+    var l = parse(cg_make(c));
+    if (l == 0) { return 0; }
+    if (x509_verify_chain(l, 0, 0, root, CG_NOW) != 1) { return 0 - 1; }
+    return 1;
+}
+
+fn run_pss(): i64 {
+    test_group("RSASSA-PSS states a salt as long as its hash");
+    var rsa = cg_rsa_key(0);
+    var root = parse(cg_cert(1, g_rn, rsa, g_rn, rsa, cg_exts_ca(0 - 1, rsa, rsa)));
+    assert(root != 0, "an RSA root parses");
+    assert_eq(salted(rsa, root, CG_PSS_SHA256, 32), 1, "SHA-256, 32: verifies");
+    assert_eq(salted(rsa, root, CG_PSS_SHA256, 48), 0, "  ...48: REFUSED");
+    assert_eq(salted(rsa, root, CG_PSS_SHA384, 48), 1, "SHA-384, 48: verifies");
+    assert_eq(salted(rsa, root, CG_PSS_SHA384, 32), 0, "  ...32: REFUSED");
+    assert_eq(salted(rsa, root, CG_PSS_SHA512, 64), 1, "SHA-512, 64: verifies (3.15.3: refused)");
+    assert_eq(salted(rsa, root, CG_PSS_SHA512, 32), 0, "  ...32: REFUSED");
+    assert_eq(salted(rsa, root, CG_PSS_SHA512, 63), 0, "  ...63: REFUSED");
+    return 0;
+}
+
+fn run_eku(): i64 {
+    test_group("x509_cert_eku_purposes");
+    var none = parse(cg_make(leaf(cg_exts_leaf(g_lk, g_rk))));
+    assert(none != 0, "a leaf without the extension parses");
+    assert_eq(x509_cert_eku_purposes(none), 0, "  ...and has 0");
+    assert_eq(x509_cert_eku(none), 0, "  ...x509_cert_eku");
+    # An empty list (RFC 5280 asks for one purpose at least): present, and good for nothing.
+    var ex = cg_exts_leaf(g_lk, g_rk);
+    cg_ext_hex(ex, "2.5.29.37", CG_PLAIN, "3000");
+    var el = parse(cg_make(leaf(ex)));
+    assert(el != 0, "one that lists nothing parses");
+    assert_eq(x509_cert_eku_purposes(el), X509_EKU_PRESENT, "  ...and is present, with no purpose");
+    assert_eq(x509_cert_eku(el), 0x100, "  ...x509_cert_eku");
+    eku_row("serverAuth", X509_EKU_PRESENT | X509_EKU_SERVER_AUTH, 0x101);
+    eku_row("clientAuth", X509_EKU_PRESENT | X509_EKU_CLIENT_AUTH, 0x100);
+    eku_row("codeSigning", X509_EKU_PRESENT | X509_EKU_CODE_SIGNING, 0x100);
+    eku_row("emailProtection", X509_EKU_PRESENT | X509_EKU_EMAIL, 0x100);
+    eku_row("timeStamping", X509_EKU_PRESENT | X509_EKU_TIME_STAMPING, 0x100);
+    eku_row("2.5.29.37.0", X509_EKU_PRESENT | X509_EKU_ANY, 0x101);
+    eku_row("serverAuth clientAuth", X509_EKU_PRESENT | X509_EKU_SERVER_AUTH | X509_EKU_CLIENT_AUTH, 0x101);
+    eku_row("clientAuth serverAuth", X509_EKU_PRESENT | X509_EKU_SERVER_AUTH | X509_EKU_CLIENT_AUTH, 0x101);
+    eku_row("codeSigning 1.3.6.1.4.1.311.10.3.6", X509_EKU_PRESENT | X509_EKU_CODE_SIGNING | X509_EKU_OTHER, 0x100);
+    # OCSP signing, and OIDs one arc shorter, one longer or one digit off a known one
+    eku_row("1.3.6.1.5.5.7.3.9", X509_EKU_PRESENT | X509_EKU_OTHER, 0x100);
+    eku_row("1.3.6.1.5.5.7.3", X509_EKU_PRESENT | X509_EKU_OTHER, 0x100);
+    eku_row("1.3.6.1.5.5.7.3.1.1", X509_EKU_PRESENT | X509_EKU_OTHER, 0x100);
+    eku_row("1.3.6.1.5.5.7.4.1", X509_EKU_PRESENT | X509_EKU_OTHER, 0x100);
+    eku_row("2.5.29.37", X509_EKU_PRESENT | X509_EKU_OTHER, 0x100);
+    eku_row("2.5.29.37.0.1", X509_EKU_PRESENT | X509_EKU_OTHER, 0x100);
+    assert_eq(X509_EKU_SERVER_AUTH | X509_EKU_CLIENT_AUTH | X509_EKU_CODE_SIGNING | X509_EKU_EMAIL
+      | X509_EKU_TIME_STAMPING | X509_EKU_ANY | X509_EKU_OTHER | X509_EKU_PRESENT, 0x17F, "the bits are apart");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+    g_rk = cg_key(CG_P256, "exact root");
+    g_lk = cg_key(CG_P256, "exact leaf");
+    g_rn = cg_name("Exact Root");
+    g_root = parse(cg_cert(1, g_rn, g_rk, g_rn, g_rk, cg_exts_ca(0 - 1, g_rk, g_rk)));
+    assert(g_root != 0, "the root parses");
+    run_extensions();
+    run_version();
+    run_keys();
+    run_pss();
+    run_eku();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 100) { exit_code = 100; }
+sys_exit_group(exit_code);

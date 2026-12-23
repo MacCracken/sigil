@@ -1,0 +1,571 @@
+# tests/teegen.cyr — SGX and TDX quotes and SEV-SNP reports made inside a test (3.16.0).
+#
+# A test asks for a quote or a report, changes the fields it is about by their names in the vendor's
+# document, and gets the signed bytes. Like tests/certgen.cyr, which it is built on: the same calls give
+# the same bytes on every run and target, and a wrong name, length or key prints "certgen: ..." and ends
+# the test with exit status 1. Include it after tests/certgen.cyr.
+#
+# THIS IS THE INDEPENDENT SIDE. The layouts below are typed from the vendors' documents, as lists of names
+# and sizes in the documents' order, never from src/. A layout wrong in a parser and in its fixtures shows
+# in no test (the header of tests/tcyr/tee_real_vectors.tcyr has one that was). tests/tcyr/teegen.tcyr
+# holds them to real evidence: from a real quote's or report's own values this file builds the same bytes.
+#
+#   var p = tg_intel_pki();                                          # root, PCK platform CA, PCK
+#   var q = tg_sgx(cg_key(CG_P256, "my ak"), tg_leaf_key(p), tg_pem(p));
+#   tg_set(q, "MRENCLAVE", "5e");                                    # one octet fills the field
+#   tg_num(q, "QE.ISVPRODID", 2);                                    # the QE report's fields: "QE."
+#   var w = tg_make(q);                                              # cg_ptr(w), cg_len(w)
+#   var bad = cg_flip(w, tg_at(q, "MRENCLAVE"));                     # changed after it was signed
+#
+# WHAT tg_make WORKS OUT, unless the test has set it: the sizes (BODY_SIZE, SIGNATURE_SIZE, OUTER_SIZE,
+# AUTH_SIZE, CERT_SIZE), ATTESTATION_KEY, QE.REPORTDATA, QE_REPORT_SIGNATURE, QUOTE_SIGNATURE, and a
+# report's SIGNATURE_R and SIGNATURE_S.
+#
+# Documents: Intel "SGX ECDSA QuoteLibReference DCAP API" appendix A (quote version 3, the enclave report
+# body, certification data); Intel "TDX DCAP Quoting Library API" appendix A (versions 4 and 5, the TD
+# quote body); Intel's Quote Verification Library, QuoteStructures.h; AMD publication 56860 (SEV-SNP
+# Firmware ABI); AMD publication 57230 (VCEK Certificate and KDS Interface).
+
+# ================================================================
+# Layouts: "NAME size NAME size ...", sizes in octets. RESERVED_n starts at n in its table; AMD counts in
+# hex. In quotes every number is little-endian; signatures and keys are big-endian, r || s and X || Y.
+# ================================================================
+
+# "Quote Header", 48 octets. In version 3 TEE_TYPE is reserved and zero. In versions 4 and 5 QE_SVN and
+# PCE_SVN are; real quotes have zeros there.
+var _TG_HEADER = "VERSION 2 ATT_KEY_TYPE 2 TEE_TYPE 4 QE_SVN 2 PCE_SVN 2 QE_VENDOR_ID 16 USER_DATA 20";
+
+# "Enclave Report Body", 384 octets: the body of an SGX quote, and the quoting enclave's own report.
+var _TG_ENCLAVE = "CPUSVN 16 MISCSELECT 4 RESERVED_20 28 ATTRIBUTES 16 MRENCLAVE 32 RESERVED_96 32 "
+    + "MRSIGNER 32 RESERVED_160 96 ISVPRODID 2 ISVSVN 2 RESERVED_260 60 REPORTDATA 64";
+
+# Version 5's "TD Quote Body Descriptor", between header and body and signed with them.
+var _TG_DESCRIPTOR = "BODY_TYPE 2 BODY_SIZE 4";
+
+# "TD Quote Body": TDX 1.0's 584 octets, what TDX 1.5 adds (648), and what its extended body adds (885).
+# The extended body is in QuoteStructures.h only. The one real quote with it has zeros in all it adds but
+# TD_ID, so the order of the fields after that one is not held to real data.
+var _TG_TD10 = "TEE_TCB_SVN 16 MRSEAM 48 MRSIGNERSEAM 48 SEAMATTRIBUTES 8 TDATTRIBUTES 8 XFAM 8 MRTD 48 "
+    + "MRCONFIGID 48 MROWNER 48 MROWNERCONFIG 48 RTMR0 48 RTMR1 48 RTMR2 48 RTMR3 48 REPORTDATA 64";
+var _TG_TD15 = "TEE_TCB_SVN_2 16 MRSERVICETD 48";
+var _TG_TD15EX = "VMID 1 TD_ID 32 DEV_INFO 48 INIT_SERVTD_HASH 48 INIT_SERVTD_ATTR 8 INIT_CPUSVN 16 "
+    + "INIT_TEE_TCB_SVN 16 INIT_FMSPC 12 CUR_SERVTD_HASH 48 CUR_SERVTD_ATTR 8";
+
+# "ECDSA 256-bit Quote Signature Data Structure" after SIGNATURE_SIZE. Version 3 has the QE report right
+# after the attestation key. Versions 4 and 5 have certification data there (OUTER_TYPE 6, "QE Report
+# Certification Data"), and the QE report with all that follows it is inside.
+var _TG_SIG_P256 = "SIGNATURE_SIZE 4 QUOTE_SIGNATURE 64 ATTESTATION_KEY 64";
+var _TG_SIG_P384 = "SIGNATURE_SIZE 4 QUOTE_SIGNATURE 96 ATTESTATION_KEY 96";
+var _TG_OUTER = "OUTER_TYPE 2 OUTER_SIZE 4";
+var _TG_CERT = "QE_REPORT_SIGNATURE 64 AUTH_SIZE 2 AUTH_DATA 32 CERT_TYPE 2 CERT_SIZE 4 CERT_DATA 0";
+
+# AMD's "ATTESTATION_REPORT Structure", report version 2: 1,184 octets, the first 0x2A0 signed.
+# SIGNATURE_R and SIGNATURE_S are 48 little-endian octets each, then zeros ("ECDSA P-384 with SHA-384").
+var _TG_SNP = "VERSION 4 GUEST_SVN 4 POLICY 8 FAMILY_ID 16 IMAGE_ID 16 VMPL 4 SIGNATURE_ALGO 4 CURRENT_TCB 8 "
+    + "PLATFORM_INFO 8 KEY_INFO 4 RESERVED_4C 4 REPORT_DATA 64 MEASUREMENT 48 HOST_DATA 32 ID_KEY_DIGEST 48 "
+    + "AUTHOR_KEY_DIGEST 48 REPORT_ID 32 REPORT_ID_MA 32 REPORTED_TCB 8 RESERVED_188 24 CHIP_ID 64 "
+    + "COMMITTED_TCB 8 CURRENT_BUILD 1 CURRENT_MINOR 1 CURRENT_MAJOR 1 RESERVED_1EB 1 COMMITTED_BUILD 1 "
+    + "COMMITTED_MINOR 1 COMMITTED_MAJOR 1 RESERVED_1EF 1 LAUNCH_TCB 8 RESERVED_1F8 168 SIGNATURE_R 72 "
+    + "SIGNATURE_S 72 RESERVED_330 368";
+
+# Version 5's body types: BODY_TYPE's value and tg_tdx's `body`.
+enum TgBodyType { TG_TD10 = 2; TG_TD15 = 3; TG_TD15EX = 4; }
+
+# ================================================================
+# Intel's quoting enclaves, as its PCS lists them (sgx|tdx/certification/v4/qe/identity)
+# ================================================================
+
+var TG_INTEL_VENDOR = "939a7233f79c4ca9940a0db3957f0607";        # QE_VENDOR_ID, a UUID
+# QE3 signs SGX quotes: ISVPRODID 1. The TD-QE signs TDX quotes: ISVPRODID 2.
+var TG_QE3_MRSIGNER = "8c4f5775d796503e96137f77c68a829a0056ac8ded70140b081b094490c57bff";
+var TG_TDQE_MRSIGNER = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5";
+# ATTRIBUTES (Intel SDM volume 3D): 64 flags, here INIT 0x01, MODE64BIT 0x04 and PROVISIONKEY 0x10, then
+# 64 bits of XFRM. DEBUG is 0x02. The PCS lists 0x11: its mask leaves MODE64BIT and XFRM out.
+var TG_QE_ATTRIBUTES = "1500000000000000e700000000000000";
+
+# ================================================================
+# A piece of evidence before it is signed: +0 _TG_EVIDENCE, +8 number of fields, +16 the fields, +24 the
+# key that signs it (attestation key or VCEK), +32 the attestation key the QE report vouches for, +40 the
+# PCK. A field: +0 name, +8 value (a writer), +16 1 once tg_set, tg_num or tg_swap has set it.
+# ================================================================
+enum _TgSizes {
+    _TG_EVIDENCE = 0x5447;
+    _TG_FIELDS = 96;                             # room; the longest, version 5 with the extended body, has 59
+    _TG_FIELD = 24;
+}
+
+# The builder signs and hashes with sigil, and sigil checks what it made, so a hash or a curve that is
+# wrong would be wrong for both and pass. So, once a run, two signatures by known keys over 440 octets
+# must be the ones OpenSSL 4.1.1 makes (dgst -sign, nonce-type:1).
+var _tg_checked = 0;
+fn _tg_check(): i64 {
+    if (_tg_checked == 1) { return 0; }
+    _tg_checked = 1;
+    var m = cg_new(440);
+    var i = 0;
+    while (i < 440) {
+        cg_byte(m, i);
+        i = i + 1;
+    }
+    # The keys of RFC 6979 A.2.5 and A.2.6.
+    var k = cg_key_hex(CG_P256, "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    var s = cg_from_hex("255e21e717eb4ed6f6e415d74cb60c1f5955ac1f335e8e4d98827bb730e6a098"
+      + "631bc8b7cf8bb3651581a833d1284e9b247402ab7f3bfd83872e229f9d38e441");
+    if (memeq(cg_ptr(cg_sign_rs(k, cg_ptr(m), 440)), cg_ptr(s), 64) != 1) {
+        cg_die("SHA-256 or signing on P-256 is wrong", 0);
+    }
+    k = cg_key_hex(CG_P384, "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8"
+      + "96d5724e4c70a825f872c9ea60d2edf5");
+    s = cg_from_hex("eb0a3fac4331703c9f7a6e978eb482bdbb19be4a1a5bc47562587bf485d6484c9d5aeb31eb8dec5f5e78e382d347417a"
+      + "17b41ecbd47b99d1ad70c2ad39cbb074271c9af34379a8c0ae35a402bd4f4bbdd4802d6305d534d2bbb51b85d8a77251");
+    if (memeq(cg_ptr(cg_sign_rs(k, cg_ptr(m), 440)), cg_ptr(s), 96) != 1) {
+        cg_die("SHA-384 or signing on P-384 is wrong", 0);
+    }
+    return 0;
+}
+
+fn _tg_new(key, bound, pck): i64 {
+    _tg_check();
+    var q = _cg_alloc(48);
+    store64(q, _TG_EVIDENCE);
+    store64(q + 8, 0);
+    store64(q + 16, _cg_alloc(_TG_FIELDS * _TG_FIELD));
+    store64(q + 24, key);
+    store64(q + 32, bound);
+    store64(q + 40, pck);
+    return q;
+}
+fn _tg_count(q): i64 {
+    if (q == 0) { cg_die("0 given where a quote or report belongs", 0); }
+    if (load64(q) != _TG_EVIDENCE) { cg_die("not a quote or report from tg_sgx, tg_tdx or tg_snp", 0); }
+    return load64(q + 8);
+}
+# Append the fields of a layout, zero-filled, each named `prefix` and its name. `total` is the size the
+# document gives for the whole.
+fn _tg_lay(q, prefix, layout, total): i64 {
+    var i = 0;
+    var sum = 0;
+    while (load8(layout + i) != 0) {
+        var name = cg_from(prefix, strlen(prefix));
+        while (load8(layout + i) != 32) {
+            cg_byte(name, load8(layout + i));
+            i = i + 1;
+        }
+        cg_byte(name, 0);
+        i = i + 1;
+        var n = 0;
+        while (load8(layout + i) >= 48) {
+            n = n * 10 + load8(layout + i) - 48;
+            i = i + 1;
+        }
+        if (load8(layout + i) == 32) { i = i + 1; }
+        var c = _tg_count(q);
+        if (c == _TG_FIELDS) { cg_die("too many fields for _TG_FIELDS:", layout); }
+        var v = cg_new(n);
+        cg_fill(v, 0, n);
+        var f = load64(q + 16) + c * _TG_FIELD;
+        store64(f, cg_ptr(name));
+        store64(f + 8, v);
+        store64(f + 16, 0);
+        store64(q + 8, c + 1);
+        sum = sum + n;
+    }
+    if (sum != total) { cg_die("a layout's sizes do not add up:", layout); }
+    return 0;
+}
+# The field called `name`, or 0.
+fn _tg_find(q, name): i64 {
+    var f = load64(q + 16);
+    var end = f + _tg_count(q) * _TG_FIELD;
+    while (f < end) {
+        if (streq(load64(f), name) == 1) { return f; }
+        f = f + _TG_FIELD;
+    }
+    return 0;
+}
+fn _tg_field(q, name): i64 {
+    var f = _tg_find(q, name);
+    if (f == 0) { cg_die("this quote or report has no field", name); }
+    return f;
+}
+# -> writer: `n` octets from hex. One octet stands for `n` of it; any other length stops.
+fn _tg_value(hex, n, name): i64 {
+    var v = cg_from_hex(hex);
+    if (cg_len(v) == 1 && n > 1) {
+        var b = load8(cg_ptr(v));
+        cg_fill(v, b, n - 1);
+    }
+    if (cg_len(v) != n) { cg_die("wrong length for", name); }
+    return v;
+}
+fn _tg_put(f, v): i64 {
+    store64(f + 8, v);
+    store64(f + 16, 1);
+    return 0;
+}
+
+# The changers return the quote or report.
+
+# Set a field from hex: its whole length in the order of the bytes, or one octet that fills it.
+fn tg_set(q, name, hex): i64 {
+    var f = _tg_field(q, name);
+    _tg_put(f, _tg_value(hex, cg_len(load64(f + 8)), name));
+    return q;
+}
+# Set a field of at most eight octets to a number, little-endian.
+fn tg_num(q, name, v): i64 {
+    var f = _tg_field(q, name);
+    var n = cg_len(load64(f + 8));
+    if (n > 8) { cg_die("tg_num takes fields of up to 8 octets, not", name); }
+    if (n < 8) { if ((v >> (8 * n)) != 0) { cg_die("the number does not fit in", name); } }
+    var w = cg_new(8);
+    while (n > 0) {
+        cg_byte(w, v);
+        v = v >> 8;
+        n = n - 1;
+    }
+    _tg_put(f, w);
+    return q;
+}
+# Replace a field by a copy of writer `x`, of any length: AUTH_DATA, CERT_DATA.
+fn tg_swap(q, name, x): i64 {
+    _tg_put(_tg_field(q, name), cg_from(cg_ptr(x), cg_len(x)));
+    return q;
+}
+# Take a field out, its octets with it: without OUTER_TYPE and OUTER_SIZE a version 4 quote has version 3's
+# signature section.
+fn tg_drop(q, name): i64 {
+    var f = _tg_field(q, name);
+    var c = _tg_count(q) - 1;
+    memmove(f, f + _TG_FIELD, load64(q + 16) + c * _TG_FIELD - f);
+    store64(q + 8, c);
+    return q;
+}
+# Have another attestation key, of the same kind, stand in the quote and sign it. The QE report goes on
+# vouching for the first: the forgery the key's binding is there to stop.
+fn tg_ak(q, ak): i64 {
+    _tg_field(q, "ATTESTATION_KEY");
+    if (cg_alg(ak) != cg_alg(load64(q + 24))) { cg_die("tg_ak takes a key of the same kind", 0); }
+    store64(q + 24, ak);
+    return q;
+}
+
+# Where a field begins in the finished bytes, and its size.
+fn tg_at(q, name): i64 {
+    var end = _tg_field(q, name);
+    var f = load64(q + 16);
+    var at = 0;
+    while (f < end) {
+        at = at + cg_len(load64(f + 8));
+        f = f + _TG_FIELD;
+    }
+    return at;
+}
+fn tg_size(q, name): i64 { return cg_len(load64(_tg_field(q, name) + 8)); }
+
+# -> writer: the fields from the one at `f` up to the one at `end`.
+fn _tg_bytes(f, end): i64 {
+    var w = cg_new(4096);
+    while (f < end) {
+        cg_put(w, load64(f + 8));
+        f = f + _TG_FIELD;
+    }
+    return w;
+}
+fn _tg_all(q): i64 { return _tg_bytes(load64(q + 16), load64(q + 16) + _tg_count(q) * _TG_FIELD); }
+
+# Fill in field `name` unless the test has set it or taken it out.
+fn _tg_auto(q, name, v): i64 {
+    var f = _tg_find(q, name);
+    if (f == 0) { return 0; }
+    if (load64(f + 16) == 0) { store64(f + 8, v); }
+    return 0;
+}
+# The same for a size: from after field `name` up to octet `end`.
+fn _tg_auto_size(q, name, end): i64 {
+    if (_tg_find(q, name) == 0) { return 0; }
+    return _tg_auto_num(q, name, end - tg_at(q, name) - tg_size(q, name));
+}
+fn _tg_auto_num(q, name, v): i64 {
+    var f = _tg_find(q, name);
+    if (f == 0) { return 0; }
+    if (load64(f + 16) == 1) { return 0; }
+    tg_num(q, name, v);
+    store64(f + 16, 0);
+    return 0;
+}
+# X || Y of a key on a curve.
+fn _tg_xy(k): i64 { return cg_from(cg_pub(k) + 1, cg_publen(k) - 1); }
+
+# -> writer: the finished, signed bytes. Asked again after another change, it signs again.
+fn tg_make(q): i64 {
+    var first = load64(q + 16);
+    if (_tg_find(q, "SIGNATURE_R") != 0) {
+        var s = _tg_bytes(first, _tg_field(q, "SIGNATURE_R"));
+        s = cg_sign_rs(load64(q + 24), cg_ptr(s), cg_len(s));
+        _tg_auto(q, "SIGNATURE_R", _tg_le72(cg_ptr(s)));
+        _tg_auto(q, "SIGNATURE_S", _tg_le72(cg_ptr(s) + 48));
+        return _tg_all(q);
+    }
+    var ak = load64(q + 24);
+    _tg_auto(q, "ATTESTATION_KEY", _tg_xy(ak));
+    # "QE Report": REPORTDATA is SHA-256(attestation key || QE authentication data) and 32 zeros.
+    var h[32];
+    var b = _tg_xy(load64(q + 32));
+    cg_put(b, load64(_tg_field(q, "AUTH_DATA") + 8));
+    sha256(cg_ptr(b), cg_len(b), &h);
+    b = cg_from(&h, 32);
+    cg_fill(b, 0, 32);
+    _tg_auto(q, "QE.REPORTDATA", b);
+    # The PCK signs the QE report, the attestation key all that is before SIGNATURE_SIZE.
+    b = _tg_bytes(_tg_field(q, "QE.CPUSVN"), _tg_field(q, "QE_REPORT_SIGNATURE"));
+    _tg_auto(q, "QE_REPORT_SIGNATURE", cg_sign_rs(load64(q + 40), cg_ptr(b), cg_len(b)));
+    _tg_auto_size(q, "BODY_SIZE", tg_at(q, "SIGNATURE_SIZE"));
+    b = _tg_bytes(first, _tg_field(q, "SIGNATURE_SIZE"));
+    _tg_auto(q, "QUOTE_SIGNATURE", cg_sign_rs(ak, cg_ptr(b), cg_len(b)));
+    _tg_auto_num(q, "AUTH_SIZE", tg_size(q, "AUTH_DATA"));
+    _tg_auto_num(q, "CERT_SIZE", tg_size(q, "CERT_DATA"));
+    var end = cg_len(_tg_all(q));
+    _tg_auto_size(q, "OUTER_SIZE", end);
+    _tg_auto_size(q, "SIGNATURE_SIZE", end);
+    return _tg_all(q);
+}
+# -> writer: a 48-octet big-endian number as AMD stores it, 72 octets little-endian.
+fn _tg_le72(p): i64 {
+    var w = cg_new(72);
+    var i = 47;
+    while (i >= 0) {
+        cg_byte(w, load8(p + i));
+        i = i - 1;
+    }
+    cg_fill(w, 0, 24);
+    return w;
+}
+
+# ================================================================
+# Quotes. `ak` is the attestation key, `pck` the key that signs the QE report (tg_leaf_key), `chain` a
+# writer with the PCK certificate chain in PEM (tg_pem).
+# ================================================================
+
+# The fields all versions share after the body, and the values they start with.
+fn _tg_quote(q, ak, wrapped, chain, qe_mrsigner, qe_prodid, qe_svn): i64 {
+    if (cg_alg(ak) == CG_P384) { _tg_lay(q, "", _TG_SIG_P384, 196); }
+    else { _tg_lay(q, "", _TG_SIG_P256, 132); }
+    if (wrapped == 1) {
+        _tg_lay(q, "", _TG_OUTER, 6);
+        tg_num(q, "OUTER_TYPE", 6);
+    }
+    _tg_lay(q, "QE.", _TG_ENCLAVE, 384);
+    _tg_lay(q, "", _TG_CERT, 104);
+    # 2: ECDSA on P-256 with SHA-256; 3: on P-384 with SHA-384.
+    tg_num(q, "ATT_KEY_TYPE", 2);
+    if (cg_alg(ak) == CG_P384) { tg_num(q, "ATT_KEY_TYPE", 3); }
+    tg_set(q, "QE_VENDOR_ID", TG_INTEL_VENDOR);
+    tg_set(q, "USER_DATA", "2222222222222222222222222222222200000000");    # the QE's identifier, then zeros
+    tg_set(q, "QE.CPUSVN", "0303191b04ff00060000000000000000");
+    tg_set(q, "QE.ATTRIBUTES", TG_QE_ATTRIBUTES);
+    tg_set(q, "QE.MRENCLAVE", "e5");
+    tg_set(q, "QE.MRSIGNER", qe_mrsigner);
+    tg_num(q, "QE.ISVPRODID", qe_prodid);
+    tg_num(q, "QE.ISVSVN", qe_svn);
+    # What the three real quotes of tests/tcyr have there.
+    tg_set(q, "AUTH_DATA", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    tg_num(q, "CERT_TYPE", 5);                                             # PCK certificate chain, PEM
+    return tg_swap(q, "CERT_DATA", chain);
+}
+fn _tg_quote_keys(ak, pck): i64 {
+    if (cg_alg(ak) != CG_P256 && cg_alg(ak) != CG_P384) { cg_die("an attestation key is on P-256 or P-384", 0); }
+    if (cg_alg(pck) != CG_P256) { cg_die("a PCK is on P-256", 0); }
+    return _tg_new(ak, ak, pck);
+}
+
+# An SGX quote, version 3, with Intel's QE3. The enclave is not a DEBUG one (ATTRIBUTES' bit 0x02 is).
+fn tg_sgx(ak, pck, chain): i64 {
+    var q = _tg_quote_keys(ak, pck);
+    _tg_lay(q, "", _TG_HEADER, 48);
+    _tg_lay(q, "", _TG_ENCLAVE, 384);
+    _tg_quote(q, ak, 0, chain, TG_QE3_MRSIGNER, 1, 8);
+    tg_num(q, "VERSION", 3);
+    tg_num(q, "QE_SVN", 8);
+    tg_num(q, "PCE_SVN", 13);
+    tg_set(q, "CPUSVN", "0303191b04ff00060000000000000000");
+    tg_set(q, "ATTRIBUTES", "0500000000000000e700000000000000");           # INIT, MODE64BIT
+    tg_set(q, "MRENCLAVE", "aa");
+    tg_set(q, "MRSIGNER", "bb");
+    tg_num(q, "ISVPRODID", 42);
+    tg_num(q, "ISVSVN", 7);
+    return tg_set(q, "REPORTDATA", "cc");
+}
+
+# A TDX quote with Intel's TD-QE. Version 4 has a TDX 1.0 body and no descriptor; version 5 has any of
+# TgBodyType. For another version, type or size set VERSION, BODY_TYPE or BODY_SIZE afterwards.
+fn tg_tdx(version, body, ak, pck, chain): i64 {
+    if (version != 4 && version != 5) { cg_die("tg_tdx makes versions 4 and 5", 0); }
+    if (body < TG_TD10 || body > TG_TD15EX) { cg_die("tg_tdx: not a TgBodyType", 0); }
+    if (version == 4 && body != TG_TD10) { cg_die("a version 4 quote has a TDX 1.0 body", 0); }
+    var q = _tg_quote_keys(ak, pck);
+    _tg_lay(q, "", _TG_HEADER, 48);
+    if (version == 5) {
+        _tg_lay(q, "", _TG_DESCRIPTOR, 6);
+        tg_num(q, "BODY_TYPE", body);
+    }
+    _tg_lay(q, "", _TG_TD10, 584);
+    if (body >= TG_TD15) { _tg_lay(q, "", _TG_TD15, 64); }
+    if (body == TG_TD15EX) { _tg_lay(q, "", _TG_TD15EX, 237); }
+    _tg_quote(q, ak, 1, chain, TG_TDQE_MRSIGNER, 2, 4);
+    tg_num(q, "VERSION", version);
+    tg_num(q, "TEE_TYPE", 0x81);                                           # TDX; 0 is SGX
+    tg_set(q, "TEE_TCB_SVN", "07010300000000000000000000000000");
+    tg_set(q, "MRSEAM", "bb");                                             # MRSIGNERSEAM: zeros for Intel's
+    tg_set(q, "TDATTRIBUTES", "0000001000000000");                         # SEPT_VE_DISABLE; DEBUG is 0x01
+    tg_set(q, "XFAM", "e702060000000000");
+    tg_set(q, "MRTD", "aa");
+    tg_set(q, "RTMR0", "c0");
+    tg_set(q, "RTMR1", "c1");
+    tg_set(q, "RTMR2", "c2");
+    tg_set(q, "RTMR3", "c3");
+    tg_set(q, "REPORTDATA", "dd");
+    if (body >= TG_TD15) { tg_set(q, "TEE_TCB_SVN_2", "0d010300000000000000000000000000"); }
+    if (body == TG_TD15EX) { tg_set(q, "TD_ID", "71"); }
+    return q;
+}
+
+# ================================================================
+# SEV-SNP
+# ================================================================
+
+# An attestation report, version 2, signed by a P-384 key. `tcb` is a TCB_VERSION, eight octets in hex in
+# the report's order: BOOT_LOADER, TEE, four reserved, SNP, MICROCODE. All four TCBs of the report get it.
+# `chip` is CHIP_ID: 64 octets, or one that fills it.
+fn tg_snp(vcek, tcb, chip): i64 {
+    if (cg_alg(vcek) != CG_P384) { cg_die("a VCEK is on P-384", 0); }
+    var r = _tg_new(vcek, 0, 0);
+    _tg_lay(r, "", _TG_SNP, 1184);
+    tg_num(r, "VERSION", 2);
+    tg_num(r, "GUEST_SVN", 5);
+    tg_num(r, "POLICY", 0x30000);                                          # SMT allowed; bit 17 is always 1
+    tg_num(r, "SIGNATURE_ALGO", 1);                                        # ECDSA P-384 with SHA-384
+    tg_set(r, "CURRENT_TCB", tcb);
+    tg_set(r, "REPORTED_TCB", tcb);
+    tg_set(r, "COMMITTED_TCB", tcb);
+    tg_set(r, "LAUNCH_TCB", tcb);
+    tg_num(r, "PLATFORM_INFO", 1);                                         # SMT is on
+    tg_set(r, "REPORT_DATA", "cc");
+    tg_set(r, "MEASUREMENT", "dd");
+    tg_set(r, "HOST_DATA", "ee");
+    tg_set(r, "REPORT_ID", "11");
+    tg_set(r, "REPORT_ID_MA", "ff");                                       # no migration agent
+    tg_set(r, "CHIP_ID", chip);
+    tg_num(r, "CURRENT_MINOR", 55);
+    tg_num(r, "CURRENT_MAJOR", 1);
+    tg_num(r, "COMMITTED_MINOR", 55);
+    return tg_num(r, "COMMITTED_MAJOR", 1);
+}
+
+# Append the VCEK extension 1.3.6.1.4.1.3704.1.3.<n>, one security patch level as an INTEGER: 1 boot
+# loader, 2 TEE, 3 SNP, 4 to 7 the reserved octets, 8 microcode.
+fn tg_amd_spl(w, n, v): i64 {
+    if (n < 1 || n > 9) { cg_die("tg_amd_spl: the last arc is 1 to 9", 0); }
+    var o = cg_new(0);
+    cg_raw(o, "1.3.6.1.4.1.3704.1.3.", 21);
+    cg_byte(o, 48 + n);
+    cg_byte(o, 0);
+    var x = cg_new(0);
+    cg_int(x, v);
+    return cg_ext(w, cg_ptr(o), CG_PLAIN, x);
+}
+# Append the VCEK extension 1.3.6.1.4.1.3704.1.4, hwID: the chip's identifier itself in the extension's
+# OCTET STRING, no DER around it. `chip` as tg_snp takes it.
+fn tg_amd_hwid(w, chip): i64 {
+    return cg_ext(w, "1.3.6.1.4.1.3704.1.4", CG_PLAIN, _tg_value(chip, 64, "hwID"));
+}
+# Append the eight levels of TCB_VERSION `tcb`, in the order a genuine certificate has them.
+fn tg_amd_spls(w, tcb): i64 {
+    var t = cg_ptr(_tg_value(tcb, 8, "TCB_VERSION"));
+    tg_amd_spl(w, 1, load8(t));
+    tg_amd_spl(w, 2, load8(t + 1));
+    tg_amd_spl(w, 4, load8(t + 2));
+    tg_amd_spl(w, 5, load8(t + 3));
+    tg_amd_spl(w, 6, load8(t + 4));
+    tg_amd_spl(w, 7, load8(t + 5));
+    tg_amd_spl(w, 3, load8(t + 6));
+    return tg_amd_spl(w, 8, load8(t + 7));
+}
+# -> a VCEK certificate's list of extensions, all that a genuine one has and in its order: structVersion,
+# productName, the eight levels, hwID.
+fn tg_amd_exts(tcb, chip): i64 {
+    var w = cg_new(512);
+    cg_ext_hex(w, "1.3.6.1.4.1.3704.1.1", CG_PLAIN, "020100");
+    var pn = cg_new(0);
+    cg_str(pn, CG_IA5, "Milan-B0");
+    cg_ext(w, "1.3.6.1.4.1.3704.1.2", CG_PLAIN, pn);
+    tg_amd_spls(w, tcb);
+    tg_amd_hwid(w, chip);
+    return w;
+}
+
+# ================================================================
+# The certificates behind them: a root, a CA under it and the key that signs. +0 root, +8 CA, +16 leaf
+# (writers), +24 the leaf's key, +32 the CA's Name, +40 the CA's key, +48 the leaf's Name, +56 CgSig.
+#
+# The leaf has certgen's validity, 2026-01-01 .. 2046-01-01. Root and CA are valid from a year earlier
+# and for three years longer, so that in 2025 or 2047 the leaf's window alone is what a verifier refuses.
+# ================================================================
+
+fn _tg_pki(root, ca, ca_name, ca_key, leaf_name, sig): i64 {
+    var p = _cg_alloc(64);
+    store64(p, root);
+    store64(p + 8, ca);
+    store64(p + 32, ca_name);
+    store64(p + 40, ca_key);
+    store64(p + 48, leaf_name);
+    store64(p + 56, sig);
+    return p;
+}
+# -> writer: the certificate of a root or CA, with the longer validity.
+fn _tg_ca_cert(c, sig): i64 { return cg_make(cg_dates(cg_sig(c, sig), "250101000000Z", "490101000000Z")); }
+# -> the same root and CA with another leaf: `key` certified with the list of extensions `exts`.
+fn tg_new_leaf(p, key, exts): i64 {
+    var n = _tg_pki(load64(p), load64(p + 8), load64(p + 32), load64(p + 40), load64(p + 48), load64(p + 56));
+    store64(n + 16, cg_make(cg_sig(cg_req(3, load64(p + 32), load64(p + 40), load64(p + 48), key, exts),
+          load64(p + 56))));
+    store64(n + 24, key);
+    return n;
+}
+# As Intel's: P-256 throughout. The PCK certificate has no Intel SGX extension (1.2.840.113741.1.13.1).
+fn tg_intel_pki(): i64 {
+    var rk = cg_key(CG_P256, "teegen SGX root");
+    var ck = cg_key(CG_P256, "teegen PCK platform CA");
+    var pk = cg_key(CG_P256, "teegen PCK");
+    var rn = cg_name("Test SGX Root CA");
+    var cn = cg_name("Test SGX PCK Platform CA");
+    var root = _tg_ca_cert(cg_req(1, rn, rk, rn, rk, cg_exts_ca(1, rk, rk)), CG_BY_KEY);
+    var ca = _tg_ca_cert(cg_req(2, rn, rk, cn, ck, cg_exts_ca(0, ck, rk)), CG_BY_KEY);
+    var p = _tg_pki(root, ca, cn, ck, cg_name("Test SGX PCK Certificate"), CG_BY_KEY);
+    return tg_new_leaf(p, pk, cg_exts_leaf(pk, ck));
+}
+# As AMD's: an RSA ARK and ASK sign with PSS and SHA-384 (here with 2,048 bits, AMD's have 4,096), and the
+# VCEK, on P-384, has AMD's extensions and no others. `tcb` and `chip` as tg_snp takes them.
+fn tg_amd_pki(tcb, chip): i64 {
+    var rk = cg_rsa_key(0);
+    var ck = cg_rsa_key(1);
+    var rn = cg_name("Test ARK");
+    var cn = cg_name("Test ASK");
+    var root = _tg_ca_cert(cg_req(1, rn, rk, rn, rk, cg_exts_ca(1, rk, rk)), CG_PSS_SHA384);
+    var ca = _tg_ca_cert(cg_req(2, rn, rk, cn, ck, cg_exts_ca(0, ck, rk)), CG_PSS_SHA384);
+    var p = _tg_pki(root, ca, cn, ck, cg_name("Test VCEK"), CG_PSS_SHA384);
+    return tg_new_leaf(p, cg_key(CG_P384, "teegen VCEK"), tg_amd_exts(tcb, chip));
+}
+# The certificates in DER (writers), and the key for tg_sgx, tg_tdx or tg_snp.
+fn tg_root(p): i64 { return load64(p); }
+fn tg_ca(p): i64 { return load64(p + 8); }
+fn tg_leaf(p): i64 { return load64(p + 16); }
+fn tg_leaf_key(p): i64 { return load64(p + 24); }
+# -> writer: leaf, CA and root in PEM, the order Intel's quotes and AMD's KDS have them in.
+fn tg_pem(p): i64 {
+    var w = cg_new(4096);
+    cg_pem(w, "CERTIFICATE", tg_leaf(p));
+    cg_pem(w, "CERTIFICATE", tg_ca(p));
+    cg_pem(w, "CERTIFICATE", tg_root(p));
+    return w;
+}

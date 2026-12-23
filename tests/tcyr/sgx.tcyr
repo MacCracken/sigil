@@ -2,17 +2,18 @@
 #
 # Sigil 3.2.3 — bite 3 of the TEE attestation arc.
 #
-# The test vector below is a synthesized DCAP v3 quote:
-#   • Test AK keypair + test PCK keypair generated via openssl
-#   • Header (48 B) and EnclaveReport (384 B) constructed with test
-#     fixed-pattern bytes (mr_enclave=AA…, mr_signer=BB…, etc.)
-#   • Quote body signed by AK
-#   • QE report constructed with report_data binding to AK
-#   • QE report signed by PCK
-#   • cert_data is a placeholder string — the PEM PCK chain inside
-#     a real quote is parsed in 3.2.3+, not in this bite.
-# The script that made it was never in the tree and is lost: the bytes
-# below are frozen, from one run on 2026-05-23.
+# The quotes are built here with tests/teegen.cyr (3.16.0; before, frozen bytes
+# from a lost script). Nothing in this file is a real quote:
+#   • attestation key and PCK from text labels (tests/certgen.cyr)
+#   • header (48 B) and enclave report (384 B) with fixed patterns
+#     (MRENCLAVE AA…, MRSIGNER BB…, etc.)
+#   • header and enclave report signed by the attestation key
+#   • QE report whose REPORTDATA binds the attestation key, signed by the PCK;
+#     it is NOT Intel's quoting enclave (MRSIGNER EE…)
+#   • certification data that is a placeholder: no function called here reads
+#     it. Quotes with a PCK chain are in sgx_verify_full.tcyr.
+# A quote with a wrong field is signed with that field in it, so the check named
+# is what refuses it; "tampered" ones are changed after signing.
 #
 # Test groups:
 #   1. sgx_quote_parse — happy path + field accessors
@@ -45,32 +46,61 @@ include "lib/random.cyr"
 include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
+include "src/hmac.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
 include "src/bignum.cyr"
 include "src/ed25519.cyr"
-include "src/rsa.cyr"
-include "src/pem.cyr"
 include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
 include "src/x509.cyr"
+include "src/pem.cyr"
+include "src/rsa.cyr"
 include "src/sgx.cyr"
+include "tests/certgen.cyr"
+include "tests/teegen.cyr"
 
-# Synthesized test vector — generated 2026-05-23 by gen_sgx_test_vector.py.
-var AK_PUB_HEX = "75aac2b49e2f8c4f800ff7d13c791f604b853a80c78a13a6ea3d7d08ffdf460a2aaffdda0355ecce784b06a9ebe9be6ac82814416f5d8eda5d02180e73cd9319";
-var PCK_PUB_HEX = "386d8479b779ff4e5f439f080d7266599541dfb4161dc3e505a00c93a5ffd4fee5381394124e717f1c03e5412a394e4e32d60d74372d32b2aba5d68146b97de7";
-var QUOTE_HEX = "03000200000000000800080011111111111111111111111111111111222222222222222222222222222222222222222201010101010101010101010101010101000000000000000000000000000000000000000000000000000000000000000006060606060606060606060606060606aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000000000000000000000000000000000000000000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002a000700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc8d0200000b5fad76f8f58ecfc4992bca99a21d459e07d686a72b7fabc546317f153d0c5b8d4027ed545e73a5cd0ef351ac444d5a3c1581f070fa4f30631bb1d368b711a575aac2b49e2f8c4f800ff7d13c791f604b853a80c78a13a6ea3d7d08ffdf460a2aaffdda0355ecce784b06a9ebe9be6ac82814416f5d8eda5d02180e73cd931902020202020202020202020202020202000000000000000000000000000000000000000000000000000000000000000006060606060606060606060606060606dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000000000000000000000000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b64f5098eca66d72a83dc934b8af68134590b47f850908ab5e056f929ee7647300000000000000000000000000000000000000000000000000000000000000008abe489b027ef7fc19a0829bb227c0dd94b41ab867a30bbc61c700daf3479ea097331cddb6e9529bf1b63a7737b2b21ea70e4022420cdf5c6d2a350da1130148200077777777777777777777777777777777777777777777777777777777777777770500250000002d2d20706c616365686f6c64657220666f722050434b206365727420636861696e202d2d0a";
+# 48 + 384 + 4 + 64 + 64 + 384 + 64 + 2 + 32 + 2 + 4 + 37 octets.
 var QUOTE_LEN = 1089;
 
-fn run_identity_tests(quote_buf): i64 {
+# The quote all groups start from: `ak` signs it, `pck` signs the QE report. A fresh one each time.
+fn evidence(ak, pck): i64 {
+    var b = tg_sgx(ak, pck, cg_from("-- placeholder for PCK cert chain --\n", 37));
+    tg_set(b, "QE_VENDOR_ID", "11");
+    tg_set(b, "ATTRIBUTES", "06");
+    tg_set(b, "QE.MRSIGNER", "ee");
+    tg_set(b, "QE.ATTRIBUTES", "06");
+    tg_num(b, "QE.ISVSVN", 5);
+    return tg_set(b, "AUTH_DATA", "77");
+}
+
+# sgx_quote_parse's answer for quote `b`, signed as it is.
+fn parses(b): i64 {
+    var w = tg_make(b);
+    return sgx_quote_parse(cg_ptr(w), cg_len(w), sgx_quote_alloc());
+}
+
+# The finished quote `w` of `b` with one bit of the first octet of field `name` flipped, parsed.
+fn tampered(b, w, name): i64 {
+    var x = cg_flip(w, tg_at(b, name));
+    var q = sgx_quote_alloc();
+    assert_eq(sgx_quote_parse(cg_ptr(x), cg_len(x), q), 1, name);
+    return q;
+}
+
+fn run_identity_tests(w): i64 {
     # ============================================================
     # Group 5 — QE identity accessors. This synthesized QE report is not Intel's: MRSIGNER
     # EE x 32, ISVPRODID 1, ISVSVN 5, ATTRIBUTES 06 x 16; header qe_vendor_id 11 x 16.
     # ============================================================
     test_group("sgx_quote — QE identity accessors (non-Intel QE)");
     var q = sgx_quote_alloc();
-    sgx_quote_parse(quote_buf, QUOTE_LEN, q);
+    sgx_quote_parse(cg_ptr(w), QUOTE_LEN, q);
     assert_eq(load8(sgx_quote_qe_mr_signer_ptr(q)) & 0xFF, 0xEE, "QE MRSIGNER[0]");
     assert_eq(sgx_quote_qe_isv_prod_id(q), 1, "QE ISVPRODID 1");
     assert_eq(sgx_quote_qe_isv_svn(q), 5, "QE ISVSVN 5");
@@ -84,36 +114,42 @@ fn run_identity_tests(quote_buf): i64 {
     return 0;
 }
 
-fn run_partial_parse_tests(quote_buf, pck_pk): i64 {
+fn run_partial_parse_tests(b, w, pck_pk): i64 {
     # ============================================================
     # Group 6 — a quote parse refuses late (bad cert_data size) must leave a struct that every
     # verify entry point refuses. Until 3.14.1 the buffer pointer and the signature offsets
     # were already stored, and verify_with_pck accepted the struct (cert_data is unsigned).
     # ============================================================
     test_group("sgx_quote_parse — a refused quote leaves nothing to verify (TEE-3)");
-    var b = alloc(QUOTE_LEN);
-    memcpy(b, quote_buf, QUOTE_LEN);
-    # qe_cert_data_size (u32 LE) sits 4 bytes before the 37-byte cert data at the quote's end.
-    var size_off = QUOTE_LEN - 37 - 4;
-    assert_eq(load8(b + size_off) & 0xFF, 37, "cert_data_size field located");
-    store8(b + size_off, 36);
+    var x = alloc(QUOTE_LEN);
+    memcpy(x, cg_ptr(w), QUOTE_LEN);
+    # The u32 LE before the 37-byte cert data at the quote's end. No signature covers it.
+    var size_off = tg_at(b, "CERT_SIZE");
+    assert_eq(load8(x + size_off) & 0xFF, 37, "cert_data_size field located");
+    store8(x + size_off, 36);
     var q = sgx_quote_alloc();
-    assert_eq(sgx_quote_parse(b, QUOTE_LEN, q), 0, "cert_data_size one short: parse refuses");
+    assert_eq(sgx_quote_parse(x, QUOTE_LEN, q), 0, "cert_data_size one short: parse refuses");
     assert_eq(sgx_quote_buf(q), 0, "refused parse leaves no buffer pointer");
     assert_eq(sgx_quote_verify_with_pck(q, pck_pk), 0, "verify_with_pck refuses the struct");
-    store8(b + size_off, 37);
-    assert_eq(sgx_quote_parse(b, QUOTE_LEN, q), 1, "restored size parses again");
+    store8(x + size_off, 37);
+    assert_eq(sgx_quote_parse(x, QUOTE_LEN, q), 1, "restored size parses again");
     assert_eq(_sgx_quote_sigs_ok(q, pck_pk), 1, "and its signatures verify");
     return 0;
 }
 
 fn main() {
     alloc_init();
+    fl_init();
     _p256_init();
 
-    var quote_buf = hex_decode(QUOTE_HEX, 2 * QUOTE_LEN);
-    var pck_pk    = hex_decode(PCK_PUB_HEX, 128);
-    var ak_pk     = hex_decode(AK_PUB_HEX, 128);
+    var ak  = cg_key(CG_P256, "sgx test ak");
+    var pck = cg_key(CG_P256, "sgx test pck");
+    var b   = evidence(ak, pck);
+    var w   = tg_make(b);
+    var quote_buf = cg_ptr(w);
+    # X || Y, without the 04 in front.
+    var pck_pk    = cg_pub(pck) + 1;
+    var ak_pk     = cg_pub(ak) + 1;
 
     # ============================================================
     # Group 1 — sgx_quote_parse happy path + field accessors
@@ -142,7 +178,7 @@ fn main() {
     var rdp = sgx_quote_report_data_ptr(q);
     assert_eq(load8(rdp) & 0xFF, 0xCC, "report_data[0]");
     assert_eq(load8(rdp + 63) & 0xFF, 0xCC, "report_data[63]");
-    # AK from quote should match the test vector's AK_PUB.
+    # AK from quote should match the attestation key's public half.
     var ak_in_quote = sgx_quote_ak_ptr(q);
     assert_eq(load8(ak_in_quote) & 0xFF, load8(ak_pk) & 0xFF, "AK[0] matches");
     assert_eq(load8(ak_in_quote + 63) & 0xFF, load8(ak_pk + 63) & 0xFF, "AK[63] matches");
@@ -164,39 +200,20 @@ fn main() {
     assert_eq(sgx_quote_parse(quote_buf, 50, qbad), 0, "truncated quote rejected");
     assert_eq(sgx_quote_parse(quote_buf, 0, qbad), 0, "empty buffer rejected");
 
-    # Wrong version: flip the version u16 to v2.
-    var qv2 = alloc(QUOTE_LEN);
-    memcpy(qv2, quote_buf, QUOTE_LEN);
-    store8(qv2, 0x02);  # version low byte
-    assert_eq(sgx_quote_parse(qv2, QUOTE_LEN, qbad), 0, "non-v3 version rejected");
+    assert_eq(parses(tg_num(evidence(ak, pck), "VERSION", 2)), 0, "non-v3 version rejected");
 
-    # Wrong att_key_type: flip to type 1 (EPID, deprecated).
-    var qepid = alloc(QUOTE_LEN);
-    memcpy(qepid, quote_buf, QUOTE_LEN);
-    store8(qepid + 2, 0x01);
-    assert_eq(sgx_quote_parse(qepid, QUOTE_LEN, qbad), 0, "non-ECDSA att_key_type rejected");
+    # Type 1 is EPID, deprecated.
+    assert_eq(parses(tg_num(evidence(ak, pck), "ATT_KEY_TYPE", 1)), 0,
+        "non-ECDSA att_key_type rejected");
 
-    # signature_data_len overflows buf_len: bump the u32 at offset 432
-    # to a value larger than the remaining bytes.
-    var qsiglen = alloc(QUOTE_LEN);
-    memcpy(qsiglen, quote_buf, QUOTE_LEN);
-    # remaining = QUOTE_LEN - (48+384+4) = 653. Set sig_data_len = 10000 (way over).
-    store8(qsiglen + 432, 0x10);
-    store8(qsiglen + 433, 0x27);
-    store8(qsiglen + 434, 0x00);
-    store8(qsiglen + 435, 0x00);
-    assert_eq(sgx_quote_parse(qsiglen, QUOTE_LEN, qbad), 0,
+    # 653 bytes follow the field in this quote.
+    assert_eq(parses(tg_num(evidence(ak, pck), "SIGNATURE_SIZE", 10000)), 0,
         "sig_data_len > remaining buf rejected");
 
-    # qe_auth_data_len overflows: find the auth_data_size u16 in the
-    # sig section. Layout offset: 48 + 384 + 4 (sig_data_len) + 64 +
-    # 64 + 384 + 64 = 1012. The u16 at 1012 is auth_data_size.
-    var qauthlen = alloc(QUOTE_LEN);
-    memcpy(qauthlen, quote_buf, QUOTE_LEN);
-    store8(qauthlen + 1012, 0xFF);
-    store8(qauthlen + 1013, 0xFF);
-    assert_eq(sgx_quote_parse(qauthlen, QUOTE_LEN, qbad), 0,
+    assert_eq(parses(tg_num(evidence(ak, pck), "AUTH_SIZE", 0xFFFF)), 0,
         "qe_auth_data_len > remaining rejected");
+
+    assert_eq(parses(evidence(ak, pck)), 1, "control: unchanged, it parses");
 
     # ============================================================
     # Group 3 — _sgx_quote_sigs_ok — happy path
@@ -223,62 +240,31 @@ fn main() {
         "wrong PCK rejects via QE-report-sig check");
 
     # 4b. Tamper qe_report_signature → step 1 fails.
-    var qbuf_t1 = alloc(QUOTE_LEN);
-    memcpy(qbuf_t1, quote_buf, QUOTE_LEN);
-    # qe_report_sig sits at offset 48 + 384 + 4 + 64 + 64 + 384 = 948.
-    store8(qbuf_t1 + 948, (load8(qbuf_t1 + 948) & 0xFF) ^ 0x01);
-    var q_t1 = sgx_quote_alloc();
-    sgx_quote_parse(qbuf_t1, QUOTE_LEN, q_t1);
-    assert_eq(_sgx_quote_sigs_ok(q_t1, pck_pk), 0,
+    assert_eq(_sgx_quote_sigs_ok(tampered(b, w, "QE_REPORT_SIGNATURE"), pck_pk), 0,
         "tampered qe_report_sig fails step 1");
 
     # 4c. Tamper qe_report.report_data → step 2 fails (binding hash mismatch).
-    # qe_report sits at offset 48 + 384 + 4 + 64 + 64 = 564.
-    # report_data inside qe_report at +320 = 884.
-    var qbuf_t2 = alloc(QUOTE_LEN);
-    memcpy(qbuf_t2, quote_buf, QUOTE_LEN);
-    store8(qbuf_t2 + 884, (load8(qbuf_t2 + 884) & 0xFF) ^ 0x01);
-    var q_t2 = sgx_quote_alloc();
-    sgx_quote_parse(qbuf_t2, QUOTE_LEN, q_t2);
     # Note: this also breaks qe_report sig, so the rejection actually
     # surfaces at step 1. Either way it's rejected — what matters is
     # that the tamper is caught.
-    assert_eq(_sgx_quote_sigs_ok(q_t2, pck_pk), 0,
+    assert_eq(_sgx_quote_sigs_ok(tampered(b, w, "QE.REPORTDATA"), pck_pk), 0,
         "tampered report_data caught");
 
     # 4d. Tamper the AK in the quote → step 2 fails (binding hash) AND
     # step 3 fails (AK doesn't match the body sig).
-    var qbuf_t3 = alloc(QUOTE_LEN);
-    memcpy(qbuf_t3, quote_buf, QUOTE_LEN);
-    # AK at offset 48 + 384 + 4 + 64 = 500
-    store8(qbuf_t3 + 500, (load8(qbuf_t3 + 500) & 0xFF) ^ 0x01);
-    var q_t3 = sgx_quote_alloc();
-    sgx_quote_parse(qbuf_t3, QUOTE_LEN, q_t3);
-    assert_eq(_sgx_quote_sigs_ok(q_t3, pck_pk), 0,
+    assert_eq(_sgx_quote_sigs_ok(tampered(b, w, "ATTESTATION_KEY"), pck_pk), 0,
         "tampered AK caught");
 
     # 4e. Tamper the body ecdsa_signature → step 3 fails.
-    var qbuf_t4 = alloc(QUOTE_LEN);
-    memcpy(qbuf_t4, quote_buf, QUOTE_LEN);
-    # ecdsa_sig at offset 48 + 384 + 4 = 436
-    store8(qbuf_t4 + 436, (load8(qbuf_t4 + 436) & 0xFF) ^ 0x01);
-    var q_t4 = sgx_quote_alloc();
-    sgx_quote_parse(qbuf_t4, QUOTE_LEN, q_t4);
-    assert_eq(_sgx_quote_sigs_ok(q_t4, pck_pk), 0,
+    assert_eq(_sgx_quote_sigs_ok(tampered(b, w, "QUOTE_SIGNATURE"), pck_pk), 0,
         "tampered body ecdsa_sig fails step 3");
 
     # 4f. Tamper enclave report body (which the AK signed) → step 3 fails.
-    var qbuf_t5 = alloc(QUOTE_LEN);
-    memcpy(qbuf_t5, quote_buf, QUOTE_LEN);
-    # mr_enclave at body offset 64 → absolute 48 + 64 = 112
-    store8(qbuf_t5 + 112, (load8(qbuf_t5 + 112) & 0xFF) ^ 0x01);
-    var q_t5 = sgx_quote_alloc();
-    sgx_quote_parse(qbuf_t5, QUOTE_LEN, q_t5);
-    assert_eq(_sgx_quote_sigs_ok(q_t5, pck_pk), 0,
+    assert_eq(_sgx_quote_sigs_ok(tampered(b, w, "MRENCLAVE"), pck_pk), 0,
         "tampered mr_enclave fails step 3 (body sig)");
 
-    run_identity_tests(quote_buf);
-    run_partial_parse_tests(quote_buf, pck_pk);
+    run_identity_tests(w);
+    run_partial_parse_tests(b, w, pck_pk);
 
     return assert_summary();
 }

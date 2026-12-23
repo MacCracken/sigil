@@ -7,14 +7,12 @@
 # Composes: pem_decode_certs → x509_parse (×n + root) →
 # x509_verify_chain → tdx_quote_verify_with_pck.
 #
-# Fixture origin (regenerated 2026-12-10 for 3.14.1,
-# scripts/tdx-verify-full-fixture.out): synthesized TDX v4 quotes in
-# Intel's v4 signature-section layout (Certification Data type 6
-# wrapping the QE report and an inner type-5 PEM chain: test PCK leaf,
-# test PCK Platform CA, self-signed test root). Same root + PCK keypair
-# as the SGX fixture (Intel PCK is shared across SGX/TDX). The QE
-# report carries Intel's TD-QE identity (MRSIGNER DC9E2A7C...,
-# ISVPRODID 2) and the header Intel's qe_vendor_id.
+# Every quote and certificate here is made by tests/teegen.cyr (3.16.0), none is real: v4 quotes in
+# Intel's layout (Certification Data type 6 wrapping the QE report and an inner type-5 PEM chain: test
+# PCK leaf, valid 2026 to 2046, test PCK Platform CA, self-signed test root). The QE report carries
+# Intel's TD-QE identity (MRSIGNER DC9E2A7C..., ISVPRODID 2) and the header Intel's qe_vendor_id. A row
+# with another value has it signed that way, unless it says tampered. Real quotes are in
+# tee_real_vectors.tcyr and tdx_v5.tcyr.
 #
 # Test groups:
 #   1. tdx_quote_verify_full — att_key_type=2 (P-256) happy path
@@ -25,8 +23,7 @@
 #   6. malformed att_key_type rejection (parse-level)
 #   7. QE identity (TEE-1, 3.14.1): a PCK-signed QE report that is not
 #      Intel's TD-QE — MRSIGNER (the SGX QE3's), ISVPRODID 1 or the
-#      qe_vendor_id changed, with the matching signature re-made — is
-#      refused by verify_full
+#      qe_vendor_id changed, and signed so — is refused by verify_full
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -47,13 +44,12 @@ include "src/crypto_scratch.cyr"
 include "src/mul64.cyr"
 include "src/types.cyr"
 include "src/error.cyr"
-include "lib/random.cyr"
 include "src/random.cyr"
 include "src/sha256.cyr"
 include "src/hex.cyr"
+include "src/hmac.cyr"
 include "src/sha512.cyr"
 include "src/sha384.cyr"
-include "src/hmac.cyr"
 include "src/hmac_sha384.cyr"
 include "src/u256.cyr"
 include "src/bigint_ext.cyr"
@@ -61,233 +57,192 @@ include "src/bignum.cyr"
 include "src/ed25519.cyr"
 include "src/ecdsa_p256.cyr"
 include "src/ecdsa_p384.cyr"
-include "src/ec_ct.cyr"
+include "src/ecdh.cyr"
 include "src/ecdsa_sign.cyr"
 include "src/x509.cyr"
 include "src/pem.cyr"
 include "src/rsa.cyr"
 include "src/tdx.cyr"
+include "tests/certgen.cyr"
+include "tests/teegen.cyr"
 
-# ----------------------------------------------------------------
-# Synthesized fixture (2026-12-10)
-# ----------------------------------------------------------------
+fn ak_key(): i64 { return cg_key(CG_P256, "tdx_verify_full attestation key"); }
+# The PCK's public key, X || Y.
+fn pck_pub(p): i64 { return cg_pub(tg_leaf_key(p)) + 1; }
 
-var ROOT_DER_LEN = 424;
-var ROOT_DER_HEX = "308201a430820149a003020102021375d7bbc3700ba6e35761c86d654977f423d0c3300a06082a8648ce3d040302301e311c301a06035504030c13536967696c20534758205465737420526f6f74301e170d3236303532323232313131365a170d3336303531393232313131365a301e311c301a06035504030c13536967696c20534758205465737420526f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004db5dd563f13f56efdd533f6df31a7a3fc942c4a0cfa8fbf4964c7a011c90d5b643f33220282a3b08282bd4d36c1e4795017ee0fedbc10021066d56bd4d6c2838a366306430120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e041604147484fe26e85cfb83a085af14e78fcc43f4321111301f0603551d230418301680147484fe26e85cfb83a085af14e78fcc43f4321111300a06082a8648ce3d0403020349003046022100c875e7b3b0e09a57cfb9fdbf6a92d8a1f46eda8589a88073e1a0de851783349e0221009eecd12501424e037cbed75b90e53de0fb8746d9ece8975948cb86e476ab5f86";
+# The good quote under PKI `p`, not made yet: a row changes a field of it by name.
+fn good(p): i64 { return tg_tdx(4, TG_TD10, ak_key(), tg_leaf_key(p), tg_pem(p)); }
 
-# att_key_type=2 (P-256)
-var P256_QUOTE_LEN = 3172;
-var P256_QUOTE_HEX = "040002008100000009000900939a7233f79c4ca9940a0db3957f0607222222222222222222222222222222222222222200000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc00000000000000000000000000000000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000000000000000000000000000001010101010101010000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee00000000000000000000000000000000efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef00000000000000000000000000000000f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f000000000000000000000000000000000f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f100000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccce809000057ed0082f021a601c7a36030d3342b09ff9d1d0903fa0da4a5389a6519bb8a02e4a0fa1e766300fc6892e0ecb4c26296bc5a1fac1875d65c620967a5bf51c21d28f0af1503bbab747b3eb6769951c4e2ac725032062562d5f1dfc04997a38296edcc1376e9c7f276e887778eb8f97092b5c5063b5a76252187694c5cb856779e06006209000004040d0f03ff0003000000000000000000000000000000000000000000000000000000000000000000000000000000001500000000000000e7000000000000000ec97bacb3f4d4901e216153f06c40c0ed8ebac5107437dc5d64e72a421ad3d90000000000000000000000000000000000000000000000000000000000000000dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000741a731dcf9a619e737014293e45c237ade7ed2b2af289a0675de03b358f07e10000000000000000000000000000000000000000000000000000000000000000cadcacfd594452dbc59e2616ed4a65713a9b28ea5d5c782e0314c9a0aa3abb26ef61151c9b3e13d2106209e1512044565fc4b8921c1e43698566be0356c9c7482000777777777777777777777777777777777777777777777777777777777777777705007a0700002d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d4949427244434341564b67417749424167495452615456615a41565544546d39664937666b4a454367627a307a414b42676771686b6a4f50515144416a41700a4d5363774a51594456515144444235546157647062434254523167675647567a64434251513073675547786864475a76636d3067513045774868634e4d6a59770a4e5449794d6a49784d5445325768634e4d6a63774e5449794d6a49784d544532576a41694d5341774867594456515144444264546157647062434254523167670a5647567a6443425151307367544756685a6a425a4d424d4742797147534d34394167454743437147534d34394177454841304941424f563944575047694d35350a474a30722f3359486f71395a595a46376634774f397841396a66723268474d69303230455372366d676c6a41663630594169416d347753554579765530464e490a2f756e3965706c625a49576a594442654d41774741315564457745422f7751434d41417744675944565230504151482f42415144416765414d423047413155640a446751574242527654503052453358756b4d78696f686342374b734533666c2b6b6a416642674e5648534d45474441576742526f6d6d65454f546d75332b364b0a5a4a432f5138664b2f584652337a414b42676771686b6a4f5051514441674e494144424641694541782b362f4537722b384f45573056306d62646e743567632b0a323976583553546246756248366355665a4273434942696e42734631395a6a6f362b4f3955416563614c66463145486459524f7670433973493135394777554d0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d494942727a4343415657674177494241674955414e622f4837596766486438704d492b47717557454c464f365a4577436759494b6f5a497a6a3045417749770a486a45634d426f47413155454177775455326c6e61577767553064594946526c63335167556d397664444165467730794e6a41314d6a49794d6a45784d545a610a4677307a4d7a41314d6a49794d6a45784d545a614d436b784a7a416c42674e5642414d4d486c4e705a326c7349464e48574342555a584e3049464244537942510a624746305a6d3979625342445154425a4d424d4742797147534d34394167454743437147534d34394177454841304941424d687955382b6b6a61544c593563320a4943396a6d355a6232573031726b4733367567454d38666d58644c704b6b3848365152774f584c585873764e4777444f5a704a425967772b444141534a7544310a31436a4f5a38716a5a6a426b4d42494741315564457745422f7751494d415942416638434151417744675944565230504151482f42415144416745474d4230470a41315564446751574242526f6d6d65454f546d75332b364b5a4a432f5138664b2f584652337a416642674e5648534d4547444157674252306850346d36467a370a673643467278546e6a387844394449524554414b42676771686b6a4f5051514441674e494144424641694268554d62767470502b484d4f7856713978364855360a7a587a4c5176667653304537696958654637775465414968414d4c36783137644c4c444b6a376c66344251656738774258726c6b6a48585779613264574241550a6455556e0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d4949427044434341556d674177494241674954646465377733414c70754e58596368745a556c3339435051777a414b42676771686b6a4f50515144416a41650a4d527777476759445651514444424e546157647062434254523167675647567a64434253623239304d423458445449324d4455794d6a49794d5445784e6c6f580a44544d324d4455784f5449794d5445784e6c6f77486a45634d426f47413155454177775455326c6e61577767553064594946526c63335167556d39766444425a0a4d424d4742797147534d34394167454743437147534d34394177454841304941424e7464315750785031627633564d2f62664d61656a2f4a517353677a366a370a394a5a4d656745636b4e5732512f4d79494367714f77676f4b395454624235486c51462b3450376277514168426d3157765531734b44696a5a6a426b4d4249470a41315564457745422f7751494d415942416638434151457744675944565230504151482f42415144416745474d4230474131556444675157424252306850346d0a36467a37673643467278546e6a387844394449524554416642674e5648534d4547444157674252306850346d36467a37673643467278546e6a387844394449520a4554414b42676771686b6a4f5051514441674e4a41444247416945417948586e733744676d6c66507566322f61704c596f665275326f574a7149427a346144650a685265444e4a344349514365374e456c41554a4f4133792b31317551355433672b34644732657a6f6c316c497934626b6471746668673d3d0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a";
-
-# att_key_type=3 (P-384): refused since 3.15.0
-var P384_QUOTE_LEN = 3236;
-var P384_QUOTE_HEX = "040003008100000009000900939a7233f79c4ca9940a0db3957f0607222222222222222222222222222222222222222200000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc00000000000000000000000000000000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000000000000000000000000000001010101010101010000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee00000000000000000000000000000000efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef00000000000000000000000000000000f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f000000000000000000000000000000000f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f100000000000000000000000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc280a000027aedabed50fcd61af477899a311283c49f4e9d922023cf3557393a76f57bb3613fbb219347165532ed3b8213b304e24223afff223f559e2ca5b929557ead442cac7f1b4afd74c2a584f9210630c92f6cf75f9d85e8c1621ea01b9218e46eef3617b5ccbad284f80296604699eab2a59c7482867b0f49bc54f9a6a97d4e189b51686fd7653fe140a4835747a93925d92e2f5dc7c11b037d60d9a2012222f4c625af2bdcb6861d363db0f883d988be80a8209cd7d9b0a535723790a19126e701606006209000004040d0f03ff0003000000000000000000000000000000000000000000000000000000000000000000000000000000001500000000000000e7000000000000000ec97bacb3f4d4901e216153f06c40c0ed8ebac5107437dc5d64e72a421ad3d90000000000000000000000000000000000000000000000000000000000000000dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000bb0a3e3a4d4c399ac189b0025af4c13f59239f5a898132bfea4f8f55c3ec6b57000000000000000000000000000000000000000000000000000000000000000018a361874d4eee030c04467d6cd00045cf49a654f9138d4fa04b9e77b9ae2980dfea04471d852e6f08572c92e0e7b703c01c613dc0f794d884bfae270ce85ce82000777777777777777777777777777777777777777777777777777777777777777705007a0700002d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d4949427244434341564b67417749424167495452615456615a41565544546d39664937666b4a454367627a307a414b42676771686b6a4f50515144416a41700a4d5363774a51594456515144444235546157647062434254523167675647567a64434251513073675547786864475a76636d3067513045774868634e4d6a59770a4e5449794d6a49784d5445325768634e4d6a63774e5449794d6a49784d544532576a41694d5341774867594456515144444264546157647062434254523167670a5647567a6443425151307367544756685a6a425a4d424d4742797147534d34394167454743437147534d34394177454841304941424f563944575047694d35350a474a30722f3359486f71395a595a46376634774f397841396a66723268474d69303230455372366d676c6a41663630594169416d347753554579765530464e490a2f756e3965706c625a49576a594442654d41774741315564457745422f7751434d41417744675944565230504151482f42415144416765414d423047413155640a446751574242527654503052453358756b4d78696f686342374b734533666c2b6b6a416642674e5648534d45474441576742526f6d6d65454f546d75332b364b0a5a4a432f5138664b2f584652337a414b42676771686b6a4f5051514441674e494144424641694541782b362f4537722b384f45573056306d62646e743567632b0a323976583553546246756248366355665a4273434942696e42734631395a6a6f362b4f3955416563614c66463145486459524f7670433973493135394777554d0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d494942727a4343415657674177494241674955414e622f4837596766486438704d492b47717557454c464f365a4577436759494b6f5a497a6a3045417749770a486a45634d426f47413155454177775455326c6e61577767553064594946526c63335167556d397664444165467730794e6a41314d6a49794d6a45784d545a610a4677307a4d7a41314d6a49794d6a45784d545a614d436b784a7a416c42674e5642414d4d486c4e705a326c7349464e48574342555a584e3049464244537942510a624746305a6d3979625342445154425a4d424d4742797147534d34394167454743437147534d34394177454841304941424d687955382b6b6a61544c593563320a4943396a6d355a6232573031726b4733367567454d38666d58644c704b6b3848365152774f584c585873764e4777444f5a704a425967772b444141534a7544310a31436a4f5a38716a5a6a426b4d42494741315564457745422f7751494d415942416638434151417744675944565230504151482f42415144416745474d4230470a41315564446751574242526f6d6d65454f546d75332b364b5a4a432f5138664b2f584652337a416642674e5648534d4547444157674252306850346d36467a370a673643467278546e6a387844394449524554414b42676771686b6a4f5051514441674e494144424641694268554d62767470502b484d4f7856713978364855360a7a587a4c5176667653304537696958654637775465414968414d4c36783137644c4c444b6a376c66344251656738774258726c6b6a48585779613264574241550a6455556e0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d4949427044434341556d674177494241674954646465377733414c70754e58596368745a556c3339435051777a414b42676771686b6a4f50515144416a41650a4d527777476759445651514444424e546157647062434254523167675647567a64434253623239304d423458445449324d4455794d6a49794d5445784e6c6f580a44544d324d4455784f5449794d5445784e6c6f77486a45634d426f47413155454177775455326c6e61577767553064594946526c63335167556d39766444425a0a4d424d4742797147534d34394167454743437147534d34394177454841304941424e7464315750785031627633564d2f62664d61656a2f4a517353677a366a370a394a5a4d656745636b4e5732512f4d79494367714f77676f4b395454624235486c51462b3450376277514168426d3157765531734b44696a5a6a426b4d4249470a41315564457745422f7751494d415942416638434151457744675944565230504151482f42415144416745474d4230474131556444675157424252306850346d0a36467a37673643467278546e6a387844394449524554416642674e5648534d4547444157674252306850346d36467a37673643467278546e6a387844394449520a4554414b42676771686b6a4f5051514441674e4a41444247416945417948586e733744676d6c66507566322f61704c596f665275326f574a7149427a346144650a685265444e4a344349514365374e456c41554a4f4133792b31317551355433672b34644732657a6f6c316c497934626b6471746668673d3d0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a";
-
-var NOW_IN_WINDOW = 1782518400;
-
-# The test PCK's public key, and the TEE-1 variants' signatures (same generator): the PCK's over
-# the P-256 quote's QE report with MRSIGNER set to the SGX QE3's, then with ISVPRODID 1; the AK's
-# over header || body with qe_vendor_id zeroed.
-var PCK_PUB_HEX = "e57d0d63c688ce79189d2bff7607a2af5961917b7f8c0ef7103d8dfaf6846322d36d044abea68258c07fad18022026e30494132bd4d05348fee9fd7a995b6485";
-var TDX_ROGUE_MRSIGNER_QE_SIG_HEX = "a6f01ddea33182286d5e95eae4d29faf67235c253facd2b4b24bd5ddea003aa329f53463ccfbf1e45433fddb1139102987a8a2d035bccd94ab9bbe0d4b7aebae";
-var TDX_ROGUE_PRODID_QE_SIG_HEX = "6a7bb5d2cadc4fce46b0b9e29da2799805dd2f564e21e16e2fe38ecd7a1cf6319601fb36d7c4106d4a6053dc3da445f30245078008fe735eb367a1f58a89e47a";
-var TDX_ROGUE_VENDOR_SIG_HEX = "c5f2c5c3c73ac445334eb94ae0cc54293205f7278b10f8ea1129625ddba949efce7cf0455dc3ee61d3a0f63e368374bf773b77919f30765044ac68229848b761";
-# 3.14.2: the PCK signature over the QE report with ATTRIBUTES byte 0 0x15 -> 0x17 (DEBUG), with
-# MISCSELECT 1, and with ATTRIBUTES byte 1 set to 1 (a reserved flag). Same keys.
-var TDX_ROGUE_DEBUG_QE_SIG_HEX = "92ac512e59251ffb3dde712a1958225b56f58a090ae2337432e7b17c5cd54c8b3028f0e480dbda04f3adfae1cfd19a39fa4684dc633e8da00872784e98a16f93";
-var TDX_ROGUE_MISC_QE_SIG_HEX = "21df4b97715807c90ec8b90382fb3c6782901a36b20fc96e8ae04c10f32cf3e5b30d1eb49ba70d2d6ab7aaa00a71bb1bc49e201a3d93350fb8105b27d058874f";
-var TDX_ROGUE_ATTR_QE_SIG_HEX = "77b8fcdc3ff69233e9ac534290bf474749165102f3343423af0cf3818186adcacdc4e31e9ad48f3ed7c9e3ad0ddfb35cb0d35dd0ea638c29f44ac48c7792364b";
-var SGX_QE3_MRSIGNER_HEX = "8c4f5775d796503e96137f77c68a829a0056ac8ded70140b081b094490c57bff";
-
-# A copy of the P-256 quote with the bytes at `off` replaced by `src` (`n` bytes) and the 64-byte
-# signature at `sig_off` by `sig_hex`, parsed. 0 if it does not parse.
-fn rogue_quote(quote_buf, off, src, n, sig_off, sig_hex): i64 {
-    var b = alloc(P256_QUOTE_LEN);
-    memcpy(b, quote_buf, P256_QUOTE_LEN);
-    memcpy(b + off, src, n);
-    memcpy(b + sig_off, hex_decode(sig_hex, 128), 64);
+# The bytes `w` parsed; 0 if they do not parse.
+fn parsed(w): i64 {
     var q = tdx_quote_alloc();
-    if (tdx_quote_parse(b, P256_QUOTE_LEN, q) != 1) { return 0; }
+    if (tdx_quote_parse(cg_ptr(w), cg_len(w), q) != 1) { return 0; }
     return q;
 }
+# The verify calls' answers for a parsed quote; -1 when it did not parse, so that no row takes that for
+# the refusal it is about. `sigs` is the three signature checks alone, whatever enclave signed.
+fn sigs(q, p): i64 {
+    if (q == 0) { return 0 - 1; }
+    return _tdx_quote_sigs_ok(q, pck_pub(p));
+}
+fn with_pck(q, p): i64 {
+    if (q == 0) { return 0 - 1; }
+    return tdx_quote_verify_with_pck(q, pck_pub(p));
+}
+fn full(q, root): i64 {
+    if (q == 0) { return 0 - 1; }
+    return tdx_quote_verify_full(q, cg_ptr(root), cg_len(root), CG_NOW);
+}
 
-fn run_qe_identity_tests(q2, quote_p256, root_der): i64 {
+fn run_qe_identity_tests(q2, p): i64 {
     test_group("tdx_quote_verify_full — QE identity gate (TEE-1)");
-    var pck_pk = hex_decode(PCK_PUB_HEX, 128);
+    var root = tg_root(p);
     assert_eq(tdx_quote_qe_identity_is_intel(q2), 1, "fixture QE is Intel's TD-QE");
-    assert_eq(tdx_quote_verify_with_pck(q2, pck_pk), 1, "genuine: three signature checks pass");
-    var qe_off = tdx_quote_qe_report_ptr(q2) - quote_p256;
-    var qe_sig_off = tdx_quote_qe_report_sig_ptr(q2) - quote_p256;
-    var sig_off = tdx_quote_ecdsa_sig_ptr(q2) - quote_p256;
+    assert_eq(with_pck(q2, p), 1, "genuine: three signature checks pass");
 
-    var qm = rogue_quote(quote_p256, qe_off + 128, hex_decode(SGX_QE3_MRSIGNER_HEX, 64), 32,
-      qe_sig_off, TDX_ROGUE_MRSIGNER_QE_SIG_HEX);
+    var qm = parsed(tg_make(tg_set(good(p), "QE.MRSIGNER", TG_QE3_MRSIGNER)));
     assert(qm != 0, "SGX-QE3-MRSIGNER quote parses");
-    assert_eq(_tdx_quote_sigs_ok(qm, pck_pk), 1,
-      "SGX QE3 MRSIGNER: PCK signature, AK binding and AK signature all valid");
-    assert_eq(tdx_quote_verify_with_pck(qm, pck_pk), 0, "  ...verify_with_pck refuses it (3.14.1: 1)");
-    assert_eq(tdx_quote_verify_full(qm, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
-      "an SGX QE3 is not a TD-QE: verify_full refuses it");
+    assert_eq(sigs(qm, p), 1, "SGX QE3 MRSIGNER: PCK signature, AK binding and AK signature all valid");
+    assert_eq(with_pck(qm, p), 0, "  ...verify_with_pck refuses it (3.14.1: 1)");
+    assert_eq(full(qm, root), 0, "an SGX QE3 is not a TD-QE: verify_full refuses it");
 
-    var one = alloc(2);
-    store8(one, 1);
-    store8(one + 1, 0);
-    var qp = rogue_quote(quote_p256, qe_off + 256, one, 2, qe_sig_off, TDX_ROGUE_PRODID_QE_SIG_HEX);
+    var qp = parsed(tg_make(tg_num(good(p), "QE.ISVPRODID", 1)));
     assert(qp != 0, "ISVPRODID-1 quote parses");
-    assert_eq(_tdx_quote_sigs_ok(qp, pck_pk), 1, "ISVPRODID 1: signatures valid");
-    assert_eq(tdx_quote_verify_with_pck(qp, pck_pk), 0, "  ...verify_with_pck refuses it");
-    assert_eq(tdx_quote_verify_full(qp, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
-      "TD-QE MRSIGNER with ISVPRODID 1 refused");
+    assert_eq(sigs(qp, p), 1, "ISVPRODID 1: signatures valid");
+    assert_eq(with_pck(qp, p), 0, "  ...verify_with_pck refuses it");
+    assert_eq(full(qp, root), 0, "TD-QE MRSIGNER with ISVPRODID 1 refused");
 
-    var zero = alloc(16);
-    memset(zero, 0, 16);
-    var qv = rogue_quote(quote_p256, 12, zero, 16, sig_off, TDX_ROGUE_VENDOR_SIG_HEX);
+    var qv = parsed(tg_make(tg_set(good(p), "QE_VENDOR_ID", "00")));
     assert(qv != 0, "zero-vendor quote parses");
-    assert_eq(_tdx_quote_sigs_ok(qv, pck_pk), 1, "zero qe_vendor_id: signatures valid");
-    assert_eq(tdx_quote_verify_with_pck(qv, pck_pk), 0, "  ...verify_with_pck refuses it");
-    assert_eq(tdx_quote_verify_full(qv, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
-      "qe_vendor_id other than Intel's refused");
+    assert_eq(sigs(qv, p), 1, "zero qe_vendor_id: signatures valid");
+    assert_eq(with_pck(qv, p), 0, "  ...verify_with_pck refuses it");
+    assert_eq(full(qv, root), 0, "qe_vendor_id other than Intel's refused");
     var ar = arena_new(16384);
-    assert_eq(tdx_quote_verify_full_into(qm, root_der, ROOT_DER_LEN, NOW_IN_WINDOW, ar), 0,
+    assert_eq(tdx_quote_verify_full_into(qm, cg_ptr(root), cg_len(root), CG_NOW, ar), 0,
       "_into: SGX QE3 MRSIGNER refused");
 
     test_group("tdx_quote — the QE's MISCSELECT and ATTRIBUTES (3.14.2)");
-    var v = alloc(1);
-    store8(v, 0x17);
-    var qd = rogue_quote(quote_p256, qe_off + 48, v, 1, qe_sig_off, TDX_ROGUE_DEBUG_QE_SIG_HEX);
-    assert_eq(_tdx_quote_sigs_ok(qd, pck_pk), 1, "a DEBUG QE of Intel's: signatures valid");
+    # ATTRIBUTES is 64 flags and 64 bits of XFRM, little-endian; Intel's is TG_QE_ATTRIBUTES, 15 00...
+    var qd = parsed(tg_make(tg_set(good(p), "QE.ATTRIBUTES", "1700000000000000e700000000000000")));
+    assert_eq(sigs(qd, p), 1, "a DEBUG QE of Intel's: signatures valid");
     assert_eq(tdx_quote_qe_identity_is_intel(qd), 0, "  ...not accepted as Intel's TD-QE");
-    assert_eq(tdx_quote_verify_with_pck(qd, pck_pk), 0, "  ...verify_with_pck refuses it");
-    assert_eq(tdx_quote_verify_full(qd, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
-      "  ...and verify_full (3.14.1: 1)");
-    store8(v, 1);
-    var qs = rogue_quote(quote_p256, qe_off + 16, v, 1, qe_sig_off, TDX_ROGUE_MISC_QE_SIG_HEX);
-    assert_eq(_tdx_quote_sigs_ok(qs, pck_pk), 1, "MISCSELECT 1: signatures valid");
-    assert_eq(tdx_quote_verify_full(qs, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0, "  ...refused");
-    var qa = rogue_quote(quote_p256, qe_off + 49, v, 1, qe_sig_off, TDX_ROGUE_ATTR_QE_SIG_HEX);
-    assert_eq(_tdx_quote_sigs_ok(qa, pck_pk), 1, "an unknown ATTRIBUTES flag: signatures valid");
-    assert_eq(tdx_quote_verify_full(qa, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0, "  ...refused");
-    # What Intel's mask leaves out stays out: MODE64BIT (bit 2) and XFRM (bytes 8-15). These
-    # check the fields only (an edited QE report has no PCK signature).
-    var b = alloc(P256_QUOTE_LEN);
-    memcpy(b, quote_p256, P256_QUOTE_LEN);
-    store8(b + qe_off + 48, 0x11);
-    store8(b + qe_off + 56, 0x07);
-    var qx = tdx_quote_alloc();
-    tdx_quote_parse(b, P256_QUOTE_LEN, qx);
-    assert_eq(tdx_quote_qe_identity_is_intel(qx), 1, "MODE64BIT clear and another XFRM: still Intel's");
-    store8(b + qe_off + 48, 0x01);
-    assert_eq(tdx_quote_qe_identity_is_intel(qx), 0, "PROVISIONKEY clear: not Intel's");
-    store8(b + qe_off + 48, 0x15);
-    store8(b + qe_off + 55, 0x80);
-    assert_eq(tdx_quote_qe_identity_is_intel(qx), 0, "the top ATTRIBUTES flag set: not Intel's");
-    store8(b + qe_off + 55, 0);
-    store8(b + qe_off + 19, 0x80);
-    assert_eq(tdx_quote_qe_identity_is_intel(qx), 0, "the top MISCSELECT bit set: not Intel's");
+    assert_eq(with_pck(qd, p), 0, "  ...verify_with_pck refuses it");
+    assert_eq(full(qd, root), 0, "  ...and verify_full (3.14.1: 1)");
+    var qs = parsed(tg_make(tg_num(good(p), "QE.MISCSELECT", 1)));
+    assert_eq(sigs(qs, p), 1, "MISCSELECT 1: signatures valid");
+    assert_eq(full(qs, root), 0, "  ...refused");
+    var qa = parsed(tg_make(tg_set(good(p), "QE.ATTRIBUTES", "1501000000000000e700000000000000")));
+    assert_eq(sigs(qa, p), 1, "an unknown ATTRIBUTES flag: signatures valid");
+    assert_eq(full(qa, root), 0, "  ...refused");
+    # What Intel's mask leaves out stays out: MODE64BIT (bit 2) and XFRM (bytes 8-15).
+    var e = tg_set(good(p), "QE.ATTRIBUTES", "11000000000000000700000000000000");
+    assert_eq(tdx_quote_qe_identity_is_intel(parsed(tg_make(e))), 1,
+      "MODE64BIT clear and another XFRM: still Intel's");
+    tg_set(e, "QE.ATTRIBUTES", "01000000000000000700000000000000");
+    assert_eq(tdx_quote_qe_identity_is_intel(parsed(tg_make(e))), 0, "PROVISIONKEY clear: not Intel's");
+    tg_set(e, "QE.ATTRIBUTES", "15000000000000800700000000000000");
+    assert_eq(tdx_quote_qe_identity_is_intel(parsed(tg_make(e))), 0,
+      "the top ATTRIBUTES flag set: not Intel's");
+    tg_set(e, "QE.ATTRIBUTES", "15000000000000000700000000000000");
+    tg_num(e, "QE.MISCSELECT", 0x80000000);
+    assert_eq(tdx_quote_qe_identity_is_intel(parsed(tg_make(e))), 0,
+      "the top MISCSELECT bit set: not Intel's");
     return 0;
 }
 
-# A type-2 quote whose header says 3, signed again so that the key type is its only difference. This
-# is the row that fails if the check in tdx_quote_parse goes: the P-384 quote above would still be
-# refused then, for its layout. The key is RFC 6979 A.2.5's, as attestation key and as PCK.
-fn run_relabelled_type3(quote_p256, q2): i64 {
-    var d = hex_decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", 64);
-    var pk = hex_decode("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
-      + "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", 128);
-    var b = alloc(P256_QUOTE_LEN);
-    memcpy(b, quote_p256, P256_QUOTE_LEN);
-    memcpy(b + 700, pk, 64);
-    var bn = tdx_quote_qe_auth_data_len(q2);
-    var bc = alloc(64 + bn);
-    memcpy(bc, pk, 64);
-    memcpy(bc + 64, tdx_quote_qe_auth_data_ptr(q2), bn);
-    sha256(bc, 64 + bn, b + 770 + 320);
-    ecdsa_p256_sign(d, b + 770, 384, b + 1154);
-    ecdsa_p256_sign(d, b, 632, b + 636);
-    var q = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(b, P256_QUOTE_LEN, q), 1, "control, re-keyed as type 2: parses");
-    assert_eq(tdx_quote_verify_with_pck(q, pk), 1, "  ...and verifies");
+# What the QE report's REPORTDATA has to be, and a type-2 quote whose header says 3, signed so: the key
+# type is its only difference. That is the row that fails if the check in tdx_quote_parse goes: the
+# P-384 quote would still be refused then, for its layout.
+fn run_binding_and_relabelled_type3(p): i64 {
+    var e = good(p);
+    var w = tg_make(e);
+    var q = parsed(w);
+    assert(q != 0, "control, as type 2: parses");
+    assert_eq(with_pck(q, p), 1, "  ...and verifies");
     # The binding of the attestation key to the QE report, byte by byte.
+    var rd = cg_from(cg_ptr(w) + tg_at(e, "QE.REPORTDATA"), 64);
     var bi = 0;
     var bound = 0;
     while (bi < 64) {
-        store8(b + 1090 + bi, load8(b + 1090 + bi) ^ 1);
-        ecdsa_p256_sign(d, b + 770, 384, b + 1154);
-        bound = bound + tdx_quote_verify_with_pck(q, pk);
-        store8(b + 1090 + bi, load8(b + 1090 + bi) ^ 1);
+        tg_swap(e, "QE.REPORTDATA", cg_flip(rd, bi));
+        if (with_pck(parsed(tg_make(e)), p) != 0) { bound = bound + 1; }
         bi = bi + 1;
     }
     assert_eq(bound, 0, "report_data: a change to any of its 64 bytes, signed so, is refused");
-    ecdsa_p256_sign(d, b + 770, 384, b + 1154);
-    assert_eq(tdx_quote_verify_with_pck(q, pk), 1, "  ...control: restored, it verifies");
-    # The same quote with 20 bytes of QE authentication data: every fixture has 32.
-    var s = alloc(P256_QUOTE_LEN);
-    memcpy(s, b, 1240);
-    memcpy(s + 1240, b + 1252, P256_QUOTE_LEN - 1252);
-    store32(s + 632, load32(b + 632) - 12);
-    store32(s + 766, load32(b + 766) - 12);
-    store16(s + 1218, 20);
-    sha256(bc, 64 + 20, s + 1090);
-    ecdsa_p256_sign(d, s + 770, 384, s + 1154);
-    var qs = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(s, P256_QUOTE_LEN - 12, qs), 1, "20 bytes of QE authentication data: parses");
-    assert_eq(tdx_quote_verify_with_pck(qs, pk), 1, "  ...and verifies, the hash covering just those");
-    store8(b + 2, 3);
-    ecdsa_p256_sign(d, b, 632, b + 636);
-    assert_eq(ecdsa_p256_verify(pk, b, 632, b + 636), 1, "the same quote, its header saying type 3 and signed so");
+    tg_swap(e, "QE.REPORTDATA", rd);
+    assert_eq(with_pck(parsed(tg_make(e)), p), 1, "  ...control: restored, it verifies");
+    # 20 bytes of QE authentication data: every other quote here has 32.
+    var qs = parsed(tg_make(tg_swap(good(p), "AUTH_DATA", cg_from(cg_ptr(w) + tg_at(e, "AUTH_DATA"), 20))));
+    assert(qs != 0, "20 bytes of QE authentication data: parses");
+    assert_eq(with_pck(qs, p), 1, "  ...and verifies, the hash covering just those");
+    e = tg_num(good(p), "ATT_KEY_TYPE", 3);
+    w = tg_make(e);
+    assert_eq(ecdsa_p256_verify(cg_pub(ak_key()) + 1, cg_ptr(w), tg_at(e, "SIGNATURE_SIZE"),
+        cg_ptr(w) + tg_at(e, "QUOTE_SIGNATURE")), 1, "the same quote, its header saying type 3 and signed so");
     var q3 = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(b, P256_QUOTE_LEN, q3), 0, "  ...REFUSED, its key type the only difference");
-    assert_eq(tdx_quote_verify_with_pck(q3, pk), 0, "  ...and nothing to verify");
+    assert_eq(tdx_quote_parse(cg_ptr(w), cg_len(w), q3), 0, "  ...REFUSED, its key type the only difference");
+    assert_eq(tdx_quote_verify_with_pck(q3, pck_pub(p)), 0, "  ...and nothing to verify");
     return 0;
+}
+
+# A type-3 quote as sigil took it from 3.14.1 to 3.14.11: it bound a P-384 key by the first 32 bytes of
+# SHA-384(AK || QE authentication data), where the builder has SHA-256.
+fn p384_quote(p): i64 {
+    var e = tg_tdx(4, TG_TD10, cg_key(CG_P384, "tdx_verify_full P-384 key"), tg_leaf_key(p), tg_pem(p));
+    var w = tg_make(e);
+    var x = cg_from(cg_ptr(w) + tg_at(e, "ATTESTATION_KEY"), 96);
+    cg_raw(x, cg_ptr(w) + tg_at(e, "AUTH_DATA"), 32);
+    var h[48];
+    sha384(cg_ptr(x), cg_len(x), &h);
+    var rd = cg_from(&h, 32);
+    cg_fill(rd, 0, 32);
+    return tg_make(tg_swap(e, "QE.REPORTDATA", rd));
 }
 
 fn main() {
     alloc_init();
-    _p256_init();
-    _p384_init();
-
-    var root_der = hex_decode(ROOT_DER_HEX, 2 * ROOT_DER_LEN);
+    fl_init();
+    var p = tg_intel_pki();
+    var root = tg_root(p);
 
     # ============================================================
     # Group 1 — att_key_type=2 (P-256) happy path
     # ============================================================
     test_group("tdx_quote_verify_full — att_key_type=2 (P-256) happy path");
 
-    var quote_p256 = hex_decode(P256_QUOTE_HEX, 2 * P256_QUOTE_LEN);
+    var e = good(p);
+    var w = tg_make(e);
     var q2 = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(quote_p256, P256_QUOTE_LEN, q2), 1, "P-256 quote parses");
+    assert_eq(tdx_quote_parse(cg_ptr(w), cg_len(w), q2), 1, "P-256 quote parses");
     assert_eq(tdx_quote_att_key_type(q2), TDX_ATT_KEY_TYPE_ECDSA_P256, "att_key_type=2");
     assert_eq(tdx_quote_ak_size(q2), 64, "AK size 64 for P-256");
     assert_eq(tdx_quote_ecdsa_sig_size(q2), 64, "sig size 64 for P-256");
-    assert_eq(tdx_quote_verify_full(q2, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 1,
-      "P-256 end-to-end verify");
+    assert_eq(full(q2, root), 1, "P-256 end-to-end verify");
 
     # ============================================================
     # Group 2 — att_key_type=3 (P-384) is refused (3.15.0)
     # ============================================================
     test_group("tdx_quote_parse — att_key_type=3 (P-384) is refused");
 
-    # A complete type-3 quote: right widths, right AK binding, valid signatures under the same root.
-    # 3.14.1 to 3.14.11 verified it end to end, so nothing but the key type is wrong with it. Intel's own
-    # verifier allows type 2 only, and no real type-3 quote has been seen.
-    var quote_p384 = hex_decode(P384_QUOTE_HEX, 2 * P384_QUOTE_LEN);
+    # A complete type-3 quote: right widths, AK bound as sigil expected it, valid signatures under the same
+    # root. 3.14.1 to 3.14.11 verified such quotes end to end (3.14.10 was run on this one), so nothing but
+    # the key type is wrong with it. Intel's own verifier allows type 2 only, and no real type-3 quote has
+    # been seen.
+    var w3 = p384_quote(p);
     var q3 = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(quote_p384, P384_QUOTE_LEN, q3), 0,
+    assert_eq(tdx_quote_parse(cg_ptr(w3), cg_len(w3), q3), 0,
       "a well-formed, correctly signed P-384 quote: REFUSED (3.14.11: verified)");
     # A caller that ignores the parse result gets no verdict out of it either.
-    assert_eq(tdx_quote_verify_full(q3, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
-      "  ...and the unparsed handle does not verify");
-    run_relabelled_type3(quote_p256, q2);
+    assert_eq(full(q3, root), 0, "  ...and the unparsed handle does not verify");
+    run_binding_and_relabelled_type3(p);
 
     # ============================================================
     # Group 3 — cert_data_type mismatch
     # ============================================================
     test_group("tdx_quote_verify_full — cert_data_type mismatch");
 
-    var q2_bad = tdx_quote_alloc();
-    memcpy(q2_bad, q2, 256);
-    store64(q2_bad + 112, 1);    # cert_data_type slot
-    assert_eq(tdx_quote_verify_full(q2_bad, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
+    # The PEM chain is there and good, and called type 1. Nothing signs the type.
+    assert_eq(full(parsed(tg_make(tg_num(good(p), "CERT_TYPE", 1))), root), 0,
       "non-PEM cert_data_type rejected");
 
     # ============================================================
@@ -295,41 +250,27 @@ fn main() {
     # ============================================================
     test_group("tdx_quote_verify_full — wrong root anchor");
 
-    var WRONG_ROOT_HEX = "308201a130820148a003020102021438d027306f383dd1d498df28c0cab9abb6a26173300a06082a8648ce3d040302301d311b301906035504030c12536967696c205465737420526f6f74204341301e170d3236303532323030333730365a170d3336303531393030333730365a301d311b301906035504030c12536967696c205465737420526f6f742043413059301306072a8648ce3d020106082a8648ce3d030107034200044d9f804c6dc263817b4ac3d5a6f86be88ff2961103cee9ca304d6fcde5e37c7c3f5b953938324747f44e2bdd51d849ce61ba7c7dcd8c5e63f687f6f65a3c0a9ea3663064301d0603551d0e04160414c97b20ae5ba585c6752e0a9ba7200be5a658d768301f0603551d23041830168014c97b20ae5ba585c6752e0a9ba7200be5a658d76830120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106300a06082a8648ce3d040302034700304402201f82729ebb77cca9b15528a89c8580537784e71e1a5face3040de63d9578ac7d02206ec8546b67b2c3448d038bd0d19f1c38845135f44b77ae75e163e95e1d17fe4a";
-    var wrong_root = hex_decode(WRONG_ROOT_HEX, 842);
-    assert_eq(tdx_quote_verify_full(q2, wrong_root, 421, NOW_IN_WINDOW), 0,
-      "wrong root → verify rejected");
+    var wk = cg_key(CG_P256, "tdx_verify_full wrong root");
+    var wn = cg_name("Another Root CA");
+    assert_eq(full(q2, cg_cert(1, wn, wk, wn, wk, cg_exts_ca(1, wk, wk))), 0, "wrong root → verify rejected");
 
     # ============================================================
     # Group 5 — tamper rejection
     # ============================================================
     test_group("tdx_quote_verify_full — tamper rejection");
 
-    # Flip a byte inside the MRTD region (offset 48 [header] + 136 [td_body MRTD]).
-    var quote_t = alloc(P256_QUOTE_LEN);
-    memcpy(quote_t, quote_p256, P256_QUOTE_LEN);
-    var mrtd_off = 48 + 136;
-    store8(quote_t + mrtd_off, (load8(quote_t + mrtd_off) & 0xFF) ^ 0x01);
-    var q2_t = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(quote_t, P256_QUOTE_LEN, q2_t), 1, "tampered quote still parses");
-    assert_eq(tdx_quote_verify_full(q2_t, root_der, ROOT_DER_LEN, NOW_IN_WINDOW), 0,
-      "MRTD tamper fails AK→quote signature");
+    var q2_t = parsed(cg_flip(w, tg_at(e, "MRTD")));
+    assert(q2_t != 0, "tampered quote still parses");
+    assert_eq(full(q2_t, root), 0, "MRTD tamper fails AK→quote signature");
 
     # ============================================================
     # Group 6 — malformed att_key_type rejection (parse-level)
     # ============================================================
     test_group("tdx_quote_parse — unsupported att_key_type rejection");
 
-    # Replace att_key_type with an invalid value (e.g., 4) in the header.
-    var bad_q = alloc(P256_QUOTE_LEN);
-    memcpy(bad_q, quote_p256, P256_QUOTE_LEN);
-    store8(bad_q + 2, 4);   # att_key_type LE byte 0
-    store8(bad_q + 3, 0);
-    var qbad = tdx_quote_alloc();
-    assert_eq(tdx_quote_parse(bad_q, P256_QUOTE_LEN, qbad), 0,
-      "att_key_type=4 (unsupported) rejected");
+    assert_eq(parsed(tg_make(tg_num(good(p), "ATT_KEY_TYPE", 4))), 0, "att_key_type=4 (unsupported) rejected");
 
-    run_qe_identity_tests(q2, quote_p256, root_der);
+    run_qe_identity_tests(q2, p);
 
     return assert_summary();
 }

@@ -1,0 +1,202 @@
+# x509.bcyr — reading and verifying certificates (3.16.0): what a TLS handshake pays per chain, and the
+# two worst cases the parser and the nameConstraints check bound.
+#   x509_parse_leaf              Let's Encrypt's leaf of a real chain (P-256, nine extensions)
+#   x509_parse_64_extensions     the most a certificate may hold; each is compared with those before it
+#   x509_verify_chain_4_real     that leaf, two intermediates and ISRG Root X2 (three P-384 links)
+#   x509_verify_chain_nc_30720   a CA with 256 permitted subtrees over a leaf with 120 names
+#   rsa2048_pss_verify_sha256    the signature of an RSASSA-PSS certificate link
+# It builds with the 3.15.3 sources too, so that the two can be compared.
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/bench.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/pem.cyr"
+include "src/privkey.cyr"
+include "src/rsa.cyr"
+include "src/cms.cyr"
+include "tests/certgen.cyr"
+
+# The bytes of the hex file `path`, their number in g_len.
+var g_len = 0;
+fn _load(path): i64 {
+    var hl = 0;
+    var hex = file_read_whole(path, &hl);
+    if (hex == 0) {
+        println("x509.bcyr: a fixture is missing; run it from the repository's root");
+        sys_exit(1);
+    }
+    while (hl > 0) {
+        if ((load8(hex + hl - 1) & 0xFF) > 32) { break; }
+        hl = hl - 1;
+    }
+    g_len = hl / 2;
+    return hex_decode(hex, hl);
+}
+
+# A certificate from its DER; a benchmark of a refusal would measure nothing, so a refusal stops the run.
+fn _parse(der, n): i64 {
+    var c = x509_cert_alloc();
+    if (x509_parse(der, n, c) != 1) {
+        println("x509.bcyr: a certificate does not parse");
+        sys_exit(1);
+    }
+    return c;
+}
+fn _file(path): i64 {
+    var der = _load(path);
+    return _parse(der, g_len);
+}
+fn _made(w): i64 { return _parse(cg_ptr(w), cg_len(w)); }
+
+fn _want(got, name): i64 {
+    if (got == 1) { return 0; }
+    println("x509.bcyr: does not verify:");
+    println(name);
+    return sys_exit(1);
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+    var benches = vec_new();
+    var out = x509_cert_alloc();
+    var ri = 0;
+    var bi = 0;
+
+    var leaf_der = _load("tests/data/x509_interop/real_le_leaf.hex");
+    var leaf_len = g_len;
+    var leaf = _parse(leaf_der, leaf_len);
+    var b_leaf = bench_new("x509_parse_leaf");
+    while (ri < 10) {
+        bench_batch_start(b_leaf);
+        bi = 0;
+        while (bi < 500) { x509_parse(leaf_der, leaf_len, out); bi = bi + 1; }
+        bench_batch_stop(b_leaf, 500);
+        ri = ri + 1;
+    }
+    vec_push(benches, b_leaf);
+
+    var k = cg_key(CG_P256, "bench");
+    var root_n = cg_name("Bench Root");
+    var x = cg_exts_leaf(k, k);                  # four extensions
+    var i = 0;
+    while (i < 60) {
+        var o = cg_from_hex("06052a030481");     # 1.2.3.4.(128 + i): 60 of one length, so all bytes are compared
+        cg_byte(o, i);
+        var m = cg_open(x, 0x30);
+        cg_put(x, o);
+        cg_hex(x, "04020500");
+        cg_close(x, m);
+        i = i + 1;
+    }
+    var w64 = cg_cert(2, root_n, k, cg_name("Many"), k, x);
+    _made(w64);
+    var b_64 = bench_new("x509_parse_64_extensions");
+    ri = 0;
+    while (ri < 10) {
+        bench_batch_start(b_64);
+        bi = 0;
+        while (bi < 200) { x509_parse(cg_ptr(w64), cg_len(w64), out); bi = bi + 1; }
+        bench_batch_stop(b_64, 200);
+        ri = ri + 1;
+    }
+    vec_push(benches, b_64);
+
+    var mids: i64[2];
+    mids[0] = _file("tests/data/x509_interop/real_le_root_ye.hex");
+    mids[1] = _file("tests/data/x509_interop/real_le_ye1.hex");
+    var x2 = _file("tests/data/x509_interop/real_isrg_root_x2.hex");
+    var le_now = 1798200000;                     # 2026-12-25, inside the leaf's 160 hours
+    _want(x509_verify_chain(leaf, &mids, 2, x2, le_now), "the Let's Encrypt chain");
+    var b_ch = bench_new("x509_verify_chain_4_real");
+    ri = 0;
+    while (ri < 10) {
+        bench_batch_start(b_ch);
+        bi = 0;
+        while (bi < 5) { x509_verify_chain(leaf, &mids, 2, x2, le_now); bi = bi + 1; }
+        bench_batch_stop(b_ch, 5);
+        ri = ri + 1;
+    }
+    vec_push(benches, b_ch);
+
+    # Each name is inside the last of the 256 subtrees only: 30,720 compares. Each subtree weighs 2, so it
+    # is just inside the limit 3.15.3 had, 2^16.
+    var sub = cg_new(0);
+    cg_dns_many(sub, 0, 256, 13, ".cexample");
+    var ca_n = cg_name("Bench CA");
+    x = cg_exts_ca(0 - 1, k, k);
+    cg_ext_nc(x, CG_CRIT, sub, 0);
+    var root = _made(cg_cert(1, root_n, k, root_n, k, cg_exts_ca(0 - 1, k, k)));
+    mids[0] = _made(cg_cert(3, root_n, k, ca_n, k, x));
+    var names = cg_new(0);
+    cg_dns_many(names, 0, 120, 18, ".h255.cexample");
+    x = cg_exts_leaf(k, k);
+    cg_ext_san(x, CG_PLAIN, names);
+    var nl = _made(cg_cert(4, ca_n, k, cg_name("Many names"), k, x));
+    _want(x509_verify_chain(nl, &mids, 1, root, CG_NOW), "the chain with nameConstraints");
+    var b_nc = bench_new("x509_verify_chain_nc_30720");
+    ri = 0;
+    while (ri < 10) {
+        bench_batch_start(b_nc);
+        bi = 0;
+        while (bi < 5) { x509_verify_chain(nl, &mids, 1, root, CG_NOW); bi = bi + 1; }
+        bench_batch_stop(b_nc, 5);
+        ri = ri + 1;
+    }
+    vec_push(benches, b_nc);
+
+    var n = _load("tests/data/rsa_pss/n2048.hex");
+    var s = _load("tests/data/rsa_pss/s2048_sha256_32.hex");
+    var e[8];
+    store8(&e, 1);
+    store8(&e + 1, 0);
+    store8(&e + 2, 1);
+    _want(rsa_pss_verify_sha256(n, 256, &e, 3, "sigil pss salts", 15, s, 256), "the RSASSA-PSS signature");
+    var b_pss = bench_new("rsa2048_pss_verify_sha256");
+    ri = 0;
+    while (ri < 10) {
+        bench_batch_start(b_pss);
+        bi = 0;
+        while (bi < 50) { rsa_pss_verify_sha256(n, 256, &e, 3, "sigil pss salts", 15, s, 256); bi = bi + 1; }
+        bench_batch_stop(b_pss, 50);
+        ri = ri + 1;
+    }
+    vec_push(benches, b_pss);
+
+    println("=== Sigil X.509 Benchmarks ===");
+    bench_report_all(benches);
+    return 0;
+}
+
+var r = main();
+sys_exit(r);

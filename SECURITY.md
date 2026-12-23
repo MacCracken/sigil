@@ -9,9 +9,9 @@ immediately preceding minor**.
 
 | Version | Supported |
 |---------|-----------|
-| 3.15.x | Yes (current minor) |
-| 3.14.x | Yes (prior minor) |
-| < 3.14.0 | No — upgrade within the 3.x line |
+| 3.16.x | Yes (current minor) |
+| 3.15.x | Yes (prior minor) |
+| < 3.15.0 | No — upgrade within the 3.x line |
 
 Older 2.x versions are no longer supported; the 3.0 cutover
 (2026-05-01) removed the Rust source after parity closeout and
@@ -136,7 +136,7 @@ implementation follows the referenced standard:
   P-384 / Ed25519 / RSA SPKIs, an RSA key of at least 2,048 bits
   since 3.15.0; chain links verify ECDSA-SHA256/384/512, Ed25519,
   RSA PKCS#1 v1.5 with SHA-256/384/512, or RSASSA-PSS with
-  SHA-256/384, each only under an issuer key of that type),
+  SHA-256/384/512, each only under an issuer key of that type),
   `src/x509.cyr`
 - **PEM decoder** — RFC 4648 base64, `src/pem.cyr`
 - **CMS / PKCS#7 SignedData** (verify) — RFC 5652, `src/cms.cyr`

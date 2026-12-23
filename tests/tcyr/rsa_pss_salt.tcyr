@@ -1,0 +1,231 @@
+# rsa_pss_salt.tcyr — RSASSA-PSS holds a signature to its salt length, and knows SHA-512 (3.16.0)
+#
+# rsa_pss_verify_* took a salt of any length until 3.16.0, so a certificate that states 48 bytes, or a
+# TLS 1.3 peer that must use the digest's length (RFC 8446 §4.2.3), could use another. SHA-512 was not
+# offered at all. The verdicts expected here are OpenSSL's with the salt length set to the
+# digest's.
+#
+# Fixtures: tests/data/rsa_pss/ — gen.py makes them (OpenSSL signs, sigil has no part in it),
+# README.md holds OpenSSL 4.1.1's verdict on each.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+include "src/cms.cyr"
+
+var NOW = 1800000000;       # 2027-01-15
+var MSG = "sigil pss salts";
+var E_BE: u8[3];
+var g_len = 0;              # the length of the last _load
+
+# "a" "b" "c" joined into one C string.
+fn _cat3(a, b, c): i64 {
+    var al = strlen(a);
+    var bl = strlen(b);
+    var cl = strlen(c);
+    var r = alloc(al + bl + cl + 1);
+    memcpy(r, a, al);
+    memcpy(r + al, b, bl);
+    memcpy(r + al + bl, c, cl);
+    store8(r + al + bl + cl, 0);
+    return r;
+}
+
+# The bytes of tests/data/rsa_pss/<name>.hex, their number in g_len. A file that cannot be read
+# stops the run, so a missing fixture never counts as a refused one.
+fn _load(name): i64 {
+    var hl = 0;
+    var hex = file_read_whole(_cat3("tests/data/rsa_pss/", name, ".hex"), &hl);
+    if (hex == 0) {
+        assert(0, name);
+        sys_exit(assert_summary());
+    }
+    while (hl > 0) {
+        var c = load8(hex + hl - 1) & 0xFF;
+        if (c != 10) {
+            if (c != 13) { break; }
+        }
+        hl = hl - 1;
+    }
+    g_len = hl / 2;
+    return hex_decode(hex, hl);
+}
+
+# rsa_pss_verify_<bits of `hash`> of the signature file `sig` over the first `ml` bytes of MSG, under
+# the modulus file `n`.
+fn _v(hash, n, sig, ml): i64 {
+    var nb = _load(n);
+    var nl = g_len;
+    var s = _load(sig);
+    var sl = g_len;
+    if (hash == 256) { return rsa_pss_verify_sha256(nb, nl, &E_BE, 3, MSG, ml, s, sl); }
+    if (hash == 384) { return rsa_pss_verify_sha384(nb, nl, &E_BE, 3, MSG, ml, s, sl); }
+    return rsa_pss_verify_sha512(nb, nl, &E_BE, 3, MSG, ml, s, sl);
+}
+
+fn _want(hash, n, sig, want): i64 {
+    assert_eq(_v(hash, n, sig, 15), want, sig);
+    return 0;
+}
+
+fn _cert(name): i64 {
+    var der = _load(name);
+    var c = x509_cert_alloc();
+    if (x509_parse(der, g_len, c) != 1) { return 0; }
+    return c;
+}
+
+# The three hashes' rows that are named alike: hash `h`, its name `hn`.
+fn _padding(h, hn): i64 {
+    _want(h, "n2048", _cat3("f2048_", hn, "_none"), 1);
+    _want(h, "n2048", _cat3("f2048_", hn, "_salt_zero_led"), 1);
+    _want(h, "n2048", _cat3("f2048_", hn, "_ps_first"), 0);
+    _want(h, "n2048", _cat3("f2048_", hn, "_ps_last"), 0);
+    _want(h, "n2048", _cat3("f2048_", hn, "_separator"), 0);
+    _want(h, "n2048", _cat3("f2048_", hn, "_trailer"), 0);
+    _want(h, "n2048", _cat3("f2048_", hn, "_top_bit"), 0);
+    return 0;
+}
+
+# A 2,049-bit modulus is 257 bytes and its encoded message 256: the octet above must be 0 (RFC 8017
+# §8.1.2 step 2c). 3.15.3 did not look at it.
+fn _above(h, hn): i64 {
+    _want(h, "n2049", _cat3("f2049_", hn, "_none"), 1);
+    _want(h, "n2049", _cat3("f2049_", hn, "_above"), 0);
+    return 0;
+}
+
+fn _certs(hn, algo, root): i64 {
+    var good = _cert(_cat3("cert_", hn, ""));
+    assert(good != 0, _cat3(hn, " certificate", " parses"));
+    assert_eq(x509_cert_sig_algo(good), algo, "  ...as RSASSA-PSS with that hash");
+    assert_eq(x509_verify_chain(good, 0, 0, root, NOW), 1, "  ...and verifies");
+    var bad = _cert(_cat3("cert_", hn, "_states_right_salts_20"));
+    assert(bad != 0, "one that states the same salt length and used 20 parses");
+    assert_eq(x509_verify_chain(bad, 0, 0, root, NOW), 0, "  ...and is REFUSED");
+    return 0;
+}
+
+# cms_verify's reason for the message file `name` under cert_root; -1 when cms_parse refuses it.
+fn _msg(name): i64 {
+    var r = _load("cert_root");
+    var rl = g_len;
+    var der = _load(name);
+    var m = cms_alloc();
+    if (cms_parse(der, g_len, m) != 1) { return 0 - 1; }
+    var why = 99;
+    if ((cms_verify(m, 0, 0, 0, 0, r, rl, NOW, CMS_PURPOSE_ANY, &why) == 1) != (why == CMS_VOK)) { return 98; }
+    return why;
+}
+
+fn main(): i64 {
+    alloc_init();
+    store8(&E_BE, 1);
+    store8(&E_BE + 1, 0);
+    store8(&E_BE + 2, 1);
+
+    test_group("a salt as long as the digest");
+    _want(256, "n2048", "s2048_sha256_32", 1);
+    _want(384, "n2048", "s2048_sha384_48", 1);
+    _want(512, "n2048", "s2048_sha512_64", 1);
+    _want(256, "n2049", "s2049_sha256_32", 1);
+    _want(384, "n2049", "s2049_sha384_48", 1);
+    _want(512, "n2049", "s2049_sha512_64", 1);
+    _want(256, "n1034", "s1034_sha256_32", 1);
+    _want(384, "n1034", "s1034_sha384_48", 1);
+    _want(512, "n1034", "s1034_sha512_64", 1);
+
+    test_group("any other salt length: REFUSED (3.15.3 verified SHA-256's and SHA-384's)");
+    _want(256, "n2048", "s2048_sha256_0", 0);
+    _want(256, "n2048", "s2048_sha256_20", 0);
+    _want(256, "n2048", "s2048_sha256_31", 0);
+    _want(256, "n2048", "s2048_sha256_33", 0);
+    _want(256, "n2048", "s2048_sha256_222", 0);
+    _want(384, "n2048", "s2048_sha384_0", 0);
+    _want(384, "n2048", "s2048_sha384_20", 0);
+    _want(384, "n2048", "s2048_sha384_47", 0);
+    _want(384, "n2048", "s2048_sha384_49", 0);
+    _want(384, "n2048", "s2048_sha384_206", 0);
+    _want(512, "n2048", "s2048_sha512_0", 0);
+    _want(512, "n2048", "s2048_sha512_20", 0);
+    _want(512, "n2048", "s2048_sha512_63", 0);
+    _want(512, "n2048", "s2048_sha512_65", 0);
+    _want(512, "n2048", "s2048_sha512_190", 0);
+
+    test_group("the padding around it, one fault at a time");
+    _padding(256, "sha256");
+    _padding(384, "sha384");
+    _padding(512, "sha512");
+
+    test_group("a 1 in the octet above the encoded message: REFUSED");
+    _above(256, "sha256");
+    _above(384, "sha384");
+    _above(512, "sha512");
+
+    test_group("SHA-512: another message, hash, key or byte");
+    assert_eq(_v(512, "n2048", "s2048_sha512_64", 14), 0, "another message: REFUSED");
+    assert_eq(_v(384, "n2048", "s2048_sha512_64", 15), 0, "read as SHA-384: REFUSED");
+    assert_eq(_v(512, "n2048", "s2048_sha384_48", 15), 0, "a SHA-384 signature read as SHA-512: REFUSED");
+    assert_eq(_v(512, "n2049", "s2048_sha512_64", 15), 0, "another key: REFUSED");
+    var n = _load("n2048");
+    var s = _load("s2048_sha512_64");
+    store8(s + 200, load8(s + 200) ^ 1);
+    assert_eq(rsa_pss_verify_sha512(n, 256, &E_BE, 3, MSG, 15, s, 256), 0, "one signature bit flipped: REFUSED");
+    store8(s + 200, load8(s + 200) ^ 1);
+    assert_eq(rsa_pss_verify_sha512(n, 256, &E_BE, 3, MSG, 15, s, 256), 1, "  ...and restored");
+    assert_eq(rsa_pss_verify_sha512(n, 256, &E_BE, 3, MSG, 15, s, 255), 0, "a signature one byte short: REFUSED");
+    # Ends in 0xbc, so it is the missing room that refuses it.
+    assert_eq(_v(512, "n1024", "f1024_sha512_short", 15), 0, "1,024 bits have no room for the digest and its salt: REFUSED");
+
+    test_group("certificates");
+    var root = _cert("cert_root");
+    assert(root != 0, "the root, signed with SHA-512, parses");
+    _certs("sha256", X509_SIG_RSA_PSS_SHA256, root);
+    _certs("sha384", X509_SIG_RSA_PSS_SHA384, root);
+    _certs("sha512", X509_SIG_RSA_PSS_SHA512, root);
+    var nl = _cert("real_nl_gsmime_root_2024");
+    assert(nl != 0, "a public root signed with SHA-512 parses (3.15.3: refused)");
+    assert_eq(x509_cert_sig_algo(nl), X509_SIG_RSA_PSS_SHA512, "  ...as RSASSA-PSS with SHA-512");
+    assert_eq(_x509_verify_link(nl, nl), 1, "  ...and its own signature verifies");
+
+    test_group("CMS messages");
+    assert_eq(_msg("cms_sha256_32"), CMS_VOK, "SHA-256: verifies");
+    assert_eq(_msg("cms_sha384_48"), CMS_VOK, "SHA-384: verifies");
+    assert_eq(_msg("cms_sha512_64"), CMS_VOK, "SHA-512: verifies (3.15.3: refused)");
+    # Salted with 20 bytes, and saying so.
+    assert_eq(_msg("cms_sha256_20"), 0 - 1, "SHA-256, a salt of 20: REFUSED at parse");
+    assert_eq(_msg("cms_sha384_20"), 0 - 1, "SHA-384, a salt of 20: REFUSED at parse");
+    assert_eq(_msg("cms_sha512_20"), 0 - 1, "SHA-512, a salt of 20: REFUSED at parse");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 100) { exit_code = 100; }
+sys_exit_group(exit_code);

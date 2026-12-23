@@ -187,9 +187,40 @@ fn main() {
     assert_eq(x509_verify_chain(leaf, intermediates, 0, root, NOW_IN_WINDOW), 1,
         "root → leaf chain verifies");
 
-    # now_unix = 0 disables time check.
-    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, 0), 1,
-        "now_unix=0 disables time check");
+    # X509_TIME_UNCHECKED skips the dates; 0 and -1, which a failed clock reads, do not (X509-TIME-1).
+    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, X509_TIME_UNCHECKED), 1,
+        "X509_TIME_UNCHECKED skips the dates");
+    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, 0), 0, "  ...0 does not: REFUSED");
+    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, 0 - 1), 0, "  ...nor -1: REFUSED");
+    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, 0 - 2), 0, "  ...nor -2: REFUSED");
+    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, 0 - 11644473600), 0,
+      "  ...nor 1601, where Windows' clock starts: REFUSED");
+    assert_eq(x509_verify_chain(leaf, intermediates, 0, root, X509_TIME_UNCHECKED + 1), 0,
+      "  ...nor the number next to X509_TIME_UNCHECKED: REFUSED");
+    var why = "";
+    assert_eq(_x509_chain_ok(leaf, intermediates, 0, root, 0, &why), 0, "the reason for 0");
+    assert_streq(why, "no time was given to check the dates at", "  ...is that it is no time");
+    assert_eq(_x509_chain_ok(leaf, intermediates, 0, root, 0 - 1, &why), 0, "the reason for -1");
+    assert_streq(why, "no time was given to check the dates at", "  ...is the same");
+    # cyrius's TLS asks _x509_in_window itself. A certificate valid since 1960 is so at 0 and at -1.
+    var since = x509_cert_alloc();
+    _x509_set_not_before(since, 0 - 315619200);
+    _x509_set_not_after(since, 2000000000);
+    assert_eq(_x509_in_window(since, 1), 1, "valid since 1960: at 1");
+    assert_eq(_x509_in_window(since, 0), 0, "  ...not at 0, which is no time");
+    assert_eq(_x509_in_window(since, 0 - 1), 0, "  ...nor at -1");
+    assert_eq(_x509_in_window(since, 0 - 2), 0, "  ...nor at -2");
+    assert_eq(_x509_in_window(since, 0 - 300000000), 0, "  ...nor in 1960, after it began");
+    assert_eq(_x509_in_window(since, X509_TIME_UNCHECKED + 1), 0, "  ...nor next to X509_TIME_UNCHECKED");
+    assert_eq(_x509_in_window(since, X509_TIME_UNCHECKED), 1, "  ...X509_TIME_UNCHECKED");
+    assert_eq(_x509_time_given(0 - 2), 0, "_x509_time_given: -2 is no time");
+    assert_eq(_x509_time_given(X509_TIME_UNCHECKED + 1), 0, "  ...nor is the number next to X509_TIME_UNCHECKED");
+    # Both ends of the validity belong to it (RFC 5280 §4.1.2.5).
+    _x509_set_not_before(since, 1000);
+    assert_eq(_x509_in_window(since, 999), 0, "valid from 1000: not at 999");
+    assert_eq(_x509_in_window(since, 1000), 1, "  ...at 1000");
+    assert_eq(_x509_in_window(since, 2000000000), 1, "valid to 2000000000: at 2000000000");
+    assert_eq(_x509_in_window(since, 2000000001), 0, "  ...not one second later");
 
     # ============================================================
     # Group 5 — chain rejection: time

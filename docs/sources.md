@@ -133,6 +133,8 @@ their specs inline; this file is the cross-module overview.
 - **RFC 8017** — PKCS #1: RSA Cryptography Specifications Version 2.2
   (2016-11). §8.2.2 RSASSA-PKCS1-v1_5 verification, §8.2.1 signing,
   §9.2 EMSA-PKCS1-v1_5 encoding (incl. the DigestInfo prefixes),
+  §8.1 / §9.1 RSASSA-PSS (3.6.5; the salt a signature holds must be as
+  long as the hash since 3.16.0, as RFC 8446 §4.2.3 has it),
   §5.2.1/§5.2.2 RSAVP1/RSASP1, §A.1.1/§A.1.2 the `RSAPublicKey` /
   `RSAPrivateKey` ASN.1 (parsed by `rsa_pubkey_from_der` /
   `rsa_privkey_from_der`, also accepting X.509 SPKI / PKCS#8).
@@ -402,7 +404,7 @@ their specs inline; this file is the cross-module overview.
   against an RSA issuer, PKCS#1 v1.5 with SHA-256 / SHA-384 (3.6.5)
   or SHA-512 (3.13.6), and RSASSA-PSS with SHA-256 / SHA-384 (3.14.1 —
   AMD's KDS signs the ARK, ASK and VCEK with RSA-4096, PSS and
-  SHA-384); Ed25519 (3.7.9).
+  SHA-384) or SHA-512 (3.16.0); Ed25519 (3.7.9).
   Standalone RSA verify lives in `rsa.cyr` (3.6.2).
 - Scope cuts deliberately taken: no policy mapping (name
   constraints came in 3.13.14); no CRL fetching. The root is a trust anchor: only
@@ -410,7 +412,8 @@ their specs inline; this file is the cross-module overview.
   when it carries one; 3.14.1), pathLenConstraint and nameConstraints are. Trust
   establishment belongs to sigil's caller.
 - **RFC 4055 §3.1** (RSASSA-PSS-params and its defaults), **X.690 §10.1** (DER minimal lengths),
-  **RFC 5280 §4.2** (one instance per extension), **§4.2.1.10** (nameConstraints) and **§6.1.4(n)**
+  **RFC 5280 §4.2** (one instance per extension: of those sigil reads since 3.14.1, of any since
+  3.16.0), **§4.2.1.10** (nameConstraints), **§4.2.1.12** (extendedKeyUsage) and **§6.1.4(n)**
   (keyCertSign), and the **CA/B Forum Baseline Requirements §7.1.3.2** (the RSASSA-PSS
   AlgorithmIdentifier encodings) — 3.14.1.
 - **RFC 4055 §5** (the SHA-2 OIDs) and **RFC 5754 §3.2** (the same, for a CMS SignerInfo) — an RSA

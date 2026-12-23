@@ -13,7 +13,7 @@
 #   3. fp_add / fp_sub / fp_neg / fp_mul == references on canonical random + edge operands.
 #   4. sc_reduce / sc_muladd == the 3.14.0 fold reduction (_ref_sc_reduce), random + edges
 #      (0, 1, L - 1, L, L + 1, 2L, multiples of 2^252, 2^512 - 1, (L - 1)^2 + L - 1).
-#   5. Timing smoke: sc_reduce, x25519 and ed25519_sign medians for inputs of very different
+#   5. Timing smoke: the fastest sc_reduce, x25519 and ed25519_sign for inputs of very different
 #      size / weight stay within [0.75, 1.33] of each other. The structural check is the
 #      conditional-branch census of the compiled code (3.14.1 audit record), not this.
 
@@ -41,9 +41,11 @@ include "src/hex.cyr"
 include "lib/ct.cyr"
 include "src/sha512.cyr"
 include "src/u256.cyr"
+include "tests/u256_make.cyr"
 include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 include "src/x25519.cyr"
+include "tests/timing.cyr"
 
 # ---------------- deterministic test inputs ----------------
 var _rng = 0x9E3779B97F4A7C15;
@@ -166,26 +168,6 @@ fn _canon(p, idx): i64 {
 }
 
 # ---------------- timing ----------------
-fn _median(arr, n): i64 {
-    var i = 1;
-    while (i < n) {
-        var v = load64(arr + i * 8);
-        var j = i - 1;
-        var moving = 1;
-        while (moving == 1) {
-            if (j < 0) { moving = 0; }
-            else {
-                if (load64(arr + j * 8) > v) {
-                    store64(arr + (j + 1) * 8, load64(arr + j * 8));
-                    j = j - 1;
-                } else { moving = 0; }
-            }
-        }
-        store64(arr + (j + 1) * 8, v);
-        i = i + 1;
-    }
-    return load64(arr + (n / 2) * 8);
-}
 
 # Nanoseconds for `reps` calls of op `which` (0 = sc_reduce, 1 = x25519, 2 = ed25519_sign) on input `inp`.
 fn _time_op(which, inp, reps, out): i64 {
@@ -200,41 +182,41 @@ fn _time_op(which, inp, reps, out): i64 {
     return clock_now_ns() - t0;
 }
 
-# Medians over R interleaved rounds for three inputs; asserts each of the first two lies within
+# The fastest of R or more interleaved rounds for three inputs; asserts the first two lie within
 # [0.75, 1.33] of the third's (a leak of the kind this guards against is a factor, not percent).
 fn _timing3(which, ia, ib, ic, reps, label): i64 {
     var R = 11;
-    var t = alloc(3 * 8 * 16);
+    var t = tm_rows(3);
     var out = alloc(64);
     _time_op(which, ic, reps, out);
     var r = 0;
-    while (r < R) {
+    while (tm_more(t, 3, r, R) == 1) {
         var o = 0;
         while (o < 3) {
             var w = (r + o) % 3;
-            if (w == 0) { store64(t + (0 * 16 + r) * 8, _time_op(which, ia, reps, out)); }
-            if (w == 1) { store64(t + (1 * 16 + r) * 8, _time_op(which, ib, reps, out)); }
-            if (w == 2) { store64(t + (2 * 16 + r) * 8, _time_op(which, ic, reps, out)); }
+            if (w == 0) { tm_keep(t, 0, _time_op(which, ia, reps, out)); }
+            if (w == 1) { tm_keep(t, 1, _time_op(which, ib, reps, out)); }
+            if (w == 2) { tm_keep(t, 2, _time_op(which, ic, reps, out)); }
             o = o + 1;
         }
         r = r + 1;
     }
-    var ma = _median(t, R);
-    var mb = _median(t + 128, R);
-    var mc = _median(t + 256, R);
+    var ma = load64(t + 0 * 8);
+    var mb = load64(t + 8);
+    var mc = load64(t + 16);
     sys_write(1, "    ", 4);
     sys_write(1, label, strlen(label));
-    sys_write(1, " medians ns: ", 13);
+    sys_write(1, " fastest ns: ", 13);
     fmt_int(ma);
     sys_write(1, " / ", 3);
     fmt_int(mb);
     sys_write(1, " / ", 3);
     fmt_int(mc);
     sys_write(1, "\n", 1);
-    assert_gte(ma * 4, mc * 3, "first input's median >= 0.75x the reference input's");
-    assert_lte(ma * 3, mc * 4, "first input's median <= 1.33x the reference input's");
-    assert_gte(mb * 4, mc * 3, "second input's median >= 0.75x the reference input's");
-    assert_lte(mb * 3, mc * 4, "second input's median <= 1.33x the reference input's");
+    assert_gte(ma * 4, mc * 3, "first input's fastest >= 0.75x the reference input's");
+    assert_lte(ma * 3, mc * 4, "first input's fastest <= 1.33x the reference input's");
+    assert_gte(mb * 4, mc * 3, "second input's fastest >= 0.75x the reference input's");
+    assert_lte(mb * 3, mc * 4, "second input's fastest <= 1.33x the reference input's");
     return 0;
 }
 

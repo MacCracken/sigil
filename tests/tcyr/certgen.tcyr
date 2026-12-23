@@ -1,0 +1,500 @@
+# certgen.tcyr — tests/certgen.cyr, the builder other tests get their certificates from (3.16.0).
+#
+# Two things have to hold. What it builds must be what it says: every certificate and the CMS message
+# below that has a pin has the SHA-256 of the one OpenSSL 4.1.1 made from the same keys, names, dates
+# and extensions (tests/data/certgen/gen.sh; ECDSA with RFC 6979 nonces), so writer and reader agree
+# with a third party and not only with each other. And sigil must read it: the chains verify, and are
+# refused once a byte, an issuer or a date is wrong.
+#
+# CERTGEN_PRINT=1 prints what is built as "<name> <hex>" lines; `gen.sh --check` compares them with
+# OpenSSL's bytes and has `openssl verify`, `openssl cms -verify` and `openssl pkey` read them.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/hmac.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/hmac_sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/ecdh.cyr"
+include "src/ecdsa_sign.cyr"
+include "src/x509.cyr"
+include "src/pem.cyr"
+include "src/privkey.cyr"
+include "src/rsa.cyr"
+include "src/cms.cyr"
+include "tests/certgen.cyr"
+
+var g_print = 0;                                 # CERTGEN_PRINT is set
+
+# `w` has the bytes `hex`.
+fn bytes(w, hex, what): i64 { return assert_streq(cg_hexstr(w), hex, what); }
+
+# A built certificate: printed when asked for, and its SHA-256 held to OpenSSL's.
+fn pin(name, w, sum): i64 {
+    if (g_print == 1) { cg_print(name, w); }
+    assert_streq(cg_sum(w), sum, name);
+    return w;
+}
+# The same without a pin: sigil only, and OpenSSL's verdict in gen.sh --check.
+fn show(name, w): i64 {
+    if (g_print == 1) { cg_print(name, w); }
+    return w;
+}
+
+# Parse a built certificate; 0 when sigil refuses it.
+fn parse(w): i64 {
+    var c = x509_cert_alloc();
+    if (x509_parse(cg_ptr(w), cg_len(w), c) != 1) { return 0; }
+    return c;
+}
+# leaf under root through one intermediate at `now`; -1 when one does not parse.
+fn verify3(leaf, inter, root, now): i64 {
+    var l = parse(leaf);
+    var i = parse(inter);
+    var r = parse(root);
+    if (l == 0 || i == 0 || r == 0) { return 0 - 1; }
+    return x509_verify_chain(l, &i, 1, r, now);
+}
+# cert directly under root; -1 when one does not parse.
+fn verify2(leaf, root): i64 {
+    var l = parse(leaf);
+    var r = parse(root);
+    if (l == 0 || r == 0) { return 0 - 1; }
+    return x509_verify_chain(l, 0, 0, r, CG_NOW);
+}
+
+# What every chain is put through. `other` is a root of the same name with another key.
+fn chain_rows(leaf, inter, root, other): i64 {
+    assert_eq(verify3(leaf, inter, root, CG_NOW), 1, "  verifies");
+    assert_eq(verify3(cg_flip(leaf, 0 - 1), inter, root, CG_NOW), 0,
+      "  a flipped bit in the leaf's signature: refused");
+    assert_eq(verify3(leaf, cg_flip(inter, 0 - 1), root, CG_NOW), 0, "  ...in the intermediate's: refused");
+    assert_eq(verify3(leaf, inter, other, CG_NOW), 0, "  a root of that name with another key: refused");
+    assert_eq(verify2(leaf, root), 0, "  the leaf straight under the root, not its issuer: refused");
+    assert_eq(verify3(leaf, inter, root, 1735689600), 0, "  before it is valid (2025-01-01): refused");
+    assert_eq(verify3(leaf, inter, root, 1924992001), 0, "  after the leaf expired (2031-01-01): refused");
+    return 0;
+}
+
+# cms_verify's reason for the message `w` (CMS_VOK when it verifies); -1 when it does not parse.
+fn cms(w, content, n, root, purpose): i64 {
+    var m = cms_alloc();
+    if (cms_parse(cg_ptr(w), cg_len(w), m) != 1) { return 0 - 1; }
+    var why = 0 - 2;
+    var r = cms_verify(m, content, n, 0, 0, cg_ptr(root), cg_len(root), CG_NOW, purpose, &why);
+    if (r == 1 && why != CMS_VOK) { return 0 - 3; }
+    return why;
+}
+
+fn dn(cn): i64 {
+    var n = cg_name_new();
+    cg_rdn(n, "C", CG_PRINTABLE, "US");
+    cg_rdn(n, "O", CG_UTF8, "Certgen Tests");
+    cg_rdn(n, "CN", CG_UTF8, cn);
+    return n;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+    if (getenv("CERTGEN_PRINT") != 0) { g_print = 1; }
+    var noname = cg_name_new();
+
+    # ---- DER, against values written out by hand ----
+    test_group("the DER writer");
+    var w = cg_new(0);
+    cg_int(w, 0);
+    cg_int(w, 127);
+    cg_int(w, 128);
+    cg_int(w, 256);
+    cg_int(w, 0x7FFFFFFFFFFFFFFF);
+    bytes(w, "02010002017f02020080020201000208" + "7fffffffffffffff",
+      "INTEGER 0, 127, 128, 256, 2^63 - 1: shortest form");
+    w = cg_new(0);
+    cg_oid(w, "1.2.840.113549.1.1.11");
+    cg_oid(w, "codeSigning");
+    cg_oid(w, "551d11");
+    cg_oid(w, "2.100.3");
+    bytes(w, "06092a864886f70d01010b06082b060105050703030603551d110603813403",
+      "OIDs dotted, by name, in hex, and X.690 §8.19.5's own example");
+    var len = 127;
+    var lens = cg_new(0);
+    while (len < 65537) {
+        w = cg_new(0);
+        var m = cg_open(w, 0x04);
+        cg_fill(w, 0x5A, len);
+        cg_close(w, m);
+        # Head, then the last byte: the contents moved whole.
+        cg_raw(lens, cg_ptr(w), cg_len(w) - len);
+        cg_raw(lens, cg_ptr(w) + cg_len(w) - 1, 1);
+        if (len == 127) { len = 128; }
+        elif (len == 128) { len = 255; }
+        elif (len == 255) { len = 256; }
+        elif (len == 256) { len = 65535; }
+        else { len = len + 1; }
+    }
+    bytes(lens, "047f5a" + "0481805a" + "0481ff5a" + "048201005a" + "0482ffff5a" + "04830100005a",
+      "lengths of 127, 128, 255, 256, 65,535 and 65,536: fewest octets");
+    var p = cg_new(0);
+    cg_pem(p, "X", cg_from("foobar", 6));
+    cg_pem(p, "X", cg_from("fooba", 5));
+    cg_pem(p, "X", cg_from("foob", 4));
+    cg_byte(p, 0);
+    assert_streq(cg_ptr(p), "-----BEGIN X-----\nZm9vYmFy\n-----END X-----\n"
+      + "-----BEGIN X-----\nZm9vYmE=\n-----END X-----\n"
+      + "-----BEGIN X-----\nZm9vYg==\n-----END X-----\n", "PEM of RFC 4648 §10's vectors");
+
+    # ---- one chain of each kind, every certificate the bytes OpenSSL makes ----
+    test_group("P-256 with ECDSA and SHA-256: OpenSSL's bytes");
+    var rk = cg_key(CG_P256, "certgen p256 root");
+    var ik = cg_key(CG_P256, "certgen p256 inter");
+    var lk = cg_key(CG_P256, "certgen p256 leaf");
+    var rn = dn("P-256 Root");
+    var mid = dn("P-256 Intermediate");
+    var p256_root = pin("p256_root", cg_cert(1, rn, rk, rn, rk, cg_exts_ca(0 - 1, rk, rk)),
+      "daba345222dde3e0d164572f96c4b4d2276fa4570745bd0b35162b38e74b8f99");
+    var x = cg_exts_ca(0, ik, rk);
+    var permitted = cg_new(0);
+    cg_dns(permitted, "example.com");
+    cg_ip(permitted, "0a000000 ff000000");
+    cg_email(permitted, "example.com");
+    var d = cg_name_new();
+    cg_rdn(d, "C", CG_PRINTABLE, "US");
+    cg_rdn(d, "O", CG_UTF8, "Certgen Tests");
+    cg_dir(permitted, d);
+    var excluded = cg_new(0);
+    cg_dns(excluded, "bad.example.com");
+    cg_ext_nc(x, CG_CRIT, permitted, excluded);
+    var p256_inter = pin("p256_inter", cg_cert(0x1234567890, rn, rk, mid, ik, x),
+      "1218da01e5db33893f7000c38e1491e503afb4c84f3e6ce958407fd0301fc40d");
+    x = cg_exts_leaf(lk, ik);
+    cg_ext_eku(x, CG_PLAIN, "serverAuth clientAuth 1.3.6.1.4.1.311.10.3.6");
+    var names = cg_new(0);
+    cg_dns(names, "host.example.com");
+    cg_dns(names, "*.host.example.com");
+    cg_ip(names, "0a010203");
+    cg_ext_san(x, CG_PLAIN, names);
+    var p256_leaf = pin("p256_leaf",
+      cg_make(cg_dates(cg_req(128, mid, ik, dn("host.example.com"), lk, x), "260101000000Z", "310101000000Z")),
+      "8eba1cc58c5e7da56bf52d57c1b1f70aa2fb29ae0ce169b7a7910213b16ad0e5");
+    var ok2 = cg_key(CG_P256, "certgen p256 other root");
+    chain_rows(p256_leaf, p256_inter, p256_root, cg_cert(1, rn, ok2, rn, ok2, cg_exts_ca(0 - 1, ok2, ok2)));
+    # A certificate the intermediate's name constraints shut out.
+    x = cg_exts_leaf(lk, ik);
+    cg_ext_dns(x, "www.bad.example.com");
+    assert_eq(verify3(cg_cert(129, mid, ik, dn("excluded"), lk, x), p256_inter, p256_root, CG_NOW), 0,
+      "  a leaf for the excluded www.bad.example.com: refused");
+
+    test_group("P-384 with ECDSA and SHA-384: OpenSSL's bytes");
+    rk = cg_key(CG_P384, "certgen p384 root");
+    ik = cg_key(CG_P384, "certgen p384 inter");
+    lk = cg_key(CG_P384, "certgen p384 leaf");
+    rn = cg_name_new();
+    cg_rdn(rn, "C", CG_PRINTABLE, "US");
+    var set = cg_open(rn, 0x31);
+    cg_attr(rn, "OU", CG_UTF8, "P-384");
+    cg_attr(rn, "O", CG_UTF8, "Certgen Tests");
+    cg_close(rn, set);
+    cg_rdn(rn, "CN", CG_UTF8, "Root");
+    mid = dn("P-384 Intermediate");
+    var c = cg_req(1, rn, rk, rn, rk, cg_exts_ca(0 - 1, rk, rk));
+    var p384_root = pin("p384_root", cg_make(cg_dates(c, "260101000000Z", "20551231235959Z")),
+      "58184a1ce8be77142ca996da8e92291391937cf85690e857f9f5307c8c85a895");
+    var p384_inter = pin("p384_inter", cg_cert(2, rn, rk, mid, ik, cg_exts_ca(0, ik, rk)),
+      "3ed325e7b4dc2431c62742074ad4a5d6fb4edce50058a079b17862352d889678");
+    x = cg_exts_leaf(lk, ik);
+    names = cg_new(0);
+    cg_dns(names, "p384.example.com");
+    cg_uri(names, "https://p384.example.com/");
+    cg_ext_san(x, CG_CRIT, names);
+    c = cg_dates(cg_req(3, mid, ik, noname, lk, x), "260101000000Z", "310101000000Z");
+    var p384_leaf = pin("p384_leaf", cg_make(c),
+      "b9a60ff623c92827d48294b368aee7617aab1e388e72a5d122363fd69b88b836");
+    ok2 = cg_key(CG_P384, "certgen p384 other root");
+    chain_rows(p384_leaf, p384_inter, p384_root, cg_cert(1, rn, ok2, rn, ok2, cg_exts_ca(0 - 1, ok2, ok2)));
+
+    test_group("Ed25519: OpenSSL's bytes");
+    rk = cg_key(CG_ED25519, "certgen ed25519 root");
+    ik = cg_key(CG_ED25519, "certgen ed25519 inter");
+    lk = cg_key(CG_ED25519, "certgen ed25519 leaf");
+    rn = dn("Ed25519 Root");
+    mid = dn("Ed25519 Intermediate");
+    var ed_root = pin("ed_root", cg_cert(1, rn, rk, rn, rk, cg_exts_ca(0 - 1, rk, rk)),
+      "e6a22ae396ea4cdd7a5656b3501fd2834c1c87efdbd2c9e036447636ad532621");
+    c = cg_serial(cg_req(0, rn, rk, mid, ik, cg_exts_ca(0, ik, rk)), "7f000102030405060708090a0b0c0d0e0f101112");
+    var ed_inter = pin("ed_inter", cg_make(c),
+      "5b41fcf70380fd6546ae6cf502f48590df7b406634db10a7291ff001c2360ef6");
+    c = cg_req(3, mid, ik, dn("Ed25519 Leaf"), lk, cg_exts_leaf(lk, ik));
+    var ed_leaf = pin("ed_leaf", cg_make(cg_dates(c, "260101000000Z", "310101000000Z")),
+      "87ba81ad8a12a1dc5e56e75fe54f3ef8b06d52dfe68e8d2a00eeef877f396feb");
+    ok2 = cg_key(CG_ED25519, "certgen ed25519 other root");
+    chain_rows(ed_leaf, ed_inter, ed_root, cg_cert(1, rn, ok2, rn, ok2, cg_exts_ca(0 - 1, ok2, ok2)));
+
+    test_group("RSA, PKCS#1 v1.5 with SHA-256, SHA-384 and SHA-512: OpenSSL's bytes");
+    var ka = cg_rsa_key(0);
+    var kb = cg_rsa_key(1);
+    rn = dn("RSA Root");
+    mid = dn("RSA Intermediate");
+    var rsa_root = pin("rsa_root", cg_cert(1, rn, ka, rn, ka, cg_exts_ca(0 - 1, ka, ka)),
+      "3b89690d2410cf08d246a679eb33641e0bf538de1ae777557eadfd9f4ef6cf4a");
+    c = cg_sig(cg_req(2, rn, ka, mid, kb, cg_exts_ca(0, kb, ka)), CG_RSA_SHA384);
+    var rsa_inter = pin("rsa_inter", cg_make(c),
+      "7a9599db64b5eb222359bd26d23a0baf78179dbcfdda506a2216de9af31f805f");
+    c = cg_sig(cg_req(3, mid, kb, dn("RSA Leaf"), ka, cg_exts_leaf(ka, kb)), CG_RSA_SHA512);
+    var rsa_leaf = pin("rsa_leaf", cg_make(cg_dates(c, "260101000000Z", "310101000000Z")),
+      "8e75145ee2ee12301dbb69f1b63ff39e0f7f93e23078ff01381eb4e705106fba");
+    chain_rows(rsa_leaf, rsa_inter, rsa_root, cg_cert(1, rn, kb, rn, kb, cg_exts_ca(0 - 1, kb, kb)));
+
+    # OpenSSL's PSS salts are random, so the padding is held to its bytes at salt length 0 alone.
+    test_group("RSASSA-PSS");
+    c = cg_req(4, dn("PSS without a salt"), ka, dn("PSS without a salt"), ka, cg_exts_ca(0 - 1, ka, ka));
+    pin("pss_nosalt", cg_make(cg_salt(cg_sig(c, CG_PSS_SHA256), 0)),
+      "1a3ffa59d4cbad38a471999b8ea78a001aea27b64fa7cb253010b06248bb59b8");
+    c = cg_sig(cg_req(1, rn, ka, rn, ka, cg_exts_ca(0 - 1, ka, ka)), CG_PSS_SHA256);
+    var pss_root = show("pss_root", cg_make(c));
+    c = cg_sig(cg_req(2, rn, ka, mid, kb, cg_exts_ca(0, kb, ka)), CG_PSS_SHA384);
+    var pss_inter = show("pss_inter", cg_make(c));
+    c = cg_sig(cg_req(3, mid, kb, dn("RSA Leaf"), lk, cg_exts_leaf(lk, kb)), CG_PSS_SHA256);
+    var pss_leaf = show("pss_leaf", cg_make(cg_dates(c, "260101000000Z", "310101000000Z")));
+    chain_rows(pss_leaf, pss_inter, pss_root, cg_cert(1, rn, kb, rn, kb, cg_exts_ca(0 - 1, kb, kb)));
+    assert_streq(cg_sum(cg_make(c)), cg_sum(pss_leaf), "the same request again: the same bytes, salt and all");
+
+    # ---- what a test changes, one row each ----
+    test_group("one odd thing about a certificate");
+    rk = cg_key(CG_P256, "certgen p256 root");
+    lk = cg_key(CG_P256, "certgen p256 leaf");
+    rn = cg_name("Root");
+    var root = cg_cert(1, rn, rk, rn, rk, cg_exts_ca(0 - 1, rk, rk));
+    var ln = cg_name("Leaf");
+    var exts = cg_exts_leaf(lk, rk);
+    var good = cg_cert(2, rn, rk, ln, lk, exts);
+    assert_eq(verify2(good, root), 1, "nothing odd: verifies");
+    var null = cg_algid_of("1.2.840.10045.4.3.2", "0500");
+    bytes(null, "300c" + "06082a8648ce3d040302" + "0500", "ecdsa-with-SHA256 with a NULL");
+    assert_eq(verify2(cg_make(cg_inner_alg(cg_req(2, rn, rk, ln, lk, exts), null)), root), 0 - 1,
+      "it in the signed copy only: refused");
+    assert_eq(verify2(cg_make(cg_outer_alg(cg_req(2, rn, rk, ln, lk, exts), null)), root), 0 - 1,
+      "it in the outer copy only: refused");
+    var plain = cg_algid(CG_ECDSA_SHA256, 0);
+    assert_streq(cg_sum(cg_make(cg_both_algs(cg_req(2, rn, rk, ln, lk, exts), plain))), cg_sum(good),
+      "both replaced by the usual one: the usual certificate");
+
+    # A patch is made before signing: the signature holds, the certificate says something else.
+    w = cg_make(cg_replace(cg_req(2, rn, rk, ln, lk, exts), "4c656166", "4c6f6166"));
+    assert_streq(cg_sum(w), cg_sum(cg_cert(2, rn, rk, cg_name("Loaf"), lk, exts)),
+      "Leaf patched to Loaf: as if asked for Loaf");
+    assert_eq(verify2(w, root), 1, "  ...and it verifies");
+    var tbs = cg_tbs(cg_patch(cg_req(2, rn, rk, ln, lk, exts), 8, "03"));
+    assert_eq(load8(cg_ptr(tbs) + 8), 3, "byte 8 patched: the version says 3");
+    assert_eq(verify2(cg_seal(tbs, rk, CG_BY_KEY), root), 0 - 1, "  ...and is refused");
+
+    tbs = cg_tbs(cg_version(cg_req(2, rn, rk, ln, lk, 0), 0 - 1));
+    assert_eq(load8(cg_ptr(tbs) + 3), 0x02, "version 1, no extensions: the serial number comes first");
+    var all = cg_new(0);
+    cg_wrap(all, 0x30, exts);
+    assert_streq(cg_sum(cg_make(cg_raw_exts(cg_req(2, rn, rk, ln, lk, 0), all))), cg_sum(good),
+      "the bytes of [3] given: the same certificate");
+    all = cg_new(0);
+    cg_wrap(all, 0x31, exts);
+    assert_eq(verify2(cg_make(cg_raw_exts(cg_req(2, rn, rk, ln, lk, 0), all)), root), 0 - 1,
+      "a SET where the list's SEQUENCE belongs: refused");
+    var spki = cg_new(0);
+    cg_spki(spki, lk);
+    assert_streq(cg_sum(cg_make(cg_set_spki(cg_req(2, rn, rk, ln, rk, exts), spki))), cg_sum(good),
+      "SubjectPublicKeyInfo given: the same certificate");
+    assert_eq(verify2(cg_make(cg_set_spki(cg_req(2, rn, rk, ln, lk, exts), cg_flip(spki, 0 - 1))), root), 0 - 1,
+      "a public key off the curve: refused");
+    w = cg_make(cg_signature(cg_req(2, rn, rk, ln, lk, exts), cg_from_hex("3006 020101 020101")));
+    assert_eq(verify2(w, root), 0, "the signature r = s = 1: refused");
+    w = cg_make(cg_dates_as(cg_req(2, rn, rk, ln, lk, exts), 0x17, "260101000000Z", 0x18, "460101000000Z"));
+    assert_eq(verify2(w, root), 0 - 1, "a GeneralizedTime of 13 characters: refused");
+
+    test_group("extensions and names");
+    x = cg_new(0);
+    cg_ext_bc(x, CG_CRIT_FALSE, 2, 0 - 1);
+    cg_ext_ku(x, CG_PLAIN, CG_KU_AGREE | CG_KU_DECONLY);
+    cg_ext_ku(x, CG_PLAIN, CG_KU_SIGN | CG_KU_ENCIPHER);
+    cg_ext_hex(x, "1.2.3.4", CG_CRIT, "0500");
+    cg_ext_eku(x, CG_PLAIN, "");
+    bytes(x, "300f" + "0603551d13" + "010100" + "0405" + "3003010100" + "300c" + "0603551d0f" + "0405" + "0303070880"
+      + "300b" + "0603551d0f" + "0404" + "030205a0" + "300c" + "06032a0304" + "0101ff" + "04020500"
+      + "3009" + "0603551d25" + "0402" + "3000",
+      "FALSE written out, a ninth keyUsage bit, any OID and value, an empty list");
+    cg_put(x, exts);
+    assert_eq(verify2(cg_cert(2, rn, rk, ln, lk, x), root), 0 - 1, "  a leaf with all that: refused");
+    x = cg_exts_leaf(lk, rk);
+    cg_ext_hex(x, "1.2.3.4", CG_PLAIN, "0500");
+    assert_eq(verify2(cg_cert(2, rn, rk, ln, lk, x), root), 1, "an unknown extension, not critical: verifies");
+    var n = cg_name_new();
+    cg_rdn(n, "ST", CG_BMP, "AB");
+    cg_rdn(n, "L", CG_UNIVERSAL, "A");
+    cg_rdn(n, "2.5.4.9", CG_T61, "A");
+    cg_rdn_hex(n, "O", CG_BMP, "263a");
+    bytes(n, "310d300b" + "0603550408" + "1e0400410042" + "310d300b" + "0603550407" + "1c0400000041"
+      + "310a3008" + "0603550409" + "140141"
+      + "310b3009" + "060355040a" + "1e02263a", "a BMPString, a UniversalString, a T61String, and one in hex");
+    var g = cg_new(0);
+    cg_rid(g, "1.2.3.4");
+    var upn = cg_new(0);
+    cg_str(upn, CG_UTF8, "a@b");
+    cg_other(g, "1.3.6.1.4.1.311.20.2.3", upn);
+    cg_uri(g, "x:y");
+    cg_dir(g, cg_name("d"));
+    bytes(g, "88032a0304" + "a013" + "060a2b060104018237140203" + "a005" + "0c03614062" + "8603783a79"
+      + "a40e" + "300c" + "310a" + "3008" + "0603550403" + "0c0164",
+      "registeredID, otherName, URI and directoryName");
+
+    # A CA with the subtrees of a large name-constraint list, and a leaf with as many names.
+    test_group("many names");
+    var many = cg_new(0);
+    cg_dns_many(many, 0, 1024, 24, ".nc.example");
+    assert_eq(cg_len(many), 1024 * 26, "1,024 names of 24 characters");
+    x = cg_exts_ca(0 - 1, rk, rk);
+    cg_ext_nc(x, CG_CRIT, many, 0);
+    var big = parse(cg_cert(1, rn, rk, rn, rk, x));
+    assert(big != 0, "a CA that permits them all, 28 bytes each: parses");
+    assert_eq(x509_nc_subtree_count(big), 1024, "  1,024 subtrees");
+    var st[32];
+    assert_eq(x509_nc_subtree(big, 1023, &st), 1, "  the last one");
+    assert_eq(load64(&st + 24), 24, "    is 24 characters long");
+    assert_eq(memeq(load64(&st + 16), "h000000001023.nc.example", 24), 1, "    and reads h000000001023.nc.example");
+    x = cg_exts_leaf(lk, rk);
+    g = cg_new(0);
+    cg_dns_many(g, 0, 500, 24, ".nc.example");
+    cg_ext_san(x, CG_PLAIN, g);
+    w = cg_cert(2, rn, rk, ln, lk, x);
+    assert_eq(verify2(w, root), 1, "a leaf with 500 of them, under a root without constraints: verifies");
+    assert(cg_len(w) > 500 * 26, "  its names are in it");
+
+    # ---- CMS ----
+    test_group("CMS: P-256, OpenSSL's bytes");
+    ik = cg_key(CG_P256, "certgen p256 inter");
+    lk = cg_key(CG_P256, "certgen p256 leaf");
+    var text = "certgen signed this";
+    var cm = cg_cms_add(cg_cms(text, 19, p256_leaf, lk), p256_inter);
+    w = pin("cms_attached", cg_cms_make(cm), "b3d9f516c28277038120bbd69d249deb9b76c0bde67525179e15f285514e1762");
+    assert_eq(cms(w, 0, 0, p256_root, CMS_PURPOSE_ANY), CMS_VOK, "verifies up to the root");
+    assert_eq(cms(w, 0, 0, p384_root, CMS_PURPOSE_ANY), CMS_VERR_TRUST, "under another root: refused");
+    var h[32];
+    sha256(cg_ptr(p256_leaf), cg_len(p256_leaf), &h);
+    var cades = cg_cms_ess(cg_cms_add(cg_cms(text, 19, p256_leaf, lk), p256_inter), 2, cg_from(&h, 32), p256_leaf);
+    w = pin("cms_cades", cg_cms_make(cades), "592f46954f4817d01503a60acd2ed3b96e8453827eb7bd63e7ebbbc0be6b0888");
+    assert_eq(cms(w, 0, 0, p256_root, CMS_PURPOSE_ANY), CMS_VOK, "with a SigningCertificateV2: verifies");
+    w = show("cms_detached", cg_cms_make(cg_cms_detach(cg_cms_by_kid(cm))));
+    assert_eq(cms(w, text, 19, p256_root, CMS_PURPOSE_ANY), CMS_VOK,
+      "detached, the signer named by key identifier: verifies");
+    assert_eq(cms(w, "certgen signed that", 19, p256_root, CMS_PURPOSE_ANY), CMS_VERR_CONTENT,
+      "  other content: refused");
+    # The last 64 bytes are the signature's r (in part) and s.
+    assert_eq(cms(cg_flip(w, 0 - 1), text, 19, p256_root, CMS_PURPOSE_ANY), CMS_VERR_SIGNATURE,
+      "  a flipped bit in its signature: refused");
+    cm = cg_cms_no_attrs(cg_cms(text, 19, p256_leaf, lk));
+    w = show("cms_noattr", cg_cms_make(cg_cms_add(cm, p256_inter)));
+    assert_eq(cms(w, 0, 0, p256_root, CMS_PURPOSE_ANY), CMS_VOK, "no signed attributes: verifies");
+    cm = cg_cms_certs(cg_cms(text, 19, p256_leaf, lk), 0);
+    assert_eq(cms(cg_cms_make(cm), 0, 0, p256_root, CMS_PURPOSE_ANY), CMS_VERR_SIGNER_CERT,
+      "no certificates: refused for the lack of the signer's");
+
+    test_group("CMS: the other keys, and a timestamp token's shape");
+    cm = cg_cms_add(cg_cms(text, 19, p384_leaf, cg_key(CG_P384, "certgen p384 leaf")), p384_inter);
+    w = show("cms_p384", cg_cms_make(cm));
+    assert_eq(cms(w, 0, 0, p384_root, CMS_PURPOSE_ANY), CMS_VOK, "P-384 with SHA-384: verifies");
+    cm = cg_cms_add(cg_cms(text, 19, ed_leaf, cg_key(CG_ED25519, "certgen ed25519 leaf")), ed_inter);
+    w = show("cms_ed", cg_cms_make(cm));
+    assert_eq(cms(w, 0, 0, ed_root, CMS_PURPOSE_ANY), CMS_VOK, "Ed25519 with SHA-512: verifies");
+    cm = cg_cms_sig(cg_cms_add(cg_cms(text, 19, rsa_leaf, ka), rsa_inter), CG_RSA_SHA512);
+    w = show("cms_rsa", cg_cms_make(cm));
+    assert_eq(cms(w, 0, 0, rsa_root, CMS_PURPOSE_ANY), CMS_VOK, "RSA with SHA-512: verifies");
+    cm = cg_cms_sig(cg_cms_add(cg_cms(text, 19, rsa_leaf, ka), rsa_inter), CG_PSS_SHA256);
+    w = show("cms_pss", cg_cms_make(cm));
+    assert_eq(cms(w, 0, 0, rsa_root, CMS_PURPOSE_ANY), CMS_VOK, "RSASSA-PSS with SHA-256: verifies");
+    x = cg_exts_leaf(lk, rk);
+    cg_ext_eku(x, CG_CRIT, "timeStamping");
+    var tsa = cg_cert(5, rn, rk, cg_name("TSA"), lk, x);
+    sha256(cg_ptr(tsa), cg_len(tsa), &h);
+    cm = cg_cms_ess(cg_cms_type(cg_cms(text, 19, tsa, lk), "TSTInfo"), 2, cg_from(&h, 32), 0);
+    assert_eq(cms(cg_cms_make(cm), 0, 0, root, CMS_PURPOSE_TIMESTAMPING), CMS_VOK,
+      "id-ct-TSTInfo with SigningCertificateV2: verifies for timestamping");
+    cm = cg_cms_ess(cg_cms_type(cg_cms(text, 19, tsa, lk), "TSTInfo"), 2, cg_flip(cg_from(&h, 32), 0), 0);
+    assert_eq(cms(cg_cms_make(cm), 0, 0, root, CMS_PURPOSE_TIMESTAMPING), CMS_VERR_ATTRS,
+      "  ...holding another certificate's hash: refused");
+
+    # ---- private key files ----
+    test_group("private keys: the files OpenSSL writes");
+    var out[RSAK_SIZE];
+    var kd = cg_key(CG_P256, "certgen p256 leaf");
+    w = pin("p256.sec1", cg_sec1(kd, 1, 1), "6e3c9687560d24b91e5f5343d1f7e57b6803e1a7f7fa98b04bd310d639321c10");
+    assert_eq(ecdsa_p256_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "sigil reads it");
+    assert_eq(memeq(&out, cg_priv(kd), 32), 1, "  the same scalar");
+    w = pin("p256.pkcs8", cg_pkcs8(kd), "7f91b4e094f296a631555208d5444dfdf3828407bc4c54dae9829cc07475e5f3");
+    memset(&out, 0, 32);
+    assert_eq(ecdsa_p256_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "sigil reads it");
+    assert_eq(memeq(&out, cg_priv(kd), 32), 1, "  the same scalar");
+    w = cg_sec1(kd, 0, 0);
+    assert_eq(cg_len(w), 39, "SEC1 with neither curve nor public key: 39 bytes");
+    assert_eq(ecdsa_p256_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "  sigil reads it");
+    kd = cg_key(CG_P384, "certgen p384 leaf");
+    w = pin("p384.sec1", cg_sec1(kd, 1, 1), "31548d8265a2b00d23c44b81da4167b6aab8441e46c8f4816d813fa4e113a81a");
+    assert_eq(ecdsa_p384_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "sigil reads it");
+    assert_eq(memeq(&out, cg_priv(kd), 48), 1, "  the same scalar");
+    w = pin("p384.pkcs8", cg_pkcs8(kd), "63f0cd69245a4204d2951a2073fcb8935be5e5ead793c060c7069db86f6aef23");
+    memset(&out, 0, 48);
+    assert_eq(ecdsa_p384_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "sigil reads it");
+    assert_eq(memeq(&out, cg_priv(kd), 48), 1, "  the same scalar");
+    kd = cg_key(CG_ED25519, "certgen ed25519 leaf");
+    w = pin("ed.pkcs8", cg_pkcs8(kd), "5251ca73ba6f2d8fd413ed47b2e580940f4cc2f0e864fc8af06eaf0eecd46862");
+    assert_eq(ed25519_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "sigil reads it");
+    assert_eq(memeq(&out, cg_priv(kd), 32), 1, "  the same seed");
+    w = pin("rsa_b.pkcs8", cg_pkcs8(kb), "be9d58672d27833b08b3d31115d307d4bedbe561c062b5c992ac227db597d201");
+    memset(&out, 0, RSAK_SIZE);
+    assert_eq(rsa_privkey_from_der(cg_ptr(w), cg_len(w), &out), 0, "sigil reads it");
+    assert_eq(memeq(&out, cg_priv(kb), RSAK_SIZE), 1, "  the same key");
+    p = cg_new(0);
+    cg_pem(p, "PRIVATE KEY", cg_pkcs8(kd));
+    var algo = 0;
+    memset(&out, 0, 64);
+    assert_eq(pem_decode_privkey(cg_ptr(p), cg_len(p), &out, 64, &algo), 32, "as PEM: read, 32 bytes");
+    assert_eq(algo, SIG_PRIVKEY_ED25519, "  an Ed25519 key");
+    assert_eq(memeq(&out, cg_priv(kd), 32), 1, "  the same seed");
+    # A key given by its scalar, borrow and all: RFC 6979 §A.2.5's, and 2^248.
+    kd = cg_key_hex(CG_P256, "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    assert_streq(cg_hexstr(cg_from(cg_pub(kd), 65)),
+      "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+      + "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+      "RFC 6979 §A.2.5's scalar gives its public key");
+    var hex2 = "0100000000000000000000000000000000000000000000000000000000000000";
+    assert_streq(cg_hexstr(cg_from(cg_priv(cg_key_hex(CG_P256, hex2)), 32)), hex2,
+      "a scalar of 2^248 is taken as it is");
+    # RFC 8032 §7.1 test 1.
+    kd = cg_key_hex(CG_ED25519, "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    assert_streq(cg_hexstr(cg_from(cg_pub(kd), 32)), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "RFC 8032 §7.1's first seed gives its public key");
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

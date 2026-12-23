@@ -1,0 +1,1699 @@
+# tests/certgen.cyr — certificates, CMS messages and key files made inside a test (3.16.0).
+#
+# A test says which certificate it wants and gets the signed DER, so a new malformed or unusual one
+# costs a line instead of a hex blob from a script that later gets lost. Everything is deterministic:
+# keys come from a text label (or a committed RSA key), signatures from RFC 6979 / RFC 8032 / PKCS#1
+# v1.5, and the PSS salt from the message, so the same calls give the same bytes on every run and
+# target.
+#
+# THIS IS THE INDEPENDENT SIDE. DER, OIDs, PSS and PKCS#1 padding, PEM and the RSA operation behind
+# PSS are written here from the RFCs. From sigil it takes hashes, key generation and signing, never
+# src/authenticode.cyr's DER writer nor any parser but one: an error that writer and reader share shows
+# in no test. The one is rsa_privkey_from_der, which reads an RSA key into the form sigil signs with.
+# tests/tcyr/certgen.tcyr ties it to another implementation: certificates OpenSSL made from the
+# same keys have the same bytes (tests/data/certgen/README.md).
+#
+# NOTHING FAILS QUIETLY: a bad argument, an unreadable key or a refused signature prints
+# "certgen: ..." and ends the test with exit status 1.
+#
+# INCLUDE it after src/lib.cyr, after dist/sigil.cyr, or after these modules of src/, in this order
+# (the list x509_interop.tcyr has, plus random, hmac, hmac_sha384, ecdh and ecdsa_sign):
+#   crypto_scratch mul64 types error random sha256 hex hmac sha512 sha384 hmac_sha384 u256 bigint_ext
+#   bignum ed25519 ecdsa_p256 ecdsa_p384 ecdh ecdsa_sign x509 rsa
+#
+# WRITERS. Everything built is a writer: a buffer that grows. cg_ptr(w) and cg_len(w) are its bytes;
+# take the pointer after the last append, which may move them. Functions whose first parameter is `w`
+# append to it; the others marked "-> writer" return a new one.
+#
+# OIDS. An `oid` parameter takes dotted numbers ("2.5.4.3"), a name _cg_oid_named knows ("CN",
+# "codeSigning"), or the content octets in hex ("550403").
+#
+#   var rk = cg_key(CG_P256, "my root");
+#   var lk = cg_key(CG_P256, "my leaf");
+#   var rn = cg_name("Root");
+#   var root = cg_cert(1, rn, rk, rn, rk, cg_exts_ca(0 - 1, rk, rk));
+#   var c = cg_req(2, rn, rk, cg_name("Leaf"), lk, cg_exts_leaf(lk, rk));
+#   cg_inner_alg(c, cg_algid_of("1.2.840.10045.4.3.2", "0500"));     # the one odd thing about it
+#   var leaf = cg_make(c);                                           # cg_ptr(leaf), cg_len(leaf)
+
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/random.cyr"                         # src/random.cyr's random_bytes: RSA signing blinds with it
+
+enum CgKeyAlg { CG_P256 = 1; CG_P384 = 2; CG_ED25519 = 3; CG_RSA = 4; }
+
+# What a signature is made with. CG_BY_KEY: ECDSA with the curve's own hash, Ed25519, or PKCS#1 v1.5
+# with SHA-256. Sigil's ECDSA signers hash with the curve's own hash only, so nothing else is offered.
+enum CgSig {
+    CG_BY_KEY = 0;
+    CG_ECDSA_SHA256 = 1;
+    CG_ECDSA_SHA384 = 2;
+    CG_EDDSA = 3;
+    CG_RSA_SHA256 = 4;
+    CG_RSA_SHA384 = 5;
+    CG_RSA_SHA512 = 6;
+    CG_PSS_SHA256 = 7;
+    CG_PSS_SHA384 = 8;
+    CG_PSS_SHA512 = 9;
+}
+
+# keyUsage bits for cg_ext_ku, as the first octet holds them; the ninth bit is 256.
+enum CgKeyUsage {
+    CG_KU_SIGN = 128;
+    CG_KU_NONREP = 64;
+    CG_KU_ENCIPHER = 32;
+    CG_KU_DATAENC = 16;
+    CG_KU_AGREE = 8;
+    CG_KU_CERTSIGN = 4;
+    CG_KU_CRLSIGN = 2;
+    CG_KU_ENCONLY = 1;
+    CG_KU_DECONLY = 256;
+}
+
+# An extension's `crit`: the BOOLEAN left out, TRUE, or FALSE written out (which DER forbids).
+enum CgCrit { CG_PLAIN = 0; CG_CRIT = 1; CG_CRIT_FALSE = 2; }
+
+# String tags for cg_rdn and cg_attr.
+enum CgStringTag {
+    CG_UTF8 = 0x0c;
+    CG_NUMERIC = 0x12;
+    CG_PRINTABLE = 0x13;
+    CG_T61 = 0x14;
+    CG_IA5 = 0x16;
+    CG_UNIVERSAL = 0x1c;
+    CG_BMP = 0x1e;
+}
+
+# 2027-01-15 08:00:00 UTC, inside the default validity (2026-01-01 .. 2046-01-01).
+enum CgTime { CG_NOW = 1800000000; }
+
+# ================================================================
+# Stopping
+# ================================================================
+
+# Print "certgen: <what> <detail>" and end the process with status 1. `detail` may be 0.
+fn cg_die(what, detail): i64 {
+    print("certgen: ", 9);
+    print(what, strlen(what));
+    if (detail != 0) {
+        print(" ", 1);
+        print(detail, strlen(detail));
+    }
+    print("\n", 1);
+    sys_exit_group(1);
+    return 0;
+}
+
+fn _cg_alloc(n): i64 {
+    var p = alloc(n);
+    if (p == 0) { cg_die("out of memory", 0); }
+    return p;
+}
+
+# ================================================================
+# The writer: +0 bytes, +8 length, +16 room, +24 _CG_WRITER
+# ================================================================
+enum _CgMagic { _CG_WRITER = 0x5754; }
+
+# An empty writer with room for `room` bytes; it grows by itself, so 0 will do.
+fn cg_new(room): i64 {
+    if (room < 64) { room = 64; }
+    var w = _cg_alloc(32);
+    store64(w, _cg_alloc(room));
+    store64(w + 8, 0);
+    store64(w + 16, room);
+    store64(w + 24, _CG_WRITER);
+    return w;
+}
+
+# A string or 0 where a writer belongs is the easy mistake, so every use looks.
+fn _cg_check(w): i64 {
+    if (w == 0) { cg_die("0 given where a writer belongs", 0); }
+    if (load64(w + 24) != _CG_WRITER) { cg_die("not a writer (cg_name makes a Name, cg_make a certificate)", 0); }
+    return w;
+}
+fn cg_ptr(w): i64 { return load64(_cg_check(w)); }
+fn cg_len(w): i64 { return load64(_cg_check(w) + 8); }
+
+# Room for `n` bytes more; returns where they go.
+fn _cg_room(w, n): i64 {
+    var len = cg_len(w);
+    if (n < 0) { cg_die("negative length", 0); }
+    if (len + n > load64(w + 16)) {
+        var room = 2 * (len + n);
+        var b = _cg_alloc(room);
+        memcpy(b, load64(w), len);
+        store64(w, b);
+        store64(w + 16, room);
+    }
+    return load64(w) + len;
+}
+
+# Append the `n` bytes at `p`.
+fn cg_raw(w, p, n): i64 {
+    memcpy(_cg_room(w, n), p, n);
+    store64(w + 8, load64(w + 8) + n);
+    return 0;
+}
+# Append one byte.
+fn cg_byte(w, b): i64 {
+    store8(_cg_room(w, 1), b & 0xFF);
+    store64(w + 8, load64(w + 8) + 1);
+    return 0;
+}
+# Append the byte `b`, `n` times.
+fn cg_fill(w, b, n): i64 {
+    memset(_cg_room(w, n), b & 0xFF, n);
+    store64(w + 8, load64(w + 8) + n);
+    return 0;
+}
+# Append the bytes of writer `x`.
+fn cg_put(w, x): i64 { return cg_raw(w, cg_ptr(x), cg_len(x)); }
+
+fn _cg_hexn(w, h, n): i64 {
+    var hi = 0 - 1;
+    var i = 0;
+    while (i < n) {
+        var c = load8(h + i);
+        var v = 0 - 1;
+        if (c >= 48 && c <= 57) { v = c - 48; }
+        if (c >= 97 && c <= 102) { v = c - 87; }
+        if (c >= 65 && c <= 70) { v = c - 55; }
+        if (v < 0) {
+            if (c != 32 && c != 10 && c != 13) { cg_die("not hex:", h); }
+        } elif (hi < 0) {
+            hi = v;
+        } else {
+            cg_byte(w, hi * 16 + v);
+            hi = 0 - 1;
+        }
+        i = i + 1;
+    }
+    if (hi >= 0) { cg_die("odd number of hex digits:", h); }
+    return 0;
+}
+# Append hex digits as bytes; spaces and line ends between them are skipped.
+fn cg_hex(w, h): i64 { return _cg_hexn(w, h, strlen(h)); }
+# -> writer holding those bytes.
+fn cg_from_hex(h): i64 {
+    var w = cg_new(0);
+    cg_hex(w, h);
+    return w;
+}
+# -> writer holding a copy of the `n` bytes at `p`.
+fn cg_from(p, n): i64 {
+    var w = cg_new(n);
+    cg_raw(w, p, n);
+    return w;
+}
+# -> writer: a copy of `x` with the lowest bit of byte `at` flipped; a negative `at` counts from the
+# end, so -1 is the last byte (of a certificate: of its signature).
+fn cg_flip(x, at): i64 {
+    var n = cg_len(x);
+    if (at < 0) { at = n + at; }
+    if (at < 0 || at >= n) { cg_die("cg_flip outside the bytes", 0); }
+    var w = cg_from(cg_ptr(x), n);
+    var p = cg_ptr(w) + at;
+    store8(p, load8(p) ^ 1);
+    return w;
+}
+
+# ================================================================
+# DER
+# ================================================================
+
+# Start a TLV. Returns the mark cg_close needs; what is appended in between is its contents.
+fn cg_open(w, tag): i64 {
+    var m = cg_len(w);
+    cg_byte(w, tag);
+    cg_byte(w, 0);
+    return m;
+}
+# End the TLV begun at mark `m`: writes its length in the fewest octets, moving the contents when
+# they need more than the one left for it.
+fn cg_close(w, m): i64 {
+    var n = cg_len(w) - m - 2;
+    if (n < 0) { cg_die("cg_close with a wrong mark", 0); }
+    if (n < 128) {
+        store8(cg_ptr(w) + m + 1, n);
+        return 0;
+    }
+    var x = 1;
+    while ((n >> (8 * x)) != 0) { x = x + 1; }
+    _cg_room(w, x);
+    var c = cg_ptr(w) + m + 2;
+    memmove(c + x, c, n);
+    store8(c - 1, 0x80 | x);
+    var i = 0;
+    while (i < x) {
+        store8(c + i, (n >> (8 * (x - 1 - i))) & 0xFF);
+        i = i + 1;
+    }
+    store64(w + 8, load64(w + 8) + x);
+    return 0;
+}
+# Append a TLV whose contents are the `n` bytes at `p`.
+fn cg_prim(w, tag, p, n): i64 {
+    var m = cg_open(w, tag);
+    cg_raw(w, p, n);
+    return cg_close(w, m);
+}
+# Append a TLV whose contents are writer `x`.
+fn cg_wrap(w, tag, x): i64 { return cg_prim(w, tag, cg_ptr(x), cg_len(x)); }
+# Append a TLV whose contents are the C string `s`.
+fn cg_str(w, tag, s): i64 { return cg_prim(w, tag, s, strlen(s)); }
+# Append an INTEGER from the `n` big-endian bytes of a non-negative number, in its shortest form.
+fn cg_uint(w, p, n): i64 {
+    while (n > 0 && load8(p) == 0) {
+        p = p + 1;
+        n = n - 1;
+    }
+    var m = cg_open(w, 0x02);
+    if (n == 0) { cg_byte(w, 0); }
+    elif (load8(p) > 127) { cg_byte(w, 0); }
+    cg_raw(w, p, n);
+    return cg_close(w, m);
+}
+# Append an INTEGER, 0 or more, in its shortest form.
+fn cg_int(w, v): i64 {
+    if (v < 0) { cg_die("cg_int takes no negative number", 0); }
+    var b[8];
+    var i = 0;
+    while (i < 8) {
+        store8(&b + i, (v >> (56 - 8 * i)) & 0xFF);
+        i = i + 1;
+    }
+    return cg_uint(w, &b, 8);
+}
+# Append a BIT STRING of whole octets.
+fn cg_bits(w, p, n): i64 {
+    var m = cg_open(w, 0x03);
+    cg_byte(w, 0);
+    cg_raw(w, p, n);
+    return cg_close(w, m);
+}
+# Append a UTCTime (13 characters, YYMMDDHHMMSSZ) or GeneralizedTime (15, YYYYMMDDHHMMSSZ).
+fn cg_time(w, s): i64 {
+    var n = strlen(s);
+    var ok = 0;
+    var i = 0;
+    while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) { i = i + 1; }
+    if (i == n - 1) { if (load8(s + i) == 90) { ok = 1; } }
+    if (ok == 1 && n == 13) { return cg_str(w, 0x17, s); }
+    if (ok == 0 || n != 15) { cg_die("not a time (cg_dates_as writes any string):", s); }
+    return cg_str(w, 0x18, s);
+}
+
+# The dotted form of an OID that has a name here, or `s` itself.
+fn _cg_oid_named(s): i64 {
+    # Attribute types (RFC 5280 appendix A.1, RFC 4519).
+    if (streq(s, "CN") == 1) { return "2.5.4.3"; }
+    if (streq(s, "serialNumber") == 1) { return "2.5.4.5"; }
+    if (streq(s, "C") == 1) { return "2.5.4.6"; }
+    if (streq(s, "L") == 1) { return "2.5.4.7"; }
+    if (streq(s, "ST") == 1) { return "2.5.4.8"; }
+    if (streq(s, "O") == 1) { return "2.5.4.10"; }
+    if (streq(s, "OU") == 1) { return "2.5.4.11"; }
+    if (streq(s, "DC") == 1) { return "0.9.2342.19200300.100.1.25"; }
+    if (streq(s, "emailAddress") == 1) { return "1.2.840.113549.1.9.1"; }
+    # Extensions (RFC 5280 §4.2).
+    if (streq(s, "subjectKeyIdentifier") == 1) { return "2.5.29.14"; }
+    if (streq(s, "keyUsage") == 1) { return "2.5.29.15"; }
+    if (streq(s, "subjectAltName") == 1) { return "2.5.29.17"; }
+    if (streq(s, "basicConstraints") == 1) { return "2.5.29.19"; }
+    if (streq(s, "nameConstraints") == 1) { return "2.5.29.30"; }
+    if (streq(s, "cRLDistributionPoints") == 1) { return "2.5.29.31"; }
+    if (streq(s, "certificatePolicies") == 1) { return "2.5.29.32"; }
+    if (streq(s, "authorityKeyIdentifier") == 1) { return "2.5.29.35"; }
+    if (streq(s, "extendedKeyUsage") == 1) { return "2.5.29.37"; }
+    # Extended key usages (RFC 5280 §4.2.1.12).
+    if (streq(s, "anyExtendedKeyUsage") == 1) { return "2.5.29.37.0"; }
+    if (streq(s, "serverAuth") == 1) { return "1.3.6.1.5.5.7.3.1"; }
+    if (streq(s, "clientAuth") == 1) { return "1.3.6.1.5.5.7.3.2"; }
+    if (streq(s, "codeSigning") == 1) { return "1.3.6.1.5.5.7.3.3"; }
+    if (streq(s, "emailProtection") == 1) { return "1.3.6.1.5.5.7.3.4"; }
+    if (streq(s, "timeStamping") == 1) { return "1.3.6.1.5.5.7.3.8"; }
+    if (streq(s, "OCSPSigning") == 1) { return "1.3.6.1.5.5.7.3.9"; }
+    # Content types and signed attributes (RFC 5652, RFC 3161, RFC 5035).
+    if (streq(s, "data") == 1) { return "1.2.840.113549.1.7.1"; }
+    if (streq(s, "signedData") == 1) { return "1.2.840.113549.1.7.2"; }
+    if (streq(s, "TSTInfo") == 1) { return "1.2.840.113549.1.9.16.1.4"; }
+    if (streq(s, "contentType") == 1) { return "1.2.840.113549.1.9.3"; }
+    if (streq(s, "messageDigest") == 1) { return "1.2.840.113549.1.9.4"; }
+    if (streq(s, "signingTime") == 1) { return "1.2.840.113549.1.9.5"; }
+    if (streq(s, "signingCertificate") == 1) { return "1.2.840.113549.1.9.16.2.12"; }
+    if (streq(s, "signingCertificateV2") == 1) { return "1.2.840.113549.1.9.16.2.47"; }
+    return s;
+}
+# One arc of an OID: base 128, the high bit on every octet but the last (X.690 §8.19).
+fn _cg_arc(w, v): i64 {
+    var n = 1;
+    while ((v >> (7 * n)) != 0) { n = n + 1; }
+    while (n > 1) {
+        n = n - 1;
+        cg_byte(w, 0x80 | ((v >> (7 * n)) & 0x7F));
+    }
+    return cg_byte(w, v & 0x7F);
+}
+# Append an OBJECT IDENTIFIER (see OIDS above for the three forms).
+fn cg_oid(w, oid): i64 {
+    var s = _cg_oid_named(oid);
+    var dots = 0;
+    var i = 0;
+    while (load8(s + i) != 0) {
+        if (load8(s + i) == 46) { dots = dots + 1; }
+        i = i + 1;
+    }
+    var m = cg_open(w, 0x06);
+    if (dots == 0) {
+        cg_hex(w, s);
+        return cg_close(w, m);
+    }
+    var first = 0;
+    var arc = 0;
+    var digits = 0;
+    var k = 0;
+    i = 0;
+    while (k <= dots) {
+        var c = load8(s + i);
+        if (c >= 48 && c <= 57) {
+            arc = arc * 10 + c - 48;
+            digits = digits + 1;
+        } else {
+            if ((c != 46 && c != 0) || digits == 0) { cg_die("not an OID:", s); }
+            if (k == 0) { first = arc; }
+            elif (k == 1) { _cg_arc(w, first * 40 + arc); }
+            else { _cg_arc(w, arc); }
+            k = k + 1;
+            arc = 0;
+            digits = 0;
+        }
+        i = i + 1;
+    }
+    return cg_close(w, m);
+}
+
+# Where the contents of the TLV at p[off .. end) begin. Reads what this file wrote and certificates
+# handed to it: one-octet tags, definite lengths.
+fn _cg_body(p, off, end): i64 {
+    if (off + 2 > end) { cg_die("DER cut short", 0); }
+    var l = load8(p + off + 1);
+    if (l < 128) { return off + 2; }
+    if (l == 128 || l > 132) { cg_die("DER length out of range", 0); }
+    return off + 2 + l - 128;
+}
+# Where the TLV at p[off .. end) ends.
+fn _cg_next(p, off, end): i64 {
+    var b = _cg_body(p, off, end);
+    var n = load8(p + off + 1);
+    if (n > 127) {
+        if (b > end) { cg_die("DER cut short", 0); }
+        n = 0;
+        var i = off + 2;
+        while (i < b) {
+            n = n * 256 + load8(p + i);
+            i = i + 1;
+        }
+    }
+    if (b + n > end) { cg_die("DER runs past its end", 0); }
+    return b + n;
+}
+
+# ================================================================
+# Keys: +0 CgKeyAlg, +8 private, +16 public, +24 public length, +32 RSAPrivateKey DER, +40 its length
+# ================================================================
+# private: P-256 / P-384 the scalar, 32 / 48 bytes big-endian; Ed25519 seed || public key; RSA the
+# RSAK struct sigil's signers take. public: the contents of SubjectPublicKeyInfo's BIT STRING, that is
+# 04 || X || Y, the 32 bytes of an Ed25519 key, or the DER of RSAPublicKey.
+
+fn _cg_key_new(alg, privn, pubn): i64 {
+    var k = _cg_alloc(48);
+    store64(k, alg);
+    store64(k + 8, _cg_alloc(privn));
+    store64(k + 16, _cg_alloc(pubn));
+    store64(k + 24, pubn);
+    store64(k + 32, 0);
+    store64(k + 40, 0);
+    return k;
+}
+fn cg_alg(k): i64 {
+    if (k == 0) { cg_die("0 given where a key belongs", 0); }
+    var a = load64(k);
+    if (a < CG_P256 || a > CG_RSA) { cg_die("not a key", 0); }
+    return a;
+}
+fn cg_priv(k): i64 { cg_alg(k); return load64(k + 8); }
+fn cg_pub(k): i64 { cg_alg(k); return load64(k + 16); }
+fn cg_publen(k): i64 { cg_alg(k); return load64(k + 24); }
+
+# The key pair sigil makes from the 64 bytes at `r`: d = (r mod (n - 1)) + 1 from the first 40 / 56
+# (ecdh_p256_keygen, ecdh_p384_keygen), or the Ed25519 seed r[0 .. 32).
+fn _cg_key_from(alg, r): i64 {
+    var k = 0;
+    var rc = 0 - 1;
+    if (alg == CG_P256) {
+        k = _cg_key_new(alg, 32, 65);
+        rc = ecdh_p256_keygen(r, 64, load64(k + 8), load64(k + 16));
+    }
+    if (alg == CG_P384) {
+        k = _cg_key_new(alg, 48, 97);
+        rc = ecdh_p384_keygen(r, 64, load64(k + 8), load64(k + 16));
+    }
+    if (alg == CG_ED25519) {
+        k = _cg_key_new(alg, 64, 32);
+        rc = ed25519_keypair(r, load64(k + 8), load64(k + 16));
+    }
+    if (k == 0) { cg_die("cg_key makes P-256, P-384 and Ed25519 keys; RSA: cg_rsa_key", 0); }
+    if (rc != 0) { cg_die("key generation failed", 0); }
+    return k;
+}
+# The key for a label: SHA-512(label) is its randomness.
+fn cg_key(alg, label): i64 {
+    var h[64];
+    sha512(label, strlen(label), &h);
+    return _cg_key_from(alg, &h);
+}
+# A key with a given private part in hex: a P-256 / P-384 scalar of 64 / 96 digits, or an Ed25519 seed.
+fn cg_key_hex(alg, hex): i64 {
+    var w = cg_from_hex(hex);
+    var n = 32;
+    if (alg == CG_P384) { n = 48; }
+    if (cg_len(w) != n) { cg_die("wrong length for a private key:", hex); }
+    var r[64];
+    memset(&r, 0, 64);
+    memcpy(&r, cg_ptr(w), 32);
+    if (alg != CG_ED25519) {
+        # The generator adds 1 to its input modulo n - 1, so hand it d - 1, right-aligned.
+        var at = 40 - n;
+        if (alg == CG_P384) { at = 56 - n; }
+        memset(&r, 0, 64);
+        memcpy(&r + at, cg_ptr(w), n);
+        var i = at + n - 1;
+        while (i >= 0) {
+            var b = load8(&r + i);
+            store8(&r + i, (b - 1) & 0xFF);
+            if (b != 0) { break; }
+            i = i - 1;
+        }
+    }
+    var k = _cg_key_from(alg, &r);
+    if (memeq(load64(k + 8), cg_ptr(w), n) == 0) { cg_die("private key out of range:", hex); }
+    return k;
+}
+# An RSA key from writer `der`: an RSAPrivateKey (PKCS#1), or a PKCS#8 file holding one.
+fn cg_rsa_der(der): i64 {
+    var k = _cg_key_new(CG_RSA, RSAK_SIZE, 1);
+    memset(load64(k + 8), 0, RSAK_SIZE);                     # the parser leaves unused room alone
+    if (rsa_privkey_from_der(cg_ptr(der), cg_len(der), load64(k + 8)) != 0) { cg_die("not an RSA key", 0); }
+    var p = cg_ptr(der);
+    var end = cg_len(der);
+    var off = _cg_next(p, _cg_body(p, 0, end), end);         # after the version
+    if (load8(p + off) == 0x30) {
+        off = _cg_next(p, off, end);                         # PKCS#8: after the AlgorithmIdentifier
+        der = cg_from(p + _cg_body(p, off, end), _cg_next(p, off, end) - _cg_body(p, off, end));
+    }
+    store64(k + 32, cg_ptr(der));
+    store64(k + 40, cg_len(der));
+    var w = cg_new(600);
+    var m = cg_open(w, 0x30);
+    var n = 0;
+    p = _cg_rsa_part(k, 1, &n);
+    cg_uint(w, p, n);
+    p = _cg_rsa_part(k, 2, &n);
+    cg_uint(w, p, n);
+    cg_close(w, m);
+    store64(k + 16, cg_ptr(w));
+    store64(k + 24, cg_len(w));
+    return k;
+}
+# Element `i` of a key's RSAPrivateKey: 1 n, 2 e, 3 d. Returns its bytes without leading zeros and
+# their number through `len_out`.
+fn _cg_rsa_part(k, i, len_out): i64 {
+    var p = load64(k + 32);
+    var end = load64(k + 40);
+    var off = _cg_body(p, 0, end);
+    while (i > 0) {
+        off = _cg_next(p, off, end);
+        i = i - 1;
+    }
+    if (load8(p + off) != 0x02) { cg_die("not an RSAPrivateKey", 0); }
+    var c = _cg_body(p, off, end);
+    var e = _cg_next(p, off, end);
+    while (c < e && load8(p + c) == 0) { c = c + 1; }
+    store64(len_out, e - c);
+    return p + c;
+}
+# An RSA key from a file of hex digits, by its path from the repository root.
+fn cg_rsa_file(path): i64 {
+    var n = 0;
+    var h = file_read_whole(path, &n);
+    if (h == 0) { cg_die("cannot read", path); }
+    var w = cg_new(n);
+    _cg_hexn(w, h, n);
+    return cg_rsa_der(w);
+}
+# The committed 2,048-bit RSA test keys, 0 or 1.
+fn cg_rsa_key(i): i64 {
+    if (i == 0) { return cg_rsa_file("tests/data/authenticode/ac_key.hex"); }
+    if (i != 1) { cg_die("cg_rsa_key: the committed keys are 0 and 1", 0); }
+    return cg_rsa_file("tests/data/certgen/rsa_b.hex");
+}
+
+# Append the AlgorithmIdentifier that names `k`'s kind of key (in SubjectPublicKeyInfo and PKCS#8).
+fn cg_key_algid(w, k): i64 {
+    var m = cg_open(w, 0x30);
+    var alg = cg_alg(k);
+    if (alg == CG_ED25519) { cg_oid(w, "1.3.101.112"); }             # RFC 8410 §3: no parameters
+    if (alg == CG_RSA) {
+        cg_oid(w, "1.2.840.113549.1.1.1");
+        cg_hex(w, "0500");
+    }
+    if (alg == CG_P256 || alg == CG_P384) {
+        cg_oid(w, "1.2.840.10045.2.1");
+        cg_oid(w, _cg_curve(k));
+    }
+    return cg_close(w, m);
+}
+fn _cg_curve(k): i64 {
+    if (cg_alg(k) == CG_P384) { return "1.3.132.0.34"; }
+    if (cg_alg(k) == CG_P256) { return "1.2.840.10045.3.1.7"; }
+    cg_die("not a key on a curve", 0);
+    return 0;
+}
+# Append `k`'s SubjectPublicKeyInfo.
+fn cg_spki(w, k): i64 {
+    var m = cg_open(w, 0x30);
+    cg_key_algid(w, k);
+    cg_bits(w, cg_pub(k), cg_publen(k));
+    return cg_close(w, m);
+}
+
+# ================================================================
+# Signatures
+# ================================================================
+
+# Bits of the hash `sig` uses.
+fn _cg_hash_bits(sig): i64 {
+    if (sig == CG_ECDSA_SHA256 || sig == CG_RSA_SHA256 || sig == CG_PSS_SHA256) { return 256; }
+    if (sig == CG_ECDSA_SHA384 || sig == CG_RSA_SHA384 || sig == CG_PSS_SHA384) { return 384; }
+    return 512;
+}
+fn _cg_hash(bits, p, n, out): i64 {
+    if (bits == 256) { sha256(p, n, out); }
+    if (bits == 384) { sha384(p, n, out); }
+    if (bits == 512) { sha512(p, n, out); }
+    return bits / 8;
+}
+fn _cg_hash_oid(bits): i64 {
+    if (bits == 256) { return "2.16.840.1.101.3.4.2.1"; }
+    if (bits == 384) { return "2.16.840.1.101.3.4.2.2"; }
+    return "2.16.840.1.101.3.4.2.3";
+}
+# `sig` with CG_BY_KEY resolved; stops when `k` cannot make such a signature.
+fn _cg_sig_for(k, sig): i64 {
+    var alg = cg_alg(k);
+    var own = CG_RSA_SHA256;
+    if (alg == CG_P256) { own = CG_ECDSA_SHA256; }
+    if (alg == CG_P384) { own = CG_ECDSA_SHA384; }
+    if (alg == CG_ED25519) { own = CG_EDDSA; }
+    if (sig == CG_BY_KEY || sig == own) { return own; }
+    if (alg != CG_RSA || sig < CG_RSA_SHA256 || sig > CG_PSS_SHA512) {
+        cg_die("this key cannot sign with that algorithm", 0);
+    }
+    return sig;
+}
+
+# -> writer: SEQUENCE { oid, parameters }, the parameters any DER in hex ("" for none, "0500" NULL).
+fn cg_algid_of(oid, params_hex): i64 {
+    var w = cg_new(0);
+    var m = cg_open(w, 0x30);
+    cg_oid(w, oid);
+    cg_hex(w, params_hex);
+    cg_close(w, m);
+    return w;
+}
+# -> writer: the AlgorithmIdentifier of `sig`, one of CgSig but CG_BY_KEY. ECDSA and Ed25519 have no
+# parameters (RFC 5758 §3.2, RFC 8410 §3), PKCS#1 v1.5 a NULL (RFC 4055 §5), PSS its hash, MGF1 on the
+# same hash and the salt length (RFC 4055 §3.1); `salt` -1 is the hash's length.
+fn cg_algid(sig, salt): i64 {
+    if (sig == CG_ECDSA_SHA256) { return cg_algid_of("1.2.840.10045.4.3.2", ""); }
+    if (sig == CG_ECDSA_SHA384) { return cg_algid_of("1.2.840.10045.4.3.3", ""); }
+    if (sig == CG_EDDSA) { return cg_algid_of("1.3.101.112", ""); }
+    if (sig == CG_RSA_SHA256) { return cg_algid_of("1.2.840.113549.1.1.11", "0500"); }
+    if (sig == CG_RSA_SHA384) { return cg_algid_of("1.2.840.113549.1.1.12", "0500"); }
+    if (sig == CG_RSA_SHA512) { return cg_algid_of("1.2.840.113549.1.1.13", "0500"); }
+    if (sig < CG_PSS_SHA256 || sig > CG_PSS_SHA512) { cg_die("cg_algid: no such algorithm", 0); }
+    var bits = _cg_hash_bits(sig);
+    if (salt < 0) { salt = bits / 8; }
+    var h = cg_algid_of(_cg_hash_oid(bits), "0500");
+    var w = cg_new(128);
+    var m = cg_open(w, 0x30);
+    cg_oid(w, "1.2.840.113549.1.1.10");
+    var ps = cg_open(w, 0x30);
+    cg_wrap(w, 0xA0, h);
+    var a1 = cg_open(w, 0xA1);
+    var mg = cg_open(w, 0x30);
+    cg_oid(w, "1.2.840.113549.1.1.8");
+    cg_put(w, h);
+    cg_close(w, mg);
+    cg_close(w, a1);
+    var a2 = cg_open(w, 0xA2);
+    cg_int(w, salt);
+    cg_close(w, a2);
+    cg_close(w, ps);
+    cg_close(w, m);
+    return w;
+}
+
+# --- The RSA operation, for the paddings sigil has no deterministic signer for: numbers are arrays of
+# 32-bit limbs in 64-bit words, least first, at most 128 of them (4,096 bits). Test keys only: it is
+# not constant-time.
+
+fn _cg_limbs(dst, l, p, n): i64 {
+    var i = 0;
+    while (i < l) {
+        var v = 0;
+        var j = 0;
+        while (j < 4) {
+            var at = n - 1 - 4 * i - j;
+            if (at >= 0) { v = v | (load8(p + at) << (8 * j)); }
+            j = j + 1;
+        }
+        store64(dst + 8 * i, v);
+        i = i + 1;
+    }
+    return 0;
+}
+# a = a - n when a (with `carry` above it) is n or more.
+fn _cg_reduce(a, carry, n, l): i64 {
+    var i = l - 1;
+    while (carry == 0 && i >= 0) {
+        if (load64(a + 8 * i) < load64(n + 8 * i)) { return 0; }
+        if (load64(a + 8 * i) > load64(n + 8 * i)) { break; }
+        i = i - 1;
+    }
+    var borrow = 0;
+    i = 0;
+    while (i < l) {
+        var d = load64(a + 8 * i) - load64(n + 8 * i) - borrow;
+        borrow = (d >> 32) & 1;
+        store64(a + 8 * i, d & 0xFFFFFFFF);
+        i = i + 1;
+    }
+    return 0;
+}
+# r = a * b / 2^(32 l) mod n (Montgomery), for a, b < n; q = -1/n mod 2^32. r may be a or b.
+fn _cg_mont(r, a, b, n, q, l): i64 {
+    var t[1040];
+    memset(&t, 0, 1040);
+    var i = 0;
+    while (i < l) {
+        var ai = load64(a + 8 * i);
+        var c = 0;
+        var x = 0;
+        var j = 0;
+        while (j < l) {
+            x = load64(&t + 8 * j) + ai * load64(b + 8 * j) + c;
+            store64(&t + 8 * j, x & 0xFFFFFFFF);
+            c = x >> 32;
+            j = j + 1;
+        }
+        x = load64(&t + 8 * l) + c;
+        store64(&t + 8 * l, x & 0xFFFFFFFF);
+        var top = x >> 32;
+        var u = (load64(&t) * q) & 0xFFFFFFFF;
+        c = (load64(&t) + u * load64(n)) >> 32;
+        j = 1;
+        while (j < l) {
+            x = load64(&t + 8 * j) + u * load64(n + 8 * j) + c;
+            store64(&t + 8 * j - 8, x & 0xFFFFFFFF);
+            c = x >> 32;
+            j = j + 1;
+        }
+        x = load64(&t + 8 * l) + c;
+        store64(&t + 8 * l - 8, x & 0xFFFFFFFF);
+        store64(&t + 8 * l, top + (x >> 32));
+        i = i + 1;
+    }
+    _cg_reduce(&t, load64(&t + 8 * l), n, l);
+    memcpy(r, &t, 8 * l);
+    return 0;
+}
+# out = base^exp mod n: `base` and `out` big-endian at n's `nn` bytes, `exp` at `en` bytes. n is odd.
+fn _cg_modexp(out, base, exp, en, np, nn): i64 {
+    var n[1024];
+    var b[1024];
+    var a[1024];
+    var one[1024];
+    var l = (nn + 3) / 4;
+    if (l > 128) { cg_die("RSA key over 4,096 bits", 0); }
+    _cg_limbs(&n, l, np, nn);
+    # q = -1/n mod 2^32: Newton's step doubles the correct bits from 3.
+    var n0 = load64(&n);
+    var q = n0;
+    var i = 0;
+    while (i < 4) {
+        q = (q * (2 - n0 * q)) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+    q = (0 - q) & 0xFFFFFFFF;
+    # a = 2^(32 l) mod n and b = 2^(64 l) mod n, by doubling from 1.
+    memset(&a, 0, 1024);
+    store64(&a, 1);
+    i = 0;
+    while (i < 64 * l) {
+        if (i == 32 * l) { memcpy(&one, &a, 1024); }
+        var c = 0;
+        var j = 0;
+        while (j < l) {
+            var x = 2 * load64(&a + 8 * j) + c;
+            store64(&a + 8 * j, x & 0xFFFFFFFF);
+            c = x >> 32;
+            j = j + 1;
+        }
+        _cg_reduce(&a, c, &n, l);
+        i = i + 1;
+    }
+    _cg_limbs(&b, l, base, nn);
+    _cg_mont(&b, &b, &a, &n, q, l);
+    memcpy(&a, &one, 1024);
+    i = 0;
+    while (i < 8 * en) {
+        _cg_mont(&a, &a, &a, &n, q, l);
+        if (((load8(exp + i / 8) >> (7 - i % 8)) & 1) == 1) { _cg_mont(&a, &a, &b, &n, q, l); }
+        i = i + 1;
+    }
+    memset(&one, 0, 1024);
+    store64(&one, 1);
+    _cg_mont(&a, &a, &one, &n, q, l);
+    i = 0;
+    while (i < nn) {
+        store8(out + nn - 1 - i, (load64(&a + 8 * (i / 4)) >> (8 * (i % 4))) & 0xFF);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Append EMSA-PKCS1-v1_5 of the message at `p` for an `nn`-byte modulus (RFC 8017 §9.2).
+fn _cg_pkcs1_encode(w, bits, p, n, nn): i64 {
+    var h[64];
+    var hl = _cg_hash(bits, p, n, &h);
+    var di = cg_new(96);
+    var m = cg_open(di, 0x30);
+    cg_put(di, cg_algid_of(_cg_hash_oid(bits), "0500"));
+    cg_prim(di, 0x04, &h, hl);
+    cg_close(di, m);
+    if (nn < cg_len(di) + 11) { cg_die("RSA key too short for this hash", 0); }
+    cg_byte(w, 0);
+    cg_byte(w, 1);
+    cg_fill(w, 0xFF, nn - cg_len(di) - 3);
+    cg_byte(w, 0);
+    return cg_put(w, di);
+}
+# Append MGF1(seed, n) (RFC 8017 §B.2.1).
+fn _cg_mgf1(w, bits, seed, sn, n): i64 {
+    var h[64];
+    var c = 0;
+    while (n > 0) {
+        var x = cg_from(seed, sn);
+        cg_fill(x, 0, 3);
+        cg_byte(x, c);
+        var hl = _cg_hash(bits, cg_ptr(x), cg_len(x), &h);
+        if (hl > n) { hl = n; }
+        cg_raw(w, &h, hl);
+        n = n - hl;
+        c = c + 1;
+    }
+    return 0;
+}
+# Append EMSA-PSS of the message at `p` for a modulus of `nn` whole octets, salted with `salt` octets
+# (RFC 8017 §9.1.1). The salt is MGF1 of the message's hash: fixed for a message, which a real signer's
+# must not be.
+fn _cg_pss_encode(w, bits, salt, p, n, nn): i64 {
+    var h[64];
+    var hl = _cg_hash(bits, p, n, &h);
+    var dn = nn - hl - 1;
+    if (salt + 1 > dn) { cg_die("PSS salt too long for this key", 0); }
+    var sv = cg_new(0);
+    _cg_mgf1(sv, bits, &h, hl, salt);
+    var mp = cg_new(256);                        # M' = eight zeros || mHash || salt
+    cg_fill(mp, 0, 8);
+    cg_raw(mp, &h, hl);
+    cg_put(mp, sv);
+    _cg_hash(bits, cg_ptr(mp), cg_len(mp), &h);
+    var db = cg_new(nn);                         # DB = zeros || 01 || salt
+    cg_fill(db, 0, dn - salt - 1);
+    cg_byte(db, 1);
+    cg_put(db, sv);
+    var mask = cg_new(nn);
+    _cg_mgf1(mask, bits, &h, hl, dn);
+    var i = 0;
+    while (i < dn) {
+        var v = load8(cg_ptr(db) + i) ^ load8(cg_ptr(mask) + i);
+        if (i == 0) { v = v & 0x7F; }            # emBits = 8 nn - 1
+        cg_byte(w, v);
+        i = i + 1;
+    }
+    cg_raw(w, &h, hl);
+    return cg_byte(w, 0xBC);
+}
+# -> writer: em^d mod n, checked with the public exponent.
+fn _cg_rsa_raw(k, em): i64 {
+    var nn = 0;
+    var np = _cg_rsa_part(k, 1, &nn);
+    var en = 0;
+    var e = _cg_rsa_part(k, 2, &en);
+    var dn = 0;
+    var d = _cg_rsa_part(k, 3, &dn);
+    if (cg_len(em) != nn) { cg_die("RSA block of the wrong length", 0); }
+    var s = cg_new(nn);
+    cg_fill(s, 0, nn);
+    _cg_modexp(cg_ptr(s), cg_ptr(em), d, dn, np, nn);
+    var back = cg_new(nn);
+    cg_fill(back, 0, nn);
+    _cg_modexp(cg_ptr(back), cg_ptr(s), e, en, np, nn);
+    if (memeq(cg_ptr(back), cg_ptr(em), nn) == 0) { cg_die("the RSA operation came out wrong", 0); }
+    return s;
+}
+
+# -> writer: the signature of `k` over the `n` bytes at `p`: an Ecdsa-Sig-Value, 64 bytes for Ed25519,
+# or n's length for RSA. `salt` is the PSS salt's length, -1 for the hash's; other algorithms ignore it.
+fn cg_sign(k, sig, salt, p, n): i64 {
+    sig = _cg_sig_for(k, sig);
+    var bits = _cg_hash_bits(sig);
+    var s[512];
+    var l = 0 - 1;
+    if (sig == CG_ECDSA_SHA256) { l = ecdsa_p256_sign_der(cg_priv(k), p, n, &s, 512); }
+    if (sig == CG_ECDSA_SHA384) { l = ecdsa_p384_sign_der(cg_priv(k), p, n, &s, 512); }
+    if (sig == CG_EDDSA) { if (ed25519_sign(cg_priv(k), p, n, &s) == 0) { l = 64; } }
+    if (sig == CG_RSA_SHA256) { l = rsa_pkcs1v15_sign_sha256(cg_priv(k), p, n, &s); }
+    if (sig == CG_RSA_SHA384) { l = rsa_pkcs1v15_sign_sha384(cg_priv(k), p, n, &s); }
+    if (sig == CG_RSA_SHA512 || sig >= CG_PSS_SHA256) {
+        # sigil's PSS signers draw a random salt, and it has no public SHA-512 signer.
+        var nn = 0;
+        var np = _cg_rsa_part(k, 1, &nn);
+        if (load8(np) < 128) { cg_die("RSA modulus is not a whole number of octets", 0); }
+        var em = cg_new(nn);
+        if (salt < 0) { salt = bits / 8; }
+        if (sig == CG_RSA_SHA512) { _cg_pkcs1_encode(em, bits, p, n, nn); }
+        else { _cg_pss_encode(em, bits, salt, p, n, nn); }
+        return _cg_rsa_raw(k, em);
+    }
+    if (l <= 0) { cg_die("signing failed", 0); }
+    return cg_from(&s, l);
+}
+# -> writer: r || s, 64 / 96 bytes big-endian, by a P-256 / P-384 key with its curve's own hash.
+fn cg_sign_rs(k, p, n): i64 {
+    var s[96];
+    var rc = 0 - 1;
+    var l = 64;
+    if (cg_alg(k) == CG_P256) { rc = ecdsa_p256_sign(cg_priv(k), p, n, &s); }
+    if (cg_alg(k) == CG_P384) {
+        rc = ecdsa_p384_sign(cg_priv(k), p, n, &s);
+        l = 96;
+    }
+    if (rc != 0) { cg_die("signing failed", 0); }
+    return cg_from(&s, l);
+}
+
+# ================================================================
+# Names. A Name is a writer holding its RDNs, without the SEQUENCE around them.
+# ================================================================
+
+# -> a Name with no RDN: as it is, the empty Name.
+fn cg_name_new(): i64 { return cg_new(128); }
+# Append an AttributeTypeAndValue: for an RDN of several, between cg_open(n, 0x31) and cg_close(n, mark).
+# They stay in the order given; DER wants them sorted by their bytes, so a shorter one first. For a
+# BMPString or UniversalString `s` is widened to two or four octets per character (ASCII only).
+fn cg_attr(n, oid, tag, s): i64 {
+    var v = cg_new(0);
+    var i = 0;
+    while (load8(s + i) != 0) {
+        if (tag == CG_BMP) { cg_byte(v, 0); }
+        if (tag == CG_UNIVERSAL) { cg_fill(v, 0, 3); }
+        cg_byte(v, load8(s + i));
+        i = i + 1;
+    }
+    var m = cg_open(n, 0x30);
+    cg_oid(n, oid);
+    cg_wrap(n, tag, v);
+    return cg_close(n, m);
+}
+# Append an RDN of one attribute: cg_rdn(n, "O", CG_PRINTABLE, "Example").
+fn cg_rdn(n, oid, tag, s): i64 {
+    var m = cg_open(n, 0x31);
+    cg_attr(n, oid, tag, s);
+    return cg_close(n, m);
+}
+# Append an RDN of one attribute whose value's octets are given in hex.
+fn cg_rdn_hex(n, oid, tag, hex): i64 {
+    var m = cg_open(n, 0x31);
+    var a = cg_open(n, 0x30);
+    cg_oid(n, oid);
+    cg_wrap(n, tag, cg_from_hex(hex));
+    cg_close(n, a);
+    return cg_close(n, m);
+}
+# -> a Name of one commonName, a UTF8String.
+fn cg_name(cn): i64 {
+    var n = cg_name_new();
+    cg_rdn(n, "CN", CG_UTF8, cn);
+    return n;
+}
+# Append Name `n` with its SEQUENCE.
+fn cg_put_name(w, n): i64 { return cg_wrap(w, 0x30, n); }
+
+# ================================================================
+# GeneralNames. A list is a writer holding GeneralName after GeneralName, for cg_ext_san and cg_ext_nc.
+# ================================================================
+
+fn cg_dns(g, s): i64 { return cg_str(g, 0x82, s); }
+fn cg_email(g, s): i64 { return cg_str(g, 0x81, s); }
+fn cg_uri(g, s): i64 { return cg_str(g, 0x86, s); }
+# An address in hex: 4 or 16 bytes, in name constraints followed by the mask ("0a000000ff000000").
+fn cg_ip(g, hex): i64 { return cg_wrap(g, 0x87, cg_from_hex(hex)); }
+fn cg_dir(g, name): i64 {
+    var m = cg_open(g, 0xA4);
+    cg_put_name(g, name);
+    return cg_close(g, m);
+}
+# registeredID.
+fn cg_rid(g, oid): i64 {
+    var x = cg_new(0);
+    cg_oid(x, oid);
+    store8(cg_ptr(x), 0x88);
+    return cg_put(g, x);
+}
+# otherName: `value` is a writer holding the value's DER.
+fn cg_other(g, oid, value): i64 {
+    var m = cg_open(g, 0xA0);
+    cg_oid(g, oid);
+    cg_wrap(g, 0xA0, value);
+    return cg_close(g, m);
+}
+# `count` dNSNames of exactly `len` characters: "h", a decimal number from `first` filled up with
+# zeros, `suffix`. A subtree of a name constraint is 4 bytes longer than its name.
+fn cg_dns_many(g, first, count, len, suffix): i64 {
+    var sl = strlen(suffix);
+    var digits = len - sl - 1;
+    if (digits < 1 || digits > 62 || len > 127) { cg_die("cg_dns_many: length does not fit", suffix); }
+    var i = first;
+    while (i < first + count) {
+        cg_byte(g, 0x82);
+        cg_byte(g, len);
+        cg_byte(g, 104);
+        cg_fill(g, 48, digits);
+        var v = i;
+        var p = cg_ptr(g) + cg_len(g) - 1;
+        var d = 0;
+        while (v > 0) {
+            if (d == digits) { cg_die("cg_dns_many: too few digits before", suffix); }
+            store8(p - d, 48 + v % 10);
+            v = v / 10;
+            d = d + 1;
+        }
+        cg_raw(g, suffix, sl);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Extensions, appended to a list (a writer). `crit` is one of CgCrit.
+# ================================================================
+
+# Any extension: `value` is a writer holding what goes in the OCTET STRING.
+fn cg_ext(w, oid, crit, value): i64 {
+    if (crit < CG_PLAIN || crit > CG_CRIT_FALSE) { cg_die("not a CgCrit value for extension", oid); }
+    var m = cg_open(w, 0x30);
+    cg_oid(w, oid);
+    if (crit == CG_CRIT) { cg_hex(w, "0101ff"); }
+    if (crit == CG_CRIT_FALSE) { cg_hex(w, "010100"); }
+    cg_wrap(w, 0x04, value);
+    return cg_close(w, m);
+}
+fn cg_ext_hex(w, oid, crit, value_hex): i64 { return cg_ext(w, oid, crit, cg_from_hex(value_hex)); }
+# basicConstraints. ca: 0 left out (FALSE), 1 TRUE, 2 FALSE written out. pathlen -1: left out.
+fn cg_ext_bc(w, crit, ca, pathlen): i64 {
+    if (ca < 0 || ca > 2) { cg_die("cg_ext_bc: ca is 0, 1 or 2", 0); }
+    var v = cg_new(0);
+    var s = cg_open(v, 0x30);
+    if (ca == 1) { cg_hex(v, "0101ff"); }
+    if (ca == 2) { cg_hex(v, "010100"); }
+    if (pathlen >= 0) { cg_int(v, pathlen); }
+    cg_close(v, s);
+    return cg_ext(w, "basicConstraints", crit, v);
+}
+# keyUsage from CgKeyUsage bits, trailing zero bits dropped as DER wants them; 0 is an empty one.
+fn cg_ext_ku(w, crit, bits): i64 {
+    if (bits < 0 || bits > 511) { cg_die("cg_ext_ku: bits outside CgKeyUsage", 0); }
+    var v = cg_new(0);
+    var b = cg_open(v, 0x03);
+    if (bits == 0) { cg_byte(v, 0); }
+    elif ((bits & CG_KU_DECONLY) != 0) {
+        cg_byte(v, 7);
+        cg_byte(v, bits);
+        cg_byte(v, 0x80);
+    } else {
+        var unused = 0;
+        while (((bits >> unused) & 1) == 0) { unused = unused + 1; }
+        cg_byte(v, unused);
+        cg_byte(v, bits);
+    }
+    cg_close(v, b);
+    return cg_ext(w, "keyUsage", crit, v);
+}
+# extendedKeyUsage: OIDs with one space between them, "serverAuth 1.3.6.1.4.1.311.10.3.6"; "" for none.
+fn cg_ext_eku(w, crit, oids): i64 {
+    var v = cg_new(0);
+    var s = cg_open(v, 0x30);
+    var one[128];
+    var n = 0;
+    var i = 0;
+    while (1 == 1) {
+        var c = load8(oids + i);
+        if (c != 32 && c != 0) {
+            if (n > 126) { cg_die("OID too long in", oids); }
+            store8(&one + n, c);
+            n = n + 1;
+        } elif (n > 0) {
+            store8(&one + n, 0);
+            cg_oid(v, &one);
+            n = 0;
+        }
+        if (c == 0) { break; }
+        i = i + 1;
+    }
+    cg_close(v, s);
+    return cg_ext(w, "extendedKeyUsage", crit, v);
+}
+# subjectAltName from a list of GeneralNames.
+fn cg_ext_san(w, crit, names): i64 {
+    var v = cg_new(cg_len(names) + 8);
+    cg_wrap(v, 0x30, names);
+    return cg_ext(w, "subjectAltName", crit, v);
+}
+# subjectAltName of one dNSName, not critical.
+fn cg_ext_dns(w, s): i64 {
+    var g = cg_new(0);
+    cg_dns(g, s);
+    return cg_ext_san(w, CG_PLAIN, g);
+}
+# nameConstraints: every GeneralName of `permitted` and of `excluded` becomes a subtree. 0 leaves a
+# list out; an empty writer gives an empty one, which RFC 5280 forbids.
+fn cg_ext_nc(w, crit, permitted, excluded): i64 {
+    var v = cg_new(0);
+    var s = cg_open(v, 0x30);
+    if (permitted != 0) { _cg_subtrees(v, 0xA0, permitted); }
+    if (excluded != 0) { _cg_subtrees(v, 0xA1, excluded); }
+    cg_close(v, s);
+    return cg_ext(w, "nameConstraints", crit, v);
+}
+fn _cg_subtrees(w, tag, names): i64 {
+    var p = cg_ptr(names);
+    var end = cg_len(names);
+    var m = cg_open(w, tag);
+    var off = 0;
+    while (off < end) {
+        var next = _cg_next(p, off, end);
+        cg_prim(w, 0x30, p + off, next - off);
+        off = next;
+    }
+    return cg_close(w, m);
+}
+# A key's identifier: the first 20 bytes of SHA-256 over its public key (RFC 7093 §2, method 1).
+fn cg_kid(k, out20): i64 {
+    var h[32];
+    sha256(cg_pub(k), cg_publen(k), &h);
+    memcpy(out20, &h, 20);
+    return 0;
+}
+fn cg_ext_ski(w, k): i64 {
+    var id[20];
+    cg_kid(k, &id);
+    var v = cg_new(0);
+    cg_prim(v, 0x04, &id, 20);
+    return cg_ext(w, "subjectKeyIdentifier", CG_PLAIN, v);
+}
+# authorityKeyIdentifier naming key `k` (keyIdentifier only).
+fn cg_ext_aki(w, k): i64 {
+    var id[20];
+    cg_kid(k, &id);
+    var v = cg_new(0);
+    var s = cg_open(v, 0x30);
+    cg_prim(v, 0x80, &id, 20);
+    cg_close(v, s);
+    return cg_ext(w, "authorityKeyIdentifier", CG_PLAIN, v);
+}
+# -> a CA's list for key `sk` under issuer key `ik`: basicConstraints CA:TRUE and keyUsage keyCertSign
+# and cRLSign, both critical, then the two key identifiers (OpenSSL's -x509_strict wants them).
+fn cg_exts_ca(pathlen, sk, ik): i64 {
+    var w = cg_new(256);
+    cg_ext_bc(w, CG_CRIT, 1, pathlen);
+    cg_ext_ku(w, CG_CRIT, CG_KU_CERTSIGN | CG_KU_CRLSIGN);
+    cg_ext_ski(w, sk);
+    cg_ext_aki(w, ik);
+    return w;
+}
+# -> an end certificate's list: basicConstraints with nothing in it and keyUsage digitalSignature, both
+# critical, then the two key identifiers. Append what the test is about.
+fn cg_exts_leaf(sk, ik): i64 {
+    var w = cg_new(256);
+    cg_ext_bc(w, CG_CRIT, 0, 0 - 1);
+    cg_ext_ku(w, CG_CRIT, CG_KU_SIGN);
+    cg_ext_ski(w, sk);
+    cg_ext_aki(w, ik);
+    return w;
+}
+
+# ================================================================
+# Certificates. A request says what goes in; cg_make reads it (and the writers it names) and signs.
+# ================================================================
+enum _CgReq {
+    _CR_SERIAL = 0;                              # a writer: the INTEGER
+    _CR_ISSUER = 8;
+    _CR_IKEY = 16;
+    _CR_SUBJECT = 24;
+    _CR_SKEY = 32;
+    _CR_EXTS = 40;
+    _CR_SIG = 48;
+    _CR_SALT = 56;
+    _CR_INNER = 64;
+    _CR_OUTER = 72;
+    _CR_SPKI = 80;
+    _CR_EXTRAW = 88;
+    _CR_DATES = 96;                              # a writer: the two times
+    _CR_VERSION = 104;
+    _CR_SIGNATURE = 112;
+    _CR_PATCHES = 120;                           # +0 next, +8 offset (-1: find), +16 find, +24 put
+    _CR_SIZE = 128;
+}
+
+# A request: version 3, valid 2026-01-01 .. 2046-01-01, signed by issuer key `ik` as CG_BY_KEY says.
+# `issuer` and `subject` are Names, `sk` the subject's key, `exts` a list of extensions or 0 for none.
+fn cg_req(serial, issuer, ik, subject, sk, exts): i64 {
+    var c = _cg_alloc(_CR_SIZE);
+    memset(c, 0, _CR_SIZE);
+    var s = cg_new(0);
+    cg_int(s, serial);
+    store64(c + _CR_SERIAL, s);
+    store64(c + _CR_ISSUER, _cg_check(issuer));
+    store64(c + _CR_IKEY, ik);
+    store64(c + _CR_SUBJECT, _cg_check(subject));
+    store64(c + _CR_SKEY, sk);
+    store64(c + _CR_EXTS, exts);
+    store64(c + _CR_SALT, 0 - 1);
+    store64(c + _CR_VERSION, 2);
+    return cg_dates(c, "260101000000Z", "460101000000Z");
+}
+# The setters below return the request.
+fn _cg_set(c, at, v): i64 { store64(c + at, v); return c; }
+# notBefore and notAfter, each as cg_time takes it.
+fn cg_dates(c, before, after): i64 {
+    var d = cg_new(0);
+    cg_time(d, before);
+    cg_time(d, after);
+    return _cg_set(c, _CR_DATES, d);
+}
+# The same with any tag and any string.
+fn cg_dates_as(c, tag1, before, tag2, after): i64 {
+    var d = cg_new(0);
+    cg_str(d, tag1, before);
+    cg_str(d, tag2, after);
+    return _cg_set(c, _CR_DATES, d);
+}
+# The serialNumber's content octets in hex.
+fn cg_serial(c, hex): i64 {
+    var s = cg_new(0);
+    cg_wrap(s, 0x02, cg_from_hex(hex));
+    return _cg_set(c, _CR_SERIAL, s);
+}
+# The version field's number (2 is v3); -1 leaves the field out (v1).
+fn cg_version(c, v): i64 { return _cg_set(c, _CR_VERSION, v); }
+# How it is signed, one of CgSig; both AlgorithmIdentifiers follow.
+fn cg_sig(c, sig): i64 { return _cg_set(c, _CR_SIG, sig); }
+# The PSS salt's length, in the signature and in the parameters; -1 for the hash's.
+fn cg_salt(c, n): i64 { return _cg_set(c, _CR_SALT, n); }
+# Replace the signed AlgorithmIdentifier, the one outside, or both, by a writer's bytes (cg_algid,
+# cg_algid_of, or anything). How the certificate is signed stays cg_sig's.
+fn cg_inner_alg(c, w): i64 { return _cg_set(c, _CR_INNER, _cg_check(w)); }
+fn cg_outer_alg(c, w): i64 { return _cg_set(c, _CR_OUTER, _cg_check(w)); }
+fn cg_both_algs(c, w): i64 { cg_inner_alg(c, w); return cg_outer_alg(c, w); }
+# Replace the whole SubjectPublicKeyInfo.
+fn cg_set_spki(c, w): i64 { return _cg_set(c, _CR_SPKI, _cg_check(w)); }
+# Replace the bytes inside [3], the SEQUENCE around the extensions included.
+fn cg_raw_exts(c, w): i64 { return _cg_set(c, _CR_EXTRAW, _cg_check(w)); }
+# Replace the signature: the BIT STRING's octets after the unused-bits one.
+fn cg_signature(c, w): i64 { return _cg_set(c, _CR_SIGNATURE, _cg_check(w)); }
+fn _cg_add_patch(c, off, find, put): i64 {
+    var n = _cg_alloc(32);
+    store64(n, 0);
+    store64(n + 8, off);
+    store64(n + 16, find);
+    store64(n + 24, put);
+    var at = c + _CR_PATCHES;
+    while (load64(at) != 0) { at = load64(at); }
+    store64(at, n);
+    return c;
+}
+# Before signing, overwrite the TBSCertificate's bytes from offset `off` (0 is its SEQUENCE tag).
+fn cg_patch(c, off, hex): i64 {
+    if (off < 0) { cg_die("cg_patch: negative offset", 0); }
+    return _cg_add_patch(c, off, 0, cg_from_hex(hex));
+}
+# Before signing, overwrite the one place in the TBSCertificate that holds the bytes `find` with as
+# many others. Patches are applied in the order they were asked for.
+fn cg_replace(c, find_hex, put_hex): i64 {
+    var f = cg_from_hex(find_hex);
+    var p = cg_from_hex(put_hex);
+    if (cg_len(f) != cg_len(p) || cg_len(f) == 0) { cg_die("cg_replace: lengths differ at", find_hex); }
+    return _cg_add_patch(c, 0 - 1, f, p);
+}
+fn _cg_apply_patches(c, t): i64 {
+    var n = load64(c + _CR_PATCHES);
+    while (n != 0) {
+        var off = load64(n + 8);
+        var put = load64(n + 24);
+        var l = cg_len(put);
+        if (off < 0) {
+            var i = 0;
+            while (i + l <= cg_len(t)) {
+                if (memeq(cg_ptr(t) + i, cg_ptr(load64(n + 16)), l) == 1) {
+                    if (off >= 0) { cg_die("cg_replace: those bytes are there more than once", 0); }
+                    off = i;
+                }
+                i = i + 1;
+            }
+            if (off < 0) { cg_die("cg_replace: those bytes are not there", 0); }
+        }
+        if (off + l > cg_len(t)) { cg_die("cg_patch past the TBSCertificate's end", 0); }
+        memcpy(cg_ptr(t) + off, cg_ptr(put), l);
+        n = load64(n);
+    }
+    return 0;
+}
+
+# -> writer: the request's TBSCertificate, patched, not signed.
+fn cg_tbs(c): i64 {
+    var ik = load64(c + _CR_IKEY);
+    var exts = load64(c + _CR_EXTS);
+    var raw = load64(c + _CR_EXTRAW);
+    var t = cg_new(2048);
+    var m = cg_open(t, 0x30);
+    if (load64(c + _CR_VERSION) >= 0) {
+        var v = cg_open(t, 0xA0);
+        cg_int(t, load64(c + _CR_VERSION));
+        cg_close(t, v);
+    }
+    cg_put(t, load64(c + _CR_SERIAL));
+    if (load64(c + _CR_INNER) != 0) { cg_put(t, load64(c + _CR_INNER)); }
+    else { cg_put(t, cg_algid(_cg_sig_for(ik, load64(c + _CR_SIG)), load64(c + _CR_SALT))); }
+    cg_put_name(t, load64(c + _CR_ISSUER));
+    cg_wrap(t, 0x30, load64(c + _CR_DATES));
+    cg_put_name(t, load64(c + _CR_SUBJECT));
+    if (load64(c + _CR_SPKI) != 0) { cg_put(t, load64(c + _CR_SPKI)); }
+    else { cg_spki(t, load64(c + _CR_SKEY)); }
+    if (raw != 0) { cg_wrap(t, 0xA3, raw); }
+    elif (exts != 0) {
+        var x = cg_open(t, 0xA3);
+        cg_wrap(t, 0x30, exts);
+        cg_close(t, x);
+    }
+    cg_close(t, m);
+    _cg_apply_patches(c, t);
+    return t;
+}
+# -> writer: SEQUENCE { tbs, algid, BIT STRING signature }, the shape of a Certificate, a CRL and a
+# certification request.
+fn cg_signed(tbs, algid, signature): i64 {
+    var w = cg_new(cg_len(tbs) + 1024);
+    var m = cg_open(w, 0x30);
+    cg_put(w, tbs);
+    cg_put(w, algid);
+    cg_bits(w, cg_ptr(signature), cg_len(signature));
+    cg_close(w, m);
+    return w;
+}
+# -> writer: any to-be-signed DER (one of your own, or cg_tbs's with more done to it), signed by `k`.
+fn cg_seal(tbs, k, sig): i64 {
+    sig = _cg_sig_for(k, sig);
+    return cg_signed(tbs, cg_algid(sig, 0 - 1), cg_sign(k, sig, 0 - 1, cg_ptr(tbs), cg_len(tbs)));
+}
+# -> writer: the certificate a request describes.
+fn cg_make(c): i64 {
+    var ik = load64(c + _CR_IKEY);
+    var salt = load64(c + _CR_SALT);
+    var sig = _cg_sig_for(ik, load64(c + _CR_SIG));
+    var t = cg_tbs(c);
+    var outer = load64(c + _CR_OUTER);
+    if (outer == 0) { outer = cg_algid(sig, salt); }
+    var s = load64(c + _CR_SIGNATURE);
+    if (s == 0) { s = cg_sign(ik, sig, salt, cg_ptr(t), cg_len(t)); }
+    return cg_signed(t, outer, s);
+}
+# -> writer: the certificate of a request nothing needs changing in.
+fn cg_cert(serial, issuer, ik, subject, sk, exts): i64 {
+    return cg_make(cg_req(serial, issuer, ik, subject, sk, exts));
+}
+
+# ================================================================
+# CMS SignedData (RFC 5652), one signer
+# ================================================================
+enum _CgCms {
+    _CM_CONTENT = 0;                             # a writer
+    _CM_TYPE = 8;
+    _CM_DETACHED = 16;
+    _CM_CERT = 24;
+    _CM_KEY = 32;
+    _CM_SIG = 40;
+    _CM_BYKID = 48;
+    _CM_CERTS = 56;                              # a writer of certificate after certificate, or 0
+    _CM_NATTR = 64;                              # signed attributes added; -1: none at all
+    _CM_RAWATTRS = 72;
+    _CM_ATTRS = 80;                              # 32 writers
+    _CM_SIZE = 336;
+}
+
+# A message: `content` attached, content type id-data, signed by `k` whose certificate is the writer
+# `cert`, named by issuer and serial number, with the signed attributes contentType and messageDigest,
+# and `cert` alone in its certificates. ECDSA with the curve's own hash, Ed25519 with SHA-512 (RFC 8419).
+fn cg_cms(content, n, cert, k): i64 {
+    var m = _cg_alloc(_CM_SIZE);
+    memset(m, 0, _CM_SIZE);
+    store64(m + _CM_CONTENT, cg_from(content, n));
+    store64(m + _CM_TYPE, "data");
+    store64(m + _CM_CERT, _cg_check(cert));
+    store64(m + _CM_KEY, k);
+    store64(m + _CM_CERTS, cg_from(cg_ptr(cert), cg_len(cert)));
+    return m;
+}
+# The setters below return the message.
+fn cg_cms_type(m, oid): i64 { return _cg_set(m, _CM_TYPE, oid); }
+fn cg_cms_detach(m): i64 { return _cg_set(m, _CM_DETACHED, 1); }
+fn cg_cms_sig(m, sig): i64 { return _cg_set(m, _CM_SIG, sig); }
+# Name the signer by its key's identifier, as cg_ext_ski writes it.
+fn cg_cms_by_kid(m): i64 { return _cg_set(m, _CM_BYKID, 1); }
+# Add a certificate, or replace the whole list by a writer of them in the order given (0: no field).
+fn cg_cms_add(m, cert): i64 {
+    if (load64(m + _CM_CERTS) == 0) { store64(m + _CM_CERTS, cg_new(0)); }
+    cg_put(load64(m + _CM_CERTS), cert);
+    return m;
+}
+fn cg_cms_certs(m, list): i64 {
+    if (list != 0) { list = cg_from(cg_ptr(list), cg_len(list)); }
+    return _cg_set(m, _CM_CERTS, list);
+}
+# Add a signed attribute: `values` is a writer holding what goes in its SET.
+fn cg_cms_attr(m, oid, values): i64 {
+    var n = load64(m + _CM_NATTR);
+    if (n < 0 || n > 29) { cg_die("cg_cms_attr: no attributes, or too many", 0); }
+    store64(m + _CM_ATTRS + 8 * n, cg_cms_attribute(oid, values));
+    return _cg_set(m, _CM_NATTR, n + 1);
+}
+# No signed attributes: the signature is over the content.
+fn cg_cms_no_attrs(m): i64 { return _cg_set(m, _CM_NATTR, 0 - 1); }
+# Replace all the signed attributes by a writer's bytes, signed as they stand (nothing is sorted).
+fn cg_cms_raw_attrs(m, w): i64 { return _cg_set(m, _CM_RAWATTRS, _cg_check(w)); }
+# Add SigningCertificate (`v` 1) or SigningCertificateV2 (`v` 2, hash algorithm left out: SHA-256),
+# RFC 5035, for one certificate: `hash` is a writer of its hash, and the issuer and serial number are
+# those of the certificate in writer `cert`, or left out when that is 0.
+fn cg_cms_ess(m, v, hash, cert): i64 {
+    var w = cg_new(0);
+    var a = cg_open(w, 0x30);
+    var b = cg_open(w, 0x30);
+    var c = cg_open(w, 0x30);
+    cg_wrap(w, 0x04, hash);
+    if (cert != 0) { _cg_issuer_serial(w, cert, 1); }
+    cg_close(w, c);
+    cg_close(w, b);
+    cg_close(w, a);
+    if (v == 1) { return cg_cms_attr(m, "signingCertificate", w); }
+    return cg_cms_attr(m, "signingCertificateV2", w);
+}
+# -> writer: SEQUENCE { oid, SET { values } }.
+fn cg_cms_attribute(oid, values): i64 {
+    var w = cg_new(0);
+    var a = cg_open(w, 0x30);
+    cg_oid(w, oid);
+    cg_wrap(w, 0x31, values);
+    cg_close(w, a);
+    return w;
+}
+# 1 when `a` sorts before `b` in a DER SET OF (X.690 §11.6).
+fn _cg_before(a, b): i64 {
+    var n = cg_len(a);
+    if (cg_len(b) < n) { n = cg_len(b); }
+    var i = 0;
+    while (i < n) {
+        var x = load8(cg_ptr(a) + i);
+        var y = load8(cg_ptr(b) + i);
+        if (x != y) { return x < y; }
+        i = i + 1;
+    }
+    return cg_len(a) < cg_len(b);
+}
+# -> writer: what signedAttrs holds, in DER order.
+fn _cg_cms_attrs(m, bits): i64 {
+    if (load64(m + _CM_RAWATTRS) != 0) { return load64(m + _CM_RAWATTRS); }
+    var h[64];
+    var ct = cg_new(0);
+    cg_oid(ct, load64(m + _CM_TYPE));
+    var md = cg_new(0);
+    var content = load64(m + _CM_CONTENT);
+    var hl = _cg_hash(bits, cg_ptr(content), cg_len(content), &h);
+    cg_prim(md, 0x04, &h, hl);
+    var a: i64[32];
+    var n = load64(m + _CM_NATTR);
+    var i = 0;
+    while (i < n) {
+        a[i] = load64(m + _CM_ATTRS + 8 * i);
+        i = i + 1;
+    }
+    a[n] = cg_cms_attribute("contentType", ct);
+    a[n + 1] = cg_cms_attribute("messageDigest", md);
+    n = n + 2;
+    var w = cg_new(256);
+    while (n > 0) {
+        var first = 0;
+        i = 1;
+        while (i < n) {
+            if (_cg_before(a[i], a[first]) == 1) { first = i; }
+            i = i + 1;
+        }
+        cg_put(w, a[first]);
+        n = n - 1;
+        a[first] = a[n];
+    }
+    return w;
+}
+# Append SEQUENCE { issuer, serialNumber } as they stand in the certificate; with `general` 1 the
+# issuer is a GeneralNames of one directoryName (IssuerSerial, RFC 5035 §5).
+fn _cg_issuer_serial(w, cert, general): i64 {
+    var p = cg_ptr(cert);
+    var end = cg_len(cert);
+    var off = _cg_body(p, _cg_body(p, 0, end), end);         # inside the TBSCertificate
+    if (load8(p + off) == 0xA0) { off = _cg_next(p, off, end); }
+    var alg = _cg_next(p, off, end);
+    var iss = _cg_next(p, alg, end);
+    var l = _cg_next(p, iss, end) - iss;
+    var m = cg_open(w, 0x30);
+    if (general == 1) {
+        var g = cg_open(w, 0x30);
+        cg_prim(w, 0xA4, p + iss, l);
+        cg_close(w, g);
+    } else {
+        cg_raw(w, p + iss, l);
+    }
+    cg_raw(w, p + off, alg - off);
+    return cg_close(w, m);
+}
+# -> writer: the ContentInfo a message describes.
+fn cg_cms_make(m): i64 {
+    var k = load64(m + _CM_KEY);
+    var sig = _cg_sig_for(k, load64(m + _CM_SIG));
+    var bits = _cg_hash_bits(sig);
+    var content = load64(m + _CM_CONTENT);
+    var by_kid = load64(m + _CM_BYKID);
+    var dig = cg_algid_of(_cg_hash_oid(bits), "");           # RFC 5754 §2: no parameters
+
+    # SignerInfo; its version follows from how the signer is named (RFC 5652 §5.3).
+    var si = cg_new(1024);
+    var s = cg_open(si, 0x30);
+    if (by_kid == 1) {
+        var id[20];
+        cg_kid(k, &id);
+        cg_int(si, 3);
+        cg_prim(si, 0x80, &id, 20);
+    } else {
+        cg_int(si, 1);
+        _cg_issuer_serial(si, load64(m + _CM_CERT), 0);
+    }
+    cg_put(si, dig);
+    var what = content;
+    if (load64(m + _CM_NATTR) >= 0) {
+        # Signed as a SET OF, sent as [0] IMPLICIT (RFC 5652 §5.4).
+        var at = _cg_cms_attrs(m, bits);
+        what = cg_new(cg_len(at) + 8);
+        cg_wrap(what, 0x31, at);
+        cg_wrap(si, 0xA0, at);
+    }
+    cg_put(si, cg_algid(sig, 0 - 1));
+    cg_wrap(si, 0x04, cg_sign(k, sig, 0 - 1, cg_ptr(what), cg_len(what)));
+    cg_close(si, s);
+
+    # The content type's OID, and SignedData's version from it (RFC 5652 §5.1).
+    var ct = cg_new(0);
+    cg_oid(ct, load64(m + _CM_TYPE));
+    var id_data = cg_new(0);
+    cg_oid(id_data, "data");
+    var version = 3;
+    if (by_kid == 0 && cg_len(ct) == cg_len(id_data)) {
+        if (memeq(cg_ptr(ct), cg_ptr(id_data), cg_len(ct)) == 1) { version = 1; }
+    }
+
+    var w = cg_new(cg_len(content) + 2048);
+    var ci = cg_open(w, 0x30);
+    cg_oid(w, "signedData");
+    var x = cg_open(w, 0xA0);
+    var sd = cg_open(w, 0x30);
+    cg_int(w, version);
+    cg_wrap(w, 0x31, dig);
+    var ec = cg_open(w, 0x30);
+    cg_put(w, ct);
+    if (load64(m + _CM_DETACHED) == 0) {
+        var e = cg_open(w, 0xA0);
+        cg_wrap(w, 0x04, content);
+        cg_close(w, e);
+    }
+    cg_close(w, ec);
+    if (load64(m + _CM_CERTS) != 0) { cg_wrap(w, 0xA0, load64(m + _CM_CERTS)); }
+    cg_wrap(w, 0x31, si);
+    cg_close(w, sd);
+    cg_close(w, x);
+    cg_close(w, ci);
+    return w;
+}
+
+# ================================================================
+# Private key files
+# ================================================================
+
+# -> writer: a SEC1 ECPrivateKey (RFC 5915) from parts: `version` (1), the scalar's `dn` octets at `d`,
+# the curve's OID for [0] or 0, the `qn` octets of the public key at `q` for [1] or 0.
+fn cg_sec1_of(version, d, dn, curve, q, qn): i64 {
+    var w = cg_new(256);
+    var m = cg_open(w, 0x30);
+    cg_int(w, version);
+    cg_prim(w, 0x04, d, dn);
+    if (curve != 0) {
+        var c = cg_open(w, 0xA0);
+        cg_oid(w, curve);
+        cg_close(w, c);
+    }
+    if (q != 0) {
+        var p = cg_open(w, 0xA1);
+        cg_bits(w, q, qn);
+        cg_close(w, p);
+    }
+    cg_close(w, m);
+    return w;
+}
+# -> writer: a P-256 / P-384 key as SEC1; `with_curve` and `with_pub` say whether [0] and [1] are there.
+fn cg_sec1(k, with_curve, with_pub): i64 {
+    var n = 32;
+    if (cg_alg(k) == CG_P384) { n = 48; }
+    var curve = _cg_curve(k);
+    if (with_curve == 0) { curve = 0; }
+    var q = cg_pub(k);
+    if (with_pub == 0) { q = 0; }
+    return cg_sec1_of(1, cg_priv(k), n, curve, q, cg_publen(k));
+}
+# -> writer: a PKCS#8 PrivateKeyInfo / OneAsymmetricKey (RFC 5208, RFC 5958) from parts: `version`, the
+# AlgorithmIdentifier, what goes in the privateKey OCTET STRING, and what follows it ([0] attributes,
+# [1] public key) or 0. The last three are writers.
+fn cg_pkcs8_of(version, algid, inner, tail): i64 {
+    var w = cg_new(cg_len(inner) + 256);
+    var m = cg_open(w, 0x30);
+    cg_int(w, version);
+    cg_put(w, algid);
+    cg_wrap(w, 0x04, inner);
+    if (tail != 0) { cg_put(w, tail); }
+    cg_close(w, m);
+    return w;
+}
+# -> writer: what `k`'s privateKey OCTET STRING holds: SEC1 with the public key and without the curve,
+# the Ed25519 seed in its own OCTET STRING (RFC 8410 §7), or an RSAPrivateKey.
+fn cg_pkcs8_inner(k): i64 {
+    if (cg_alg(k) == CG_RSA) { return cg_from(load64(k + 32), load64(k + 40)); }
+    if (cg_alg(k) != CG_ED25519) { return cg_sec1(k, 0, 1); }
+    var w = cg_new(0);
+    cg_prim(w, 0x04, cg_priv(k), 32);
+    return w;
+}
+# -> writer: `k` as PKCS#8, version 0, the form `openssl pkcs8 -topk8 -nocrypt` writes.
+fn cg_pkcs8(k): i64 {
+    var a = cg_new(0);
+    cg_key_algid(a, k);
+    return cg_pkcs8_of(0, a, cg_pkcs8_inner(k), 0);
+}
+
+# ================================================================
+# Text
+# ================================================================
+
+# Append writer `x` as PEM with the given label ("CERTIFICATE", "EC PRIVATE KEY"), 64 columns.
+fn cg_pem(w, label, x): i64 {
+    var al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var p = cg_ptr(x);
+    var n = cg_len(x);
+    cg_raw(w, "-----BEGIN ", 11);
+    cg_raw(w, label, strlen(label));
+    cg_raw(w, "-----\n", 6);
+    var i = 0;
+    while (i < n) {
+        var v = load8(p + i) << 16;
+        if (i + 1 < n) { v = v | (load8(p + i + 1) << 8); }
+        if (i + 2 < n) { v = v | load8(p + i + 2); }
+        cg_byte(w, load8(al + ((v >> 18) & 63)));
+        cg_byte(w, load8(al + ((v >> 12) & 63)));
+        if (i + 1 < n) { cg_byte(w, load8(al + ((v >> 6) & 63))); } else { cg_byte(w, 61); }
+        if (i + 2 < n) { cg_byte(w, load8(al + (v & 63))); } else { cg_byte(w, 61); }
+        i = i + 3;
+        if (i % 48 == 0 || i >= n) { cg_byte(w, 10); }
+    }
+    cg_raw(w, "-----END ", 9);
+    cg_raw(w, label, strlen(label));
+    return cg_raw(w, "-----\n", 6);
+}
+# The writer's bytes as a C string of hex digits.
+fn cg_hexstr(w): i64 {
+    var hx = "0123456789abcdef";
+    var n = cg_len(w);
+    var s = _cg_alloc(2 * n + 1);
+    var i = 0;
+    while (i < n) {
+        var b = load8(cg_ptr(w) + i);
+        store8(s + 2 * i, load8(hx + (b >> 4)));
+        store8(s + 2 * i + 1, load8(hx + (b & 15)));
+        i = i + 1;
+    }
+    store8(s + 2 * n, 0);
+    return s;
+}
+# SHA-256 of the writer's bytes as 64 hex digits, a C string, for a test that pins what it built.
+fn cg_sum(w): i64 {
+    var h[32];
+    sha256(cg_ptr(w), cg_len(w), &h);
+    return cg_hexstr(cg_from(&h, 32));
+}
+# Print "<name> <hex>" on a line of its own, for handing a built certificate to another program.
+fn cg_print(name, w): i64 {
+    print(name, strlen(name));
+    print(" ", 1);
+    var s = cg_hexstr(w);
+    print(s, strlen(s));
+    print("\n", 1);
+    return 0;
+}
