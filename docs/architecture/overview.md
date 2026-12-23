@@ -3,17 +3,31 @@
 ## Module Map
 
 Single-file compilation via `include` (Cyrius flat-library shape).
-Order in `src/lib.cyr` reflects dependency direction — primitives
-first, trust engine last.
+The map follows the include order of `src/lib.cyr`: the log and the
+operating-system modules, then the primitives, with the trust engine
+last.
 
 ```
 lib.cyr (entry point)
   │
   ├── log.cyr           Runtime log over sakshi (3.14.9, ADR 0012): off until asked, one event per
   │                       refusal at the outermost verdict; first, since the modules below call it
+  │
+  ├── sys_error.cyr     Errors for the operating-system modules, with errno mapping
+  ├── sys_util.cyr      Shared agnosys_* helpers: running tools, whole writes, path and name checks
+  ├── certpin_core.cyr  TLS certificate pins: SPKI SHA-256 (RFC 7469), computed in-process
+  ├── tpm_core.cyr      TPM 2.0 through the tpm2-tools commands: PCRs, seal / unseal, measured boot
+  ├── ima_core.cyr      Linux IMA: policy rules, measurement lists, status, xattr file check
+  ├── secureboot_core.cyr  UEFI Secure Boot state, EFI variables, enrolled keys, module signatures
+  ├── dmverity.cyr      dm-verity integrity of a read-only root filesystem, through veritysetup
+  ├── luks.cyr          LUKS2 encrypted loopback volumes, through cryptsetup
+  │
   ├── types.cyr         Enums, structs, constructors, accessors
-  ├── error.cyr         SigilError codes, Result pattern
-  ├── crypto_scratch.cyr Per-thread crypto-scratch banks (3.6 parallel verify)
+  ├── error.cyr         SigilError codes, error objects
+  ├── random.cyr        The one entropy boundary, over the kernel CSPRNG; fail-closed (3.7.15)
+  ├── crypto_scratch.cyr Per-thread slot, race-free one-time init, 8-byte wipe (no lanes since 3.14.0)
+  ├── mul64.cyr         64x64 -> 128 multiply: x86-64 MUL, portable elsewhere (3.12.2; note 002)
+  ├── u256.cyr          256-bit integer helpers, variable-time (3.14.0; ADR 0011)
   │
   ├── sha_ni.cyr        SHA-256-NI hardware dispatch (runtime probe)
   ├── sha256.cyr        FIPS 180-4 SHA-256
@@ -29,6 +43,8 @@ lib.cyr (entry point)
   │
   ├── sha512.cyr        FIPS 180-4 SHA-512 (Ed25519 key expansion)
   ├── sha384.cyr        FIPS 180-4 SHA-384 (P-384 ECDSA)
+  ├── blake2b.cyr       BLAKE2b, keyed + unkeyed (RFC 7693)
+  ├── argon2.cyr        Argon2id/i/d password hashing (RFC 9106), on blake2b
   ├── hmac_sha384.cyr   HMAC-SHA384 (RFC 4231 / FIPS 198-1)
   ├── hkdf_sha384.cyr   HKDF-SHA384 (RFC 5869)
   ├── tls12_prf.cyr     TLS 1.2 PRF P_SHA256/P_SHA384 (RFC 5246 §5)
@@ -46,15 +62,17 @@ lib.cyr (entry point)
   ├── ecdsa_sign.cyr    ECDSA P-256/P-384 RFC 6979 deterministic sign (on ec_ct since 3.13.8)
   │
   ├── x509.cyr          Minimal X.509 parser + chain walker
-  │                       — P-256 and P-384 SPKIs
-  │                       — links: ECDSA P-256 / P-384, RSA PKCS#1 v1.5, RSASSA-PSS (3.14.1)
+  │                       — P-256, P-384, Ed25519 and RSA SPKIs
+  │                       — links: ECDSA P-256 / P-384, Ed25519, RSA PKCS#1 v1.5, RSASSA-PSS (3.14.1)
   ├── pem.cyr           RFC 4648 base64 + PEM block decoder
   │                       — strict (chains) + lenient (trust bundles, 3.13.7)
   ├── privkey.cyr       EC + Ed25519 private-key parsers (PEM + DER)
-  ├── rsa.cyr           RSA PKCS#1 v1.5 verify + sign + keys (RFC 8017)
+  ├── rsa.cyr           RSA PKCS#1 v1.5 + PSS verify + sign, keys (RFC 8017)
   ├── cms.cyr           CMS SignedData verify (RFC 5652): timestamp tokens, detached signatures
   │                       — cms_verify (signer + path + purpose), cms_verify_signer
   │                       — shares x509's signature check (_x509_sig_ok) and chain walk
+  ├── authenticode.cyr  UEFI Authenticode PE signing + verification (PKCS#7 SignedData)
+  ├── efi_sigdb.cyr     EFI signature lists (.esl) and signed enrollment variables (.auth)
   ├── sgx.cyr           Intel SGX DCAP v3 quote parse + verify
   │                       — sgx_quote_verify_with_pck (per-piece)
   │                       — sgx_quote_verify_full (PCK chain + Intel QE identity; TCB Info /
@@ -77,10 +95,10 @@ lib.cyr (entry point)
   ├── integrity.cyr     IntegrityVerifier, file hash measurement
   ├── policy.cyr        RevocationList, CRL
   ├── audit.cyr         AuditLog, structured events
-  ├── tpm.cyr           TPM interface (runtime detection)
-  ├── ima.cyr           Linux IMA log verification
-  ├── secureboot.cyr    Secure Boot chain verification
-  ├── certpin.cyr       TLS cert SPKI pinning
+  ├── tpm.cyr           TPM interface (runtime detection), over tpm_core
+  ├── ima.cyr           Linux IMA state (active, measurement count, policy), over ima_core
+  ├── secureboot.cyr    Secure Boot state, over secureboot_core
+  ├── certpin.cyr       TLS cert SPKI pinning, over certpin_core
   └── verify.cyr        SigilVerifier (main trust engine,
                         single + parallel-batch entry points)
 ```
@@ -93,7 +111,7 @@ lib.cyr (entry point)
 Artifact on disk
   → hash_file()       → content_hash (SHA-256 hex)
   → trust_store lookup → TrustedArtifact
-  → signature verify  → Ed25519 (or HMAC fallback for legacy)
+  → signature verify  → Ed25519, under the signer's key from the keyring
   → revocation check  → key + content_hash
   → key pin check     → path-prefix authorization
   → policy compliance → enforcement mode + minimum trust
@@ -127,7 +145,7 @@ tdx_quote_parse                      │
   │
   ├─► extract leaf pubkey (64 B for SGX/TDX PCK, 96 B for SNP VCEK)
   │
-  ├─► sgx_quote_verify_with_pck      snp_report_verify
+  ├─► *_quote_verify_with_pck        snp_report_verify
   │     (3 internal sig checks:        (SHA-384 + P-384 ECDSA over
   │      PCK→QE-report, AK binding,    signed body)
   │      AK→quote-body)
@@ -135,22 +153,29 @@ tdx_quote_parse                      │
   └─► returns 1 on full success, 0 on any failure
 ```
 
+Since 3.14.1 there is one more check on each side: the QE report must
+be from Intel's quoting enclave, and the VCEK must be the one for the
+report's TCB and chip id (`snp_report_matches_vcek`).
+
 ### Parallel batch verify
 
 `verify.cyr:sv_verify_batch` fans the artifact list out across
-worker threads. Each worker calls into `sv_verify_artifact_into`
-with a pre-allocated artifact scratch buffer (no bump-allocator
-calls from worker bodies — see CLAUDE.md quirk #7). Since **3.6.0**
-the path is **mutex-free**: each worker is assigned a private *bank*
-of every crypto primitive's transient working state via thread-local
-storage (`crypto_scratch.cyr`), so concurrent workers never share the
-static `var X[N]` scratch the old `_sigil_batch_mutex` used to
-serialise. Result: ~3.4× at 64 artifacts / 4 workers. See
-`docs/audit/2026-06-03-3.6.0-parallel-verify-audit.md`.
+worker threads. Each worker runs the checks of `sv_verify_artifact_into`
+with a pre-allocated artifact scratch buffer, so workers allocate
+nothing. That is for speed: the allocators are thread-safe (CLAUDE.md
+quirk #7). No mutex has serialised the verification since **3.6.0**,
+which gave each worker a private *bank* of every crypto primitive's
+transient working state via thread-local storage (`crypto_scratch.cyr`),
+so concurrent workers no longer shared the static `var X[N]` scratch the
+old `_sigil_batch_mutex` serialised. Result then: ~3.4× at 64 artifacts /
+4 workers. See `docs/audit/2026-06-03-3.6.0-parallel-verify-audit.md`.
+Since 3.14.1 the verifier's own state (trust store, revocations, key
+pins, audit log) has a lock, held only while it is read or changed,
+never while hashing or checking a signature.
 
 **3.14.0 retired the banking described here and below**: every crypto working
 buffer is now a stack array of the call that uses it (the ECDSA verify scratch
-included), so concurrent workers share nothing and there is no lane ceiling
+included), so concurrent workers share no working buffer and there is no lane ceiling
 ([ADR 0010](../adr/0010-retire-the-crypto-lanes.md)). The history follows.
 
 **Banking was plain `var` + per-lane wipe, never `secret var`.** A banked
@@ -173,10 +198,12 @@ path — HKDF/HMAC, `ed25519_sign`, the one-shot SHA-2 hashes, the AES-GCM AEAD
 path, ECDSA P-256/P-384 sign+verify (incl. the RFC 6979 DRBG and the DER
 wrappers), `bignum`/`rsa`/`tls12_prf`, and a new **streaming Poly1305**
 (`poly1305_init`/`update`/`finalize`) that removed the last `fl_alloc` on the
-AEAD record path. **As of 3.9.7 every reachable concurrent crypto path is
-race-free.** A 3.9.7 gotcha: `secret var X[N]` *arrays* are themselves static
-globals that race (only scalar `secret var x` is per-call), so the ECDSA DER
-wrappers had to be banked too — see
+AEAD record path. The 3.9.7 audit called every reachable concurrent crypto path
+race-free, which was wrong: two threads on one lane gave the RSA verify bypasses
+fixed at 3.12.3 and 3.12.6, and CYRIUS-2026-0040, fixed at 3.13.14. A 3.9.7
+gotcha: `secret var X[N]` *arrays* were themselves static globals that raced
+(only scalar `secret var x` was per-call), so the ECDSA DER wrappers had to be
+banked too — see
 [`001-var-array-static-semantics.md`](001-var-array-static-semantics.md).
 See audits `2026-06-16-3.8.0-…`, `2026-06-29-3.9.6-…`, `2026-06-29-3.9.7-…`.
 
@@ -187,27 +214,34 @@ See audits `2026-06-16-3.8.0-…`, `2026-06-29-3.9.6-…`, `2026-06-29-3.9.7-…
 
 ## Dependencies
 
-- **Cyrius stdlib (auto-included)**: `alloc`, `freelist`, `vec`,
+- **Cyrius stdlib**: `syscalls`, `alloc`, `freelist`, `assert`, `vec`,
   `hashmap`, `str`, `string`, `io`, `fs`, `fmt`, `result`, `fnptr`,
-  `bayan`, `chrono`, `tagged`, `process`, `slice`, `atomic`. (`json` /
-  `bigint` were folded into `bayan` at cyrius 6.1.25 — neither ships
-  standalone on the 6.2.x pin.)
-- **Cyrius stdlib (opt-in — consumer MUST `include`)**: `lib/ct.cyr`,
-  `lib/keccak.cyr`, `lib/thread.cyr`, `lib/thread_local.cyr`,
-  `lib/random.cyr` — see README → Usage. Omitting any is a runtime
-  `ud2`/SIGILL, not a build failure.
-- **AGNOS first-party crate**: `sakshi` (structured tracing, `2.3.0`)
-  — `programs/smoke.cyr` + full `src/lib.cyr` only; not referenced by the
-  `dist/sigil.cyr` bundle. (The former `agnosys` kernel-interface dep was
+  `chrono`, `tagged`, `process`, `slice`, `sys`. (`bayan`, into which
+  cyrius 6.1.25 folded `json` and `bigint`, left at 3.14.0:
+  [ADR 0011](../adr/0011-own-the-u256-helpers-drop-bayan.md).)
+- **Cyrius stdlib, opt-in** (cyrius does not include these by itself):
+  `lib/ct.cyr`, `lib/keccak.cyr`, `lib/thread.cyr`,
+  `lib/thread_local.cyr`, `lib/random.cyr`. Since 3.13.10 the bundle
+  includes them itself, with every other leaf of `dist/sigil.deps`;
+  through 3.13.9 the consumer had to
+  ([README → Usage](../../README.md#usage--stdlib-include-order-36)). A
+  missing one that the program reaches now stops the build; older
+  compilers left a `ud2` trap there, a SIGILL at run time.
+- **AGNOS first-party**: `sakshi` (structured tracing), one of the
+  toolchain's stdlib modules and not a git dependency. `src/log.cyr`
+  writes through it since 3.14.9, so it is a required leaf of
+  `dist/sigil.cyr` and of the seven profiles that carry `src/log.cyr`
+  ([ADR 0012](../adr/0012-log-refusals-only-when-asked.md)). (The former
+  `agnosys` kernel-interface dep was
   **dropped at 3.8.1** — its `agnosys_*` / `SYSE_*` helpers are internalized
   in `src/sys_error.cyr` / `src/sys_util.cyr`.)
-  **Neither is referenced by the `dist/sigil.cyr` crypto bundle.**
 - **External**: none
 
 ## Single-pass compilation notes
 
-Sigil is included by `src/lib.cyr` as a single compilation unit;
-consumers either include `src/lib.cyr` for the full surface or
+`src/lib.cyr` includes every module into a single compilation unit.
+Consumers include the `dist/sigil.cyr` bundle, or a
+`dist/sigil-<profile>.cyr` for one primitive; sigil's own tests also
 pick individual modules (e.g. `tests/tcyr/x509.tcyr` includes
 only what the test needs). The ML-DSA modules were historically
 gated behind `#ifdef SIGIL_PQC` to stay under cyrius's 1 MB

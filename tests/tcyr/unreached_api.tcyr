@@ -1,0 +1,612 @@
+# unreached_api.tcyr — public functions that no test, bench, fuzz harness or program executed.
+#
+# The 3.15.3 closeout built every test, bench, fuzz harness and program and listed the functions
+# that dead-code elimination drops from all of them. They are consumer API, so a break in one would
+# have shown only in a consumer, and some of them handle keys. This file runs these of them:
+#
+#   keys       luks_generate_key, luks_zeroize_key, authenticode_pkcs7_sign_p256, kv_secret_key
+#   keyring    keyring_key_ids, keyring_is_empty, keyring_find_by_role, keyring_find_by_publisher,
+#              keyring_get_chain
+#   policy     policy_set_verify_on_install, policy_set_verify_on_execute, policy_set_revocation_check
+#   integrity  iv_clear_callback, iv_set_policy, iv_remove_baseline
+#   audit      ae_artifact_type, ae_trust_level
+#   verifier   sv_keyring, sv_policy, sv_revocations, creport_total, creport_compliant_count,
+#              ac_path, tsdiff_removed, tsdiff_is_empty
+#   TEE        nine snp_report_* and four tdx_quote_* field accessors
+#
+# Expected values do not come from the function under test: they are literals, or fields read at an
+# offset written out here from the AMD and Intel layouts. A setter is given a value that is not the
+# default, and its neighbours are read back too, so a write to the wrong field shows.
+
+include "src/lib.cyr"
+include "tests/scratch.cyr"
+
+# How many times pointer `p` is in vec `v`.
+fn _ua_count(v, p): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(v)) {
+        if (vec_get(v, i) == p) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# How many elements of vec `v` are the C string `s`.
+fn _ua_count_str(v, s): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(v)) {
+        if (streq(vec_get(v, i), s) == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# How many of the `n` bytes at `p` are `b`.
+fn _ua_bytes(p, n, b): i64 {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if ((load8(p + i) & 0xFF) == b) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn _ua_le32(p): i64 {
+    return (load8(p) & 0xFF) | ((load8(p + 1) & 0xFF) << 8) | ((load8(p + 2) & 0xFF) << 16)
+    | ((load8(p + 3) & 0xFF) << 24);
+}
+
+# ================================================================
+# LUKS keys
+# ================================================================
+
+fn _ua_luks_refused(size, kind, what): i64 {
+    var t, v = luks_generate_key(size);
+    assert_eq(is_err_result(t), 1, what);
+    if (is_err_result(t) == 1) { assert_eq(syserr_kind(v), kind, "  ...with this kind of error"); }
+    return 0;
+}
+
+fn run_luks_keys(): i64 {
+    test_group("luks_generate_key");
+    _ua_luks_refused(0, SIGIL_ERR_INVALID_ARGUMENT, "size 0 is refused");
+    _ua_luks_refused(1025, SIGIL_ERR_INVALID_ARGUMENT, "size 1025, one past the maximum, is refused");
+    var nt, nv = luks_generate_key(0 - 5);
+    assert_eq(is_err_result(nt), 1, "size -5 is refused");
+
+    var at, a = luks_generate_key(64);
+    var bt, b = luks_generate_key(64);
+    assert_eq(is_err_result(at), 0, "a 64-byte key is made");
+    assert_eq(is_err_result(bt), 0, "and a second");
+    if (is_err_result(at) == 1 || is_err_result(bt) == 1) { return 0; }
+    assert_eq(memeq(a, b, 64), 0, "the two keys differ");
+
+    # The buffer starts zeroed, so a fill that stopped early would leave a run of zeros. 16 random
+    # bytes are all zero once in 2^128.
+    var mt, m = luks_generate_key(1024);
+    assert_eq(is_err_result(mt), 0, "size 1024, the maximum, is accepted");
+    if (is_err_result(mt) == 1) { return 0; }
+    var empty = 0;
+    var i = 0;
+    while (i < 1024) {
+        if (_ua_bytes(m + i, 16, 0) == 16) { empty = empty + 1; }
+        i = i + 16;
+    }
+    assert_eq(empty, 0, "no 16-byte block of its 1024 bytes was left empty");
+
+    # A fill that missed only the last bytes. Sixteen 33-byte keys ORed together: a random byte is
+    # 0 in all of them once in 2^128.
+    var acc[33];
+    memset(&acc, 0, 33);
+    var made = 0;
+    i = 0;
+    while (i < 16) {
+        var st, s = luks_generate_key(33);
+        if (is_err_result(st) == 0) {
+            made = made + 1;
+            var j = 0;
+            while (j < 33) { store8(&acc + j, load8(&acc + j) | load8(s + j)); j = j + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(made, 16, "sixteen 33-byte keys are made");
+    assert_eq(_ua_bytes(&acc, 33, 0), 0, "  and no byte, the last included, is 0 in all of them");
+    var ot, o = luks_generate_key(1);
+    assert_eq(is_err_result(ot), 0, "size 1, the minimum, is accepted");
+
+    test_group("luks_zeroize_key");
+    var buf[96];
+    memset(&buf, 0xA5, 96);
+    assert_eq(luks_zeroize_key(&buf + 16, 0), 0, "length 0 answers 0");
+    assert_eq(_ua_bytes(&buf, 96, 0xA5), 96, "  and changes nothing");
+    assert_eq(luks_zeroize_key(&buf + 16, 61), 0, "a 61-byte key: answers 0");
+    assert_eq(_ua_bytes(&buf + 16, 61, 0), 61, "  every byte of the key is 0");
+    assert_eq(_ua_bytes(&buf, 16, 0xA5), 16, "  no byte before it changed");
+    assert_eq(_ua_bytes(&buf + 77, 19, 0xA5), 19, "  no byte past its length changed");
+    luks_zeroize_key(a, 64);
+    assert_eq(_ua_bytes(a, 64, 0), 64, "a generated key is wiped");
+    return 0;
+}
+
+# ================================================================
+# Authenticode: the PKCS#7 without an image
+# ================================================================
+
+# The P-256 key and self-signed certificate of authenticode.tcyr.
+var UA_EC_SCALAR_HEX = "8d41b0af1b1c286e252c5bdcc5106623f81302edf3662383a25939b2534a61a8";
+var UA_EC_CERT_HEX = "308201b83082015ea00302010202142d8c1ce23573b814afb2bad85cc481614e9c85e9300a06082a8648ce3d040302302b3129302706035504030c20536967696c2041757468656e7469636f646520502d3235362054657374206462301e170d3236303733313033353931385a170d3436303732363033353931385a302b3129302706035504030c20536967696c2041757468656e7469636f646520502d32353620546573742064623059301306072a8648ce3d020106082a8648ce3d030107034200040fb5a98b3d2a18f66b0f7a6c5963cc6166cc11ae199b33cb004146e899ee33e15e58bf71eebf68b941e230fdd440356bf3a2d47c08ac5e7ba3ee667112e7317ea360305e301d0603551d0e04160414ca04c994792e807e266133a6e9b202ab77cf51d8301f0603551d23041830168014ca04c994792e807e266133a6e9b202ab77cf51d8300c0603551d130101ff04023000300e0603551d0f0101ff040403020780300a06082a8648ce3d04030203480030450221008914d3935849e3b38d551c6b92477958827634696b551b96841c8040b007172c02205ab11e61660d9f4180e035e830298173eb6a5665f664d22cbe98db33c15bcc9b";
+# SHA-256 of the test image without its CheckSum (0x98..0x9b) and security directory entry
+# (0xe8..0xef), computed outside sigil; authenticode.tcyr has the same value.
+var UA_PE_HASH_HEX = "963b15bd0036ff3404921e3e3752e052a7c5cd767b94ee7f93e598301a73f1a6";
+
+# The 256-byte synthetic PE32+ of authenticode.tcyr.
+fn _ua_pe(pe): i64 {
+    var j = 0;
+    while (j < 256) { store8(pe + j, j); j = j + 1; }
+    memset(pe + 0x3c, 0, 4); store8(pe + 0x3c, 0x40);     # e_lfanew
+    memset(pe + 0x40, 0, 4); store8(pe + 0x40, 0x50); store8(pe + 0x41, 0x45);     # "PE"
+    memset(pe + 0x46, 0, 2);                              # no sections
+    store8(pe + 0x54, 0x98); store8(pe + 0x55, 0);        # SizeOfOptionalHeader
+    store8(pe + 0x58, 0x0b); store8(pe + 0x59, 0x02);     # PE32+
+    memset(pe + 0xe8, 0, 8);                              # no security directory yet
+    return 0;
+}
+
+fn run_pkcs7_p256(): i64 {
+    test_group("authenticode_pkcs7_sign_p256");
+    var key = hex_decode(UA_EC_SCALAR_HEX, 64);
+    var cert = hex_decode(UA_EC_CERT_HEX, strlen(UA_EC_CERT_HEX));
+    var clen = strlen(UA_EC_CERT_HEX) / 2;
+    var hash = hex_decode(UA_PE_HASH_HEX, 64);
+
+    var out = alloc(AC_MAX_P7);
+    memset(out, 0xA5, AC_MAX_P7);
+    var n = authenticode_pkcs7_sign_p256(hash, key, cert, clen, out);
+    assert(n > 0, "a PKCS#7 is made");
+    if (n < 5) { return 0; }
+    # ContentInfo is one SEQUENCE with a two-byte length: 30 82 hh ll.
+    assert_eq(load8(out) & 0xFF, 0x30, "it is a SEQUENCE");
+    assert_eq(load8(out + 1) & 0xFF, 0x82, "  with a two-byte length");
+    assert_eq(4 + ((load8(out + 2) & 0xFF) << 8) + (load8(out + 3) & 0xFF), n, "  that is the length returned");
+    assert_eq(_ua_bytes(out + n, 4096, 0xA5), 4096, "nothing is written past it");
+
+    # The same key, certificate and image through the image signer. RFC 6979 signatures repeat, so
+    # the two must agree byte for byte.
+    var pe[256];
+    _ua_pe(&pe);
+    var img = alloc(8192);
+    var img_len = 0;
+    assert_eq(authenticode_pe_sign_p256(&pe, 256, key, cert, clen, img, &img_len), 0, "the image is signed");
+    assert_eq(authenticode_pe_verify(img, img_len, cert, clen, 0), 1, "  and verifies");
+    # Security directory: file offset and size of the WIN_CERTIFICATE, whose header is 8 bytes.
+    var tab = _ua_le32(img + 0xe8);
+    assert_eq(tab, 256, "  its certificate table follows the image");
+    assert(tab + 8 + n <= img_len, "  and has room for as many bytes");
+    if (tab != 256 || tab + 8 + n > img_len) { return 0; }
+    assert_eq(memeq(img + tab + 8, out, n), 1, "the image's PKCS#7 is the same, byte for byte");
+    assert(img_len - (tab + 8 + n) < 8, "  and only padding to 8 bytes follows it");
+
+    var other = alloc(AC_MAX_P7);
+    store8(hash + 31, load8(hash + 31) ^ 1);
+    var on = authenticode_pkcs7_sign_p256(hash, key, cert, clen, other);
+    assert(on > 0, "another image hash signs too");
+    var differs = 1;
+    if (on == n) { if (memeq(other, out, n) == 1) { differs = 0; } }
+    assert_eq(differs, 1, "  into another PKCS#7");
+
+    memset(out, 0xA5, AC_MAX_P7);
+    assert_eq(authenticode_pkcs7_sign_p256(hash, key, cert, 0, out), 0 - 1, "an empty certificate is refused");
+    assert_eq(authenticode_pkcs7_sign_p256(hash, key, cert, AC_MAX_P7 + 1, out), 0 - 1,
+      "a certificate past the maximum is refused");
+    var zero[32];
+    memset(&zero, 0, 32);
+    assert_eq(authenticode_pkcs7_sign_p256(hash, &zero, cert, clen, out), 0 - 1, "a private key of 0 is refused");
+    assert_eq(_ua_bytes(out, AC_MAX_P7, 0xA5), AC_MAX_P7, "  and none of the three wrote a byte");
+    return 0;
+}
+
+# ================================================================
+# Keyring
+# ================================================================
+
+var UA_PK_HEX = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+# A new key version in ring `kr`, valid now.
+fn _ua_key(kr, id, role, issuer, publisher): i64 {
+    var kv = key_version_new(id, UA_PK_HEX);
+    kv_set_role(kv, role);
+    kv_set_issued_by(kv, issuer);
+    kv_set_pub_name(kv, publisher);
+    keyring_add_key(kr, kv);
+    return kv;
+}
+
+fn run_keyring(): i64 {
+    test_group("keyring_is_empty / keyring_key_ids");
+    var kr = keyring_new(0);
+    assert_eq(keyring_is_empty(kr), 1, "a new keyring is empty");
+    assert_eq(vec_len(keyring_key_ids(kr)), 0, "  and has no key ids");
+    var root = _ua_key(kr, "root", KEY_ROLE_ROOT, 0, "AGNOS Release");
+    assert_eq(keyring_is_empty(kr), 0, "with one key it is not");
+    var mid = _ua_key(kr, "mid", KEY_ROLE_INTERMEDIATE, "root", "AGNOS Release");
+    var web1 = _ua_key(kr, "web", KEY_ROLE_PUBLISHER, "mid", "Acme Web AGNOS");
+    var web2 = _ua_key(kr, "web", KEY_ROLE_PUBLISHER, "mid", "Acme Web AGNOS");
+    var solo = _ua_key(kr, "solo", KEY_ROLE_PUBLISHER, 0, 0);
+    var ids = keyring_key_ids(kr);
+    assert_eq(vec_len(ids), 4, "five versions of four keys: four ids");
+    assert_eq(_ua_count_str(ids, "root"), 1, "  root, once");
+    assert_eq(_ua_count_str(ids, "mid"), 1, "  mid, once");
+    assert_eq(_ua_count_str(ids, "web"), 1, "  web, once for its two versions");
+    assert_eq(_ua_count_str(ids, "solo"), 1, "  solo, once");
+
+    test_group("keyring_find_by_role");
+    var rr = keyring_find_by_role(kr, KEY_ROLE_ROOT);
+    assert_eq(vec_len(rr), 1, "one root key");
+    assert_eq(_ua_count(rr, root), 1, "  the one added as root");
+    var ri = keyring_find_by_role(kr, KEY_ROLE_INTERMEDIATE);
+    assert_eq(vec_len(ri), 1, "one intermediate key");
+    assert_eq(_ua_count(ri, mid), 1, "  the one added as intermediate");
+    var rp = keyring_find_by_role(kr, KEY_ROLE_PUBLISHER);
+    assert_eq(vec_len(rp), 3, "three publisher key versions");
+    assert_eq(_ua_count(rp, web1) + _ua_count(rp, web2) * 10 + _ua_count(rp, solo) * 100, 111,
+      "  both versions of web, and solo");
+    assert_eq(vec_len(keyring_find_by_role(kr, 9)), 0, "no key has role 9");
+
+    test_group("keyring_find_by_publisher");
+    var pr = keyring_find_by_publisher(kr, "AGNOS Release");
+    assert_eq(vec_len(pr), 2, "a whole name");
+    assert_eq(_ua_count(pr, root) + _ua_count(pr, mid) * 10, 11, "  root and mid");
+    var pw = keyring_find_by_publisher(kr, "Web AGNOS");
+    assert_eq(vec_len(pw), 2, "the end of a name");
+    assert_eq(_ua_count(pw, web1) + _ua_count(pw, web2) * 10, 11, "  both versions of web");
+    assert_eq(vec_len(keyring_find_by_publisher(kr, "A")), 4,
+      "a letter that is in one name twice: each version once, and not the key with no publisher");
+    assert_eq(vec_len(keyring_find_by_publisher(kr, "acme")), 0, "another case does not match");
+    assert_eq(vec_len(keyring_find_by_publisher(kr, "AGNOS Releases")), 0, "nor does a name one letter longer");
+
+    test_group("keyring_get_chain");
+    var c = keyring_get_chain(kr, "web");
+    assert_eq(vec_len(c), 3, "web, mid, root");
+    if (vec_len(c) == 3) {
+        assert_eq(vec_get(c, 0), web2, "  first the newest version of the key itself");
+        assert_eq(vec_get(c, 1), mid, "  then its issuer");
+        assert_eq(vec_get(c, 2), root, "  then the root");
+    }
+    var cr = keyring_get_chain(kr, "root");
+    assert_eq(vec_len(cr), 1, "a root's chain is itself");
+    if (vec_len(cr) == 1) { assert_eq(vec_get(cr, 0), root, "  that key"); }
+    assert_eq(vec_len(keyring_get_chain(kr, "nobody")), 0, "an unknown id has none");
+    kv_set_valid_until(mid, 1);
+    c = keyring_get_chain(kr, "web");
+    assert_eq(vec_len(c), 1, "the chain stops before an expired issuer");
+    if (vec_len(c) == 1) { assert_eq(vec_get(c, 0), web2, "  leaving the key itself"); }
+
+    var loop_kr = keyring_new(0);
+    var x = _ua_key(loop_kr, "x", KEY_ROLE_PUBLISHER, "y", 0);
+    var y = _ua_key(loop_kr, "y", KEY_ROLE_PUBLISHER, "x", 0);
+    var xid[8];                    # "x" at another address: ids match by their text, not by pointer
+    store8(&xid, 120); store8(&xid + 1, 0);
+    var lc = keyring_get_chain(loop_kr, &xid);
+    assert_eq(vec_len(lc), 2, "two keys that issued each other: each once");
+    if (vec_len(lc) == 2) {
+        assert_eq(vec_get(lc, 0), x, "  the key asked for");
+        assert_eq(vec_get(lc, 1), y, "  and its issuer");
+    }
+    # Twelve keys, "a" issued by "b" and so on to "l".
+    var long_kr = keyring_new(0);
+    var names = "a\0b\0c\0d\0e\0f\0g\0h\0i\0j\0k\0l\0";
+    var i = 0;
+    while (i < 12) {
+        var issuer = 0;
+        if (i < 11) { issuer = names + (i + 1) * 2; }
+        _ua_key(long_kr, names + i * 2, KEY_ROLE_INTERMEDIATE, issuer, 0);
+        i = i + 1;
+    }
+    assert_eq(keyring_len(long_kr), 12, "a chain of twelve keys");
+    assert_eq(vec_len(keyring_get_chain(long_kr, names)), 10, "  is followed for ten");
+
+    test_group("kv_secret_key");
+    var sk[64];
+    memset(&sk, 0x5C, 64);
+    assert_eq(kv_secret_key(solo), 0, "a new key version has none");
+    kv_set_secret_key(solo, &sk);
+    assert_eq(kv_secret_key(solo), &sk, "it is the caller's buffer, not a copy");
+    assert_eq(kv_secret_key(web1), 0, "another key version still has none");
+    return 0;
+}
+
+# ================================================================
+# Policy, integrity, audit
+# ================================================================
+
+# The four on/off fields of policy `p` as one number: boot, install, execute, revocation.
+fn _ua_flags(p): i64 {
+    return policy_verify_on_boot(p) * 1000 + policy_verify_on_install(p) * 100
+    + policy_verify_on_execute(p) * 10 + policy_revocation_check(p);
+}
+
+fn run_policy_setters(): i64 {
+    test_group("policy_set_verify_on_install / _verify_on_execute / _revocation_check");
+    var p = trust_policy_new();
+    assert_eq(_ua_flags(p), 1111, "all on by default");
+    assert_eq(policy_set_verify_on_install(p, 0), p, "each setter returns the policy: verify on install");
+    assert_eq(_ua_flags(p), 1011, "  install off, the other three as they were");
+    assert_eq(policy_set_verify_on_execute(p, 0), p, "verify on execute");
+    assert_eq(_ua_flags(p), 1001, "  execute off too");
+    assert_eq(policy_set_revocation_check(p, 0), p, "revocation check");
+    assert_eq(_ua_flags(p), 1000, "  revocation off too");
+    policy_set_verify_on_install(p, 1);
+    assert_eq(_ua_flags(p), 1100, "  install on again");
+    policy_set_verify_on_execute(p, 1);
+    assert_eq(_ua_flags(p), 1110, "  execute on again");
+    policy_set_revocation_check(p, 1);
+    assert_eq(_ua_flags(p), 1111, "  revocation on again");
+    assert_eq(policy_hash_alg(p), HASH_ALG_SHA256, "  the hash algorithm is as it was");
+    return 0;
+}
+
+var _ua_cb_calls = 0;
+var _ua_cb_path = 0;
+fn _ua_on_violation(m): i64 {
+    _ua_cb_calls = _ua_cb_calls + 1;
+    _ua_cb_path = meas_path(m);
+    return 0;
+}
+
+fn run_integrity(): i64 {
+    assert(scratch_init("unreached") != 0, "scratch directory created");
+    if (scratch_dir() == 0) { return 0; }
+    var fa = scratch_path("a.bin");
+    var fb = scratch_path("b.bin");
+    file_write_all(fa, "alpha", 5);
+    file_write_all(fb, "bravo", 5);
+    var v = integrity_verifier_new(integrity_policy_new());
+    assert(iv_add_baseline(v, fa) != 0, "baseline a");
+    assert(iv_add_baseline(v, fb) != 0, "baseline b");
+    file_write_all(fb, "abc", 3);
+
+    test_group("iv_clear_callback");
+    iv_set_callback(v, &_ua_on_violation);
+    iv_verify_all(v);
+    assert_eq(_ua_cb_calls, 1, "one file changed: one call");
+    assert_eq(streq(_ua_cb_path, fb), 1, "  for that file");
+    assert_eq(iv_clear_callback(v), v, "it returns the verifier");
+    var r = iv_verify_all(v);
+    assert_eq(vec_len(ireport_mismatches(r)), 1, "the file is still reported");
+    assert_eq(_ua_cb_calls, 1, "  and the callback is not called");
+
+    test_group("iv_remove_baseline");
+    assert_eq(iv_last_report(v), r, "there is a last report");
+    # The same path at another address: paths match by their text, not by pointer.
+    assert_eq(iv_remove_baseline(v, scratch_path("b.bin")), 1, "a measured path is removed");
+    assert_eq(iv_last_report(v), 0, "  and the last report is dropped");
+    r = iv_verify_all(v);
+    assert_eq(ireport_total(r), 1, "one measurement is left");
+    assert_eq(ireport_verified(r), 1, "  the file that did not change");
+    assert_eq(iv_verify_file(v, fb), MSTATUS_ERROR, "  and the other is not measured");
+    assert_eq(iv_remove_baseline(v, fb), 0, "removing it again removes nothing");
+    assert_eq(iv_last_report(v), r, "  and keeps the last report");
+
+    test_group("iv_set_policy");
+    var p2 = integrity_policy_new();
+    # SHA-256 of "abc", FIPS 180-2's one-block example (Appendix B.1).
+    ipolicy_add(p2, fb, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq(iv_set_policy(v, p2), v, "it returns the verifier");
+    assert_eq(iv_policy(v), p2, "the policy is the new one");
+    assert_eq(iv_last_report(v), 0, "  and the last report is dropped");
+    assert_eq(iv_verify_file(v, fb), MSTATUS_VERIFIED, "the new policy's file is checked");
+    assert_eq(iv_verify_file(v, fa), MSTATUS_ERROR, "  and the old one's is not measured");
+
+    assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
+    return 0;
+}
+
+fn run_audit(): i64 {
+    test_group("ae_artifact_type / ae_trust_level");
+    var e = audit_event_new(AUDIT_CHAIN_VALIDATED);
+    assert_eq(ae_artifact_type(e), 0 - 1, "no artifact type: -1");
+    assert_eq(ae_trust_level(e), 0 - 1, "no trust level: -1");
+    ae_set_artifact_type(e, ARTIFACT_CONFIG);
+    assert_eq(ae_artifact_type(e), 2, "Config is 2");
+    assert_eq(ae_trust_level(e), 0 - 1, "  and the trust level is still unset");
+    ae_set_trust_level(e, TRUST_UNVERIFIED);
+    assert_eq(ae_trust_level(e), 3, "Unverified is 3");
+    assert_eq(ae_artifact_type(e), 2, "  and the artifact type is as it was");
+    var d = audit_artifact_verified("/opt/x", ARTIFACT_PACKAGE, TRUST_REVOKED, 0, "00");
+    assert_eq(ae_artifact_type(d), 3, "a verified event: Package is 3");
+    assert_eq(ae_trust_level(d), 4, "  and Revoked is 4");
+    return 0;
+}
+
+# ================================================================
+# SigilVerifier, compliance report, trust-store diff
+# ================================================================
+
+fn _ua_artifact(sv, path, hash, level): i64 {
+    var a = trusted_artifact_new(path, ARTIFACT_CONFIG, hash);
+    artifact_set_trust_level(a, level);
+    sv_register_trusted(sv, a);
+    return a;
+}
+
+fn run_verifier(): i64 {
+    test_group("sv_keyring / sv_policy / sv_revocations");
+    var kr = keyring_new(0);
+    var pol = trust_policy_new();
+    policy_set_allow_unsigned(pol, 1);
+    var sv = sigil_verifier_new(kr, pol);
+    assert_eq(sv_keyring(sv), kr, "the caller's keyring");
+    assert_eq(sv_policy(sv), pol, "the caller's policy");
+    assert_eq(rl_len(sv_revocations(sv)), 0, "a fresh revocation list");
+    assert_eq(sv_add_revocation(sv, revocation_entry_new("stolen", 0, "lost laptop", "admin")), SIGIL_ERR_NONE,
+      "a key is revoked through the verifier");
+    assert_eq(rl_len(sv_revocations(sv)), 1, "  and the list holds it");
+    assert_eq(rl_is_key_revoked(sv_revocations(sv), "stolen"), 1, "  under its id");
+
+    test_group("creport_total / creport_compliant_count");
+    var c0 = sv_compliance_report(sv);
+    assert_eq(creport_total(c0), 0, "an empty store: total 0");
+    assert_eq(creport_compliant_count(c0), 0, "  compliant 0");
+    var a = _ua_artifact(sv, "/opt/a", "hash-a", TRUST_VERIFIED);
+    _ua_artifact(sv, "/opt/b", "hash-b", TRUST_VERIFIED);
+    var c = _ua_artifact(sv, "/opt/c", "hash-c", TRUST_VERIFIED);
+    _ua_artifact(sv, "/opt/d", "hash-d", TRUST_UNVERIFIED);
+    _ua_artifact(sv, "/opt/e", "hash-e", TRUST_UNVERIFIED);
+    var c5 = sv_compliance_report(sv);
+    assert_eq(creport_total(c5), 5, "three Verified and two Unverified artifacts: total 5");
+    assert_eq(creport_compliant_count(c5), 3, "  compliant 3");
+
+    test_group("tsdiff_is_empty / tsdiff_removed / ac_path");
+    var snap = sv_snapshot_trust_store(sv);
+    var d = sv_diff_trust_store(sv, snap);
+    assert_eq(tsdiff_is_empty(d), 1, "no change: empty");
+    assert_eq(vec_len(tsdiff_removed(d)), 0, "  nothing removed");
+
+    artifact_set_trust_level(c, TRUST_REVOKED);
+    d = sv_diff_trust_store(sv, snap);
+    assert_eq(vec_len(tsdiff_changed(d)), 1, "one trust level changed");
+    assert_eq(tsdiff_is_empty(d), 0, "  not empty");
+    if (vec_len(tsdiff_changed(d)) == 1) {
+        assert_streq(ac_path(vec_get(tsdiff_changed(d), 0)), "/opt/c", "  its path");
+    }
+    artifact_set_trust_level(c, TRUST_VERIFIED);
+    assert_eq(tsdiff_is_empty(sv_diff_trust_store(sv, snap)), 1, "changed back: empty again");
+
+    _ua_artifact(sv, "/opt/f", "hash-f", TRUST_VERIFIED);
+    d = sv_diff_trust_store(sv, snap);
+    assert_eq(vec_len(tsdiff_added(d)), 1, "one artifact added");
+    assert_eq(tsdiff_is_empty(d), 0, "  not empty");
+    if (vec_len(tsdiff_added(d)) == 1) {
+        assert_streq(ac_path(vec_get(tsdiff_added(d), 0)), "/opt/f", "  its path");
+    }
+
+    # A store takes no removals, so compare a smaller one with the snapshot: b, d and e are gone.
+    var sv2 = sigil_verifier_new(kr, pol);
+    sv_register_trusted(sv2, a);
+    sv_register_trusted(sv2, c);
+    d = sv_diff_trust_store(sv2, snap);
+    var gone = tsdiff_removed(d);
+    assert_eq(vec_len(gone), 3, "three artifacts removed");
+    assert_eq(vec_len(tsdiff_added(d)) + vec_len(tsdiff_changed(d)), 0, "  none added or changed");
+    assert_eq(tsdiff_is_empty(d), 0, "  not empty");
+    var paths = vec_new();
+    var i = 0;
+    while (i < vec_len(gone)) {
+        vec_push(paths, ac_path(vec_get(gone, i)));
+        assert_eq(ac_new_trust_level(vec_get(gone, i)), 0 - 1, "  no new trust level");
+        i = i + 1;
+    }
+    assert_eq(_ua_count_str(paths, "/opt/b"), 1, "  /opt/b");
+    assert_eq(_ua_count_str(paths, "/opt/d"), 1, "  /opt/d");
+    assert_eq(_ua_count_str(paths, "/opt/e"), 1, "  /opt/e");
+    return 0;
+}
+
+# ================================================================
+# TEE field accessors
+# ================================================================
+
+# The SEV-SNP report of snp_verify_full.tcyr.
+var UA_SNP_HEX = "02000000050000000000030000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb030000000100000003000000000008d122212000000000000000000000000000ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f103000000000008d10000000000000000000000000000000000000000000000008ab95a2e45e8b5613ec4a69b082e5852ca9881c7c0abee4b22a405d9f6b50a6853d03765d2b81ed4359d8e48ef941375a818614d866920e83144afd9d27d453a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000089f1b5ba5718ad7d4efb2bb6ef5c9651c46c7d528368a2589fd1c0c5160114a00328b18e996d73feafd13d2c8629f8140000000000000000000000000000000000000000000000008f8f08ed4b26f682edefdf586c92ad7fad0cc628cecb6c99df40ba45e120c4707c9c2f03313aeb0d8fdd8aac109872780000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+# The TDX v4 quote of tdx.tcyr.
+var UA_TDX_HEX = "040002008100000000000000939a7233f79c4ca9940a0db3957f0607222222222222222222222222222222222222222205050505050505050505050505050505bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee00000000000000000700000000000000e700000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda5020000cc7aaeb964ac08bfba3e98de4f5479461195b1ff13e395d87ed5f46522c37cf288ad63230d75dfabcf2e2a612f09433a02f6e49405898bc36b3045c90231856fb03b42196c38530ac9c07593392ffc79a2a9067e1f59d878a2ed1228bca3ec73b5e9b4ed5be04d94b9317114c4d072864a38c8d139e84f5bfbedd582ab52ee5206001f02000004040d0f03ff0003000000000000000000000000000000000000000000000000000000000000000000000000000000001500000000000000e7000000000000000ec97bacb3f4d4901e216153f06c40c0ed8ebac5107437dc5d64e72a421ad3d90000000000000000000000000000000000000000000000000000000000000000dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c50000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000057b3e9cb565957dd3cfe8f23a53fee10cfa09897f55f47dd3afcd27381427a4d0000000000000000000000000000000000000000000000000000000000000000e5396fa78936775cc3fe3b4ef81359982da4de0c7854b66711c37f7d588fc080fd88b96bf995f73fb19eb33e790f4223e447242f9ba4f4cadcac93e546dfdb3d200077777777777777777777777777777777777777777777777777777777777777770500370000002d2d20706c616365686f6c64657220666f722050434b206365727420636861696e20285444582073796e74686573697a656429202d2d0a";
+
+# The field at `p` must start `off` bytes into `buf` and hold the bytes written as `hex`.
+fn _ua_field(p, buf, off, hex, what): i64 {
+    assert_eq(p - buf, off, what);
+    if (p - buf != off) { return 0; }
+    var n = strlen(hex) / 2;
+    assert_eq(memeq(p, hex_decode(hex, 2 * n), n), 1, "  and its bytes");
+    return 0;
+}
+
+fn run_snp_accessors(): i64 {
+    test_group("snp_report_*: AMD SEV-SNP firmware ABI (56860), ATTESTATION_REPORT version 2");
+    var b = hex_decode(UA_SNP_HEX, 2368);
+    # The fixture's two TCB values are equal; make CURRENT_TCB (0x038) differ from REPORTED_TCB.
+    store8(b + 0x038, 0x04);
+    var r = snp_report_alloc();
+    assert_eq(snp_report_parse(b, 1184, r), 1, "the report parses");
+    # u64 fields, little-endian: 00 00 03 00 ... at 0x008 is 0x30000.
+    assert_eq(snp_report_policy(r), 0x30000, "POLICY, 0x008");
+    assert_eq(snp_report_platform_info(r), 0x202122, "PLATFORM_INFO, 0x040");
+    assert_eq(snp_report_current_tcb(r), (0xD108 << 48) | 0x04, "CURRENT_TCB, 0x038");
+    assert_eq(snp_report_reported_tcb(r), (0xD108 << 48) | 0x03, "REPORTED_TCB, 0x180");
+    _ua_field(snp_report_id_key_digest_ptr(r), b, 0x0E0,
+      "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "ID_KEY_DIGEST, 0x0E0");
+    _ua_field(snp_report_author_key_digest_ptr(r), b, 0x110,
+      "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+      "AUTHOR_KEY_DIGEST, 0x110");
+    _ua_field(snp_report_report_id_ma_ptr(r), b, 0x160,
+      "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "REPORT_ID_MA, 0x160");
+    # 72 bytes each, the value in the low 48.
+    _ua_field(snp_report_sig_r_ptr(r), b, 0x2A0,
+      "89f1b5ba5718ad7d4efb2bb6ef5c9651c46c7d528368a2589fd1c0c5160114a00328b18e996d73feafd13d2c8629f814"
+      + "000000000000000000000000000000000000000000000000", "signature R, 0x2A0");
+    _ua_field(snp_report_sig_s_ptr(r), b, 0x2E8,
+      "8f8f08ed4b26f682edefdf586c92ad7fad0cc628cecb6c99df40ba45e120c4707c9c2f03313aeb0d8fdd8aac10987278"
+      + "000000000000000000000000000000000000000000000000", "signature S, 0x2E8");
+    return 0;
+}
+
+# The four accessors on the quote at `b`, whose TD body starts at `body`.
+fn _ua_tdx_fields(b, len, body): i64 {
+    # Both measurement registers are zero in the fixture: write a byte that says where it is.
+    var i = 0;
+    while (i < 48) {
+        store8(b + body + 184 + i, 0x10 + i);
+        store8(b + body + 232 + i, 0x60 + i);
+        i = i + 1;
+    }
+    var q = tdx_quote_alloc();
+    assert_eq(tdx_quote_parse(b, len, q), 1, "the quote parses");
+    if (tdx_quote_buf(q) == 0) { return 0; }
+    _ua_field(tdx_quote_td_attributes_ptr(q), b, body + 120, "0700000000000000", "TDATTRIBUTES, body + 120");
+    _ua_field(tdx_quote_xfam_ptr(q), b, body + 128, "e700000000000000", "XFAM, body + 128");
+    _ua_field(tdx_quote_mrconfigid_ptr(q), b, body + 184,
+      "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "MRCONFIGID, body + 184");
+    _ua_field(tdx_quote_mrowner_ptr(q), b, body + 232,
+      "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+      "MROWNER, body + 232");
+    return 0;
+}
+
+fn run_tdx_accessors(): i64 {
+    test_group("tdx_quote_*: Intel TD quote body, version 4 (body at 48)");
+    var b = hex_decode(UA_TDX_HEX, 2626);
+    _ua_tdx_fields(b, 1313, 48);
+
+    test_group("tdx_quote_*: version 5 (body at 54)");
+    # The same quote as version 5: a descriptor {type 2, size 584} between the header and the body.
+    var v5 = alloc(1319);
+    memcpy(v5, b, 48);
+    store8(v5, 5);
+    store8(v5 + 48, 2); store8(v5 + 49, 0);
+    store8(v5 + 50, 0x48); store8(v5 + 51, 0x02); store8(v5 + 52, 0); store8(v5 + 53, 0);
+    memcpy(v5 + 54, b + 48, 1313 - 48);
+    _ua_tdx_fields(v5, 1319, 54);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    run_luks_keys();
+    run_pkcs7_p256();
+    run_keyring();
+    run_policy_setters();
+    run_integrity();
+    run_audit();
+    run_verifier();
+    run_snp_accessors();
+    run_tdx_accessors();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 255) { exit_code = 255; }
+sys_exit(exit_code);

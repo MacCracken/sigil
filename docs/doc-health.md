@@ -6,7 +6,11 @@ type: state
 
 # Documentation Health — sigil
 
-> **Last refresh**: 2026-12-22 (**3.15.2 — the census over every algorithm**). Rows refreshed: `SECURITY.md` (what is public, the
+> **Last refresh**: 2026-12-22 (**3.15.3 — the closeout of 3.15.x**). Re-read in full: `SECURITY.md`, `docs/sources.md`, `overview.md`,
+> the architecture notes and their index. Rows refreshed: those, `README.md`, the ADR index, `CHANGELOG.md`, `VERSION`, `roadmap.md`
+> (3.16.x sized), `state.md` (how consumers receive sigil), and the new audit. The rest were **not** re-inventoried.
+>
+> **Prior refresh**: 2026-12-22 (**3.15.2 — the census over every algorithm**). Rows refreshed: `SECURITY.md` (what is public, the
 > exceptions), `CLAUDE.md` (one line), `CHANGELOG.md`, `VERSION`, architecture note 006, `roadmap.md` (two sentences), `state.md`, and the new
 > audit. The rest were **not** re-inventoried.
 >
@@ -301,14 +305,14 @@ citation index for every crypto primitive.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `README.md` | 2026-12-22 | ✅ Fresh | 3.15.1: which releases ran the whole suite on other machines. 3.15.0: the TDX line, the cyrius 6.7.23 requirement. 3.14.11: SHA-512 in the X.509 line. 3.14.1: sharing a verifier between threads, ML-DSA return conventions, what TEE `verify_full` covers, the release paragraph. |
-| `CHANGELOG.md` | 2026-12-22 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.15.2** (no Breaking; 3.15.1's Breaking: three unused functions removed; 3.15.0's: RSA-2048 in certificates, TDX key type 3, removals; 3.14.1's Breaking: Authenticode digest, TEE quotes, fail-closed policies and parsers; 3.14.11's: `ima_get_status` on an unreadable count). |
+| `README.md` | 2026-12-22 | ✅ Fresh | 3.15.3: the signatures a chain link takes, the profile count, the IMA and Secure Boot lines. 3.15.1: which releases ran the whole suite on other machines. 3.15.0: the TDX line, the cyrius 6.7.23 requirement. 3.14.11: SHA-512 in the X.509 line. 3.14.1: sharing a verifier between threads, ML-DSA return conventions, what TEE `verify_full` covers, the release paragraph. |
+| `CHANGELOG.md` | 2026-12-22 | ✅ Fresh | Source of truth per CLAUDE.md. **Through 3.15.3** (no Breaking, nor in 3.15.2; 3.15.1's Breaking: three unused functions removed; 3.15.0's: RSA-2048 in certificates, TDX key type 3, removals; 3.14.1's Breaking: Authenticode digest, TEE quotes, fail-closed policies and parsers; 3.14.11's: `ima_get_status` on an unreadable count). |
 | `CLAUDE.md` | 2026-12-22 | ✅ Fresh | 3.15.2: a function that handles a secret gets its census row in the same change (one line). 3.15.1: what the two Windows runs catch. 3.15.0: the RSA trace runs in CI (one line). agnosticos `example_claude.md` template; durable rules only. 2026-12-18: its toolchain facts re-tested on cyrius 6.7.21 (x86_64, aarch64, PE) and the outdated ones corrected — the fixup cap (quirk #5), array alignment (#6, x86_64 only), the reserved-word message (#4), the preprocessor cap (#8), the state hook, `distlib --all`, `[deps]`; the no-`defer` rule stands, its first condition now met. 3.14.5: process-lifetime memory stays off the bump heap (Key Principles, quirk #2). 3.14.1: the banking text retired (Key Principles, quirks #1 and #9). |
 | `CONTRIBUTING.md` | 2026-12-10 | ✅ Fresh | Cyrius work loop + commit/hook rules. 3.14.5: the table-memory rule. 3.14.0: the array-local rule now states the per-call / frame-budget truth (quirk #1 revised) and the banked-scratch rule is gone with the lanes. |
-| `SECURITY.md` | 2026-12-22 | 🟡 Partly stale | 3.15.2: what sigil treats as public, divides in scope, two fixed leaks. 3.15.0: cache timing in scope, with the known exceptions and the two fixed. 3.14.11: SHA-512 in the X.509 line. 3.14.0 touched one line (the 3.12.2 F2 history, now noting the lanes are retired). 3.15.0 also corrected the supported-versions table. |
+| `SECURITY.md` | 2026-12-22 | ✅ Fresh | 3.15.3: re-read whole; the audit trail no longer says nothing is carried forward, ECDH and CMS are in the list, RSA-SHA512 and RSASSA-PSS in the X.509 line. 3.15.2: what sigil treats as public, divides in scope, two fixed leaks. 3.15.0: cache timing in scope, with the known exceptions and the two fixed. 3.14.11: SHA-512 in the X.509 line. 3.14.0 touched one line (the 3.12.2 F2 history, now noting the lanes are retired). 3.15.0 also corrected the supported-versions table. |
 | `CODE_OF_CONDUCT.md` | (per upstream) | 🔵 Evergreen | Standard contributor covenant. |
 | `LICENSE` | (per upstream) | 🔵 Evergreen | GPL-3.0-only. |
-| `VERSION` | 2026-12-22 | ✅ Fresh | **`3.15.2`**. Bumped every release. |
+| `VERSION` | 2026-12-22 | ✅ Fresh | **`3.15.3`**. Bumped every release. |
 | `cyrius.cyml` | 2026-12-21 | ✅ Fresh | Pin **6.8.0**; `[lib].modules` lists **69** modules (`src/log.cyr` first, in seven profiles too, ADR 0012). 3.14.1: profile module counts corrected, the authenticode profile in `[lib]` order (checked by `scripts/check-profile-order.sh`). |
 | `dist/sigil.deps` + `cyrius distlib` | 2026-07-30 | ✅ Fresh | **@3.9.5+**: the bash `scripts/regen-dist.sh` retired — the sovereign `cyrius distlib` (≥6.2.48) folds `dist/sigil.cyr` AND emits the `dist/sigil.deps` sidecar (stdlib leaves, captured from the modules + the `src/lib.cyr` umbrella). `dist/` now holds **14 `.cyr` bundles + 14 `.deps` sidecars**: the full `sigil.cyr` plus the 13 `[lib.*]` profile cuts (`argon2`, `sha`, `hmac`, `hkdf`, `aes`, `chacha`, `ed25519`, `ecdsa`, `mldsa`, `x509`, `authenticode`, `secureboot`, `tpm`). Re-run `cyrius distlib` after a `[lib].modules` or VERSION change. |
 | `dist/sigil.cyr` | 2026-07-30 | ✅ Fresh | Regenerated every release (last, after the VERSION bump — CI has a stale-dist gate). Header reads **`# Version: 3.12.2`**; carries the 3.7.8 NI `param_load` migration, the 3.7.15 `src/random.cyr` entropy boundary, the agnosys-drop internalized trust modules, the 3.9.x full concurrent-crypto banking, and the 3.10–3.12 `authenticode` / `efi_sigdb` / `blake2b` / `argon2` / `mul64` surfaces incl. the `authenticode_pe_sign` pad-in-hash security fix. |
@@ -320,15 +324,15 @@ citation index for every crypto primitive.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `README.md` | 2026-12-22 | ✅ Fresh | 3.14.11 indexed `007`. Index + conventions. The numbered series is **no longer empty** — `001` is promoted and indexed; the README's "candidates" list still names `002-preprocessor-output-cap.md` (quirk #8) as the next candidate, but **`002` was taken** by the native-asm-multiply note at 3.12.2, so that candidate needs renumbering to `003` when it is written (**never renumber the existing series**). 3.13.11: the 005 entry marked LIFTED. |
+| `README.md` | 2026-12-22 | ✅ Fresh | 3.15.3: the candidate for the fixup cap is gone, the thread-safety one is about `vec` and `hashmap` only. 3.14.11 indexed `007`. Index + conventions. 3.13.11: the 005 entry marked LIFTED. |
 | `001-var-array-static-semantics.md` | 2026-12-07 | 📦 Historical | Marked historical at 3.14.0: the quirk ended at cyrius 6.3.15 and the banking it describes was retired (ADR 0010). |
-| `002-native-asm-multiply.md` | 2026-12-20 | ✅ Fresh | New this cycle (written by the operator). 3.14.10: the Win64 register discipline (`_nmul64` carries its outputs in r8 / r9 on PE). The `src/mul64.cyr` `asm{}` contract and the four big-integer engines that consume it; the third `asm{}` site in `src/` after `sha_ni.cyr` / `aes_ni.cyr` and the first with no runtime feature detection. |
-| `003-global-arrays-are-eight-bytes-per-element.md` | 2026-08-14 | ✅ Fresh | A banked global `var X[N]` costs 8N bytes. (Row added 3.13.8; the note existed but this ledger and the README index did not list it.) |
+| `002-native-asm-multiply.md` | 2026-12-22 | ✅ Fresh | 3.15.3: the aarch64 fallback is branch-free since 3.13.8, and why `_nmul64_hi` returns a scalar. 3.14.10: the Win64 register discipline (`_nmul64` carries its outputs in r8 / r9 on PE). The `src/mul64.cyr` `asm{}` contract and the four big-integer engines that consume it; the third `asm{}` site in `src/` after `sha_ni.cyr` / `aes_ni.cyr` and the first with no runtime feature detection. |
+| `003-global-arrays-are-eight-bytes-per-element.md` | 2026-12-22 | ✅ Fresh | 3.15.3: "Remaining exposure" is closed, at 3.14.0. A banked global `var X[N]` costs 8N bytes. (Row added 3.13.8; the note existed but this ledger and the README index did not list it.) |
 | `004-secret-ec-scalars-run-on-ec-ct.md` | 2026-12-10 | ✅ Fresh | The verify modules borrow the engine's field operations, on public data (both curves' point arithmetic since 3.14.4). |
 | `005-secret-var-epilogue-spills-registers.md` | 2026-10-08 | ✅ Fresh | New at 3.13.8; **LIFTED at 3.13.11** (cyrius 6.6.15 clears the defer walker's save area; `tests/tcyr/secret_epilogue.tcyr` proves it under the 6.7.5 pin). The defect's record is kept; an "After the lift" section says what happened to its three rules — the plain-wrapper burns and vector-register clears stay, and the zeroisation tests now spill registers explicitly (`tests/regdump.cyr`). CLAUDE.md quirk #10. |
 | `006-curve25519-and-rsa-secrets-are-branch-free.md` | 2026-12-22 | ✅ Fresh | New at 3.14.1: which Curve25519, RSA and PEM code may see a secret, and how constant time is checked. 3.15.2: the census from the public functions of every algorithm, and what it still leaves out. 3.15.1: the census over RSA signing from the public functions down and what is outside it, the RSA trace by blocks with a fifth pair, and what each still misses. |
 | `007-constants-shared-by-bundles-are-enum-members.md` | 2026-12-21 | ✅ Fresh | New at 3.14.11: why a constant in a module that two bundles carry is an enum member, what that costs, and the gate. |
-| `overview.md` | 2026-12-21 | 🟡 Stale | 3.15.0 corrected the TDX lines. 3.14.1 corrected the X.509 and TEE entries; the rest of the module map was not re-inventoried. |
+| `overview.md` | 2026-12-22 | ✅ Fresh | 3.15.3: every statement checked; the map lists the modules of `src/lib.cyr` in its order (15 were missing). |
 
 ---
 
@@ -403,6 +407,7 @@ finding closes).
 | `2026-10-08-3.13.11-w2-pin-privkey-residue-audit.md` | 2026-10-08 | 🔵 Dated artifact (3.13.11 — the cyrius W2 pin to 6.7.5: F1 MEDIUM the decoded private key left in the heap, F2–F4 LOW, R1 the zeroisation tests' register spill; all fixed. Not a full pass.) |
 | `2026-10-11-3.13.12-hash-file-read-buffer-audit.md` | 2026-10-11 | 🔵 Dated artifact (3.13.12 — the pin to 6.7.9; F1 LOW, `hash_file_into`'s banked read buffer made static by the compiler, which warned on every build that included sigil; fixed. Not a full pass.) |
 | `2026-10-19-3.13.13-subprocess-redirect-audit.md` | 2026-10-19 | 🔵 Dated artifact (3.13.13 — F1 LOW, the four subprocess verbs closed the std fd their child redirect had just made when the caller started with a std fd closed; fixed. Not a full pass.) |
+| `2026-12-22-3.15.3-audit.md` | 2026-12-22 | 🔵 Dated artifact (3.15.3 — two parser answers changed, attacked against 11,296 real and 2.8 million altered certificates; security re-scan of `src/`, unused code, stale text, benchmarks, cyrius and the consumers. One old LOW crash fixed.) |
 | `2026-12-22-3.15.2-audit.md` | 2026-12-22 | 🔵 Dated artifact (3.15.2 — every branch and divide a secret can reach, about 270 more functions read; two LOW timing leaks found and fixed; 89 planted faults against the census. Not a full pass.) |
 | `2026-12-22-3.15.1-audit.md` | 2026-12-22 | 🔵 Dated artifact (3.15.1 — one new length check and three removals in `src/`, sixteen planted leaks against the two constant-time gates, and the whole suite on four real machines. Not a full pass.) |
 | `2026-12-21-3.15.0-audit.md` | 2026-12-22 | 🔵 Dated artifact (3.15.0 — every place timing depends on a secret, behind SECURITY.md's exceptions: four new, all LOW, two fixed and two listed; the two stricter parsers, the derived JSON writers and the removals. Not a full pass.) |
@@ -419,11 +424,11 @@ finding closes).
 > 3.9.0–3.9.5 audit docs; those bites were housekeeping/bundling/CVE-trust-chain
 > work covered by CHANGELOG.)
 
-**Audit floor**: **EMPTY as of the 2026-07-30 3.12.2 audit.** The seven (then eight,
+**Audit floor** (as of 2026-07-30; the current one is in [`state.md`](development/state.md)): **EMPTY as of the 2026-07-30 3.12.2 audit.** The seven (then eight,
 +3.6.5 RSA SPKI block) bump-allocator LOWs ADR 0003 batched are
 resolved (4 via the `_into` caller-scratch API) or reclassified as
-correct init-once singletons (4); the 3.9.6 and 3.9.7 banking audits resolved
-every finding in-cycle; the 3.12.2 audit resolved F1 (HIGH — signer pad-in-hash,
+correct init-once singletons (4); the 3.9.6 banking audit left
+three findings to 3.9.7, which closed them; the 3.12.2 audit resolved F1 (HIGH — signer pad-in-hash,
 in *shipped* code, found by spec review not by a test) and F2 (LOW —
 `authenticode_pe_hash`'s 144-byte per-call leak on a non-thread-safe allocator),
 applied F3's four PE-header validation hardenings, and recorded F4/F5 as INFO
@@ -442,7 +447,7 @@ reserved for the first cycle of a day.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `roadmap.md` | 2026-12-22 | ✅ Fresh | 3.15.1 closed 3.15.x. **Rewritten after 3.14.11**: open work only, grouped by version (3.16.x to 3.20.x now, on demand, 4.0), then cyrius, consumers and accepted residuals; closed cycles live in the CHANGELOG. |
+| `roadmap.md` | 2026-12-22 | ✅ Fresh | 3.15.3: 3.16.x sized against the code and split in three, with the maintainer's decisions for 3.16.0; the consumers' entries checked again. 3.15.1 closed 3.15.x. **Rewritten after 3.14.11**: open work only, grouped by version (3.16.x to 3.20.x now, on demand, 4.0), then cyrius, consumers and accepted residuals; closed cycles live in the CHANGELOG. |
 | `state.md` | 2026-12-22 | ✅ Fresh | Live state snapshot — bumped every release; `scripts/state-sync.sh --write --count` for the counted fields, prose by hand (3.14.1). |
 | `3.0-handoff-2026-04-22.md` | 2026-04-22 | 📦 Archive | Frozen by design — closed-cycle handoff doc. |
 | `3.0-scope.md` | (closed) | 📦 Archive | Frozen by design — closed-cycle scope doc. |
@@ -512,7 +517,7 @@ runtime verification.
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `sources.md` | 2026-12-22 | ✅ Fresh | 3.15.0: SP 800-131A, the TDX key type, which functions the RSA signer runs on. 3.14.11: ecdsa-with-SHA512 in the X.509 entry. RFC / FIPS / NIST / SEC1 / Intel / AMD / Microsoft / UEFI citation index, refreshed this cycle. This row's own note was the stale one and is corrected: RFC 6979 **does** have an entry (`### ECDSA P-256 / P-384 deterministic signing — src/ecdsa_sign.cyr`, `:296`), the ML-DSA heading reads "default-on since 3.7.6; `-D SIGIL_PQC` is a back-compat no-op" (`:308`), the P-384 "planned for v3.6" parenthetical and the X.509 "RSA chain-link verify is not wired in yet (backlog)" claim are both gone, and the RNG section cites the `random_bytes` per-target boundary — getrandom / getentropy / ProcessPrng — rather than raw `/dev/urandom` (`:402`). Added this cycle: the RSA section split for verify-vs-sign with the `mul64.cyr` limb source called out (`:130`–`:186`, `:162`), `### Authenticode PE signing + verification` (`:394`, Microsoft Authenticode v1.0 + RFC 5652 CMS) and `### UEFI Secure Boot enrollment artifacts — src/efi_sigdb.cyr` (`:447`, UEFI §32.4.1 `EFI_SIGNATURE_LIST` / `EFI_VARIABLE_AUTHENTICATION_2`). |
+| `sources.md` | 2026-12-22 | ✅ Fresh | 3.15.3: RFC 4055 §5, RFC 5754 §3.2 and RFC 5280 §4.2.1.6; what is checked on a root; a test path that did not exist. 3.15.0: SP 800-131A, the TDX key type, which functions the RSA signer runs on. 3.14.11: ecdsa-with-SHA512 in the X.509 entry. RFC / FIPS / NIST / SEC1 / Intel / AMD / Microsoft / UEFI citation index, refreshed this cycle. This row's own note was the stale one and is corrected: RFC 6979 **does** have an entry (`### ECDSA P-256 / P-384 deterministic signing — src/ecdsa_sign.cyr`, `:296`), the ML-DSA heading reads "default-on since 3.7.6; `-D SIGIL_PQC` is a back-compat no-op" (`:308`), the P-384 "planned for v3.6" parenthetical and the X.509 "RSA chain-link verify is not wired in yet (backlog)" claim are both gone, and the RNG section cites the `random_bytes` per-target boundary — getrandom / getentropy / ProcessPrng — rather than raw `/dev/urandom` (`:402`). Added this cycle: the RSA section split for verify-vs-sign with the `mul64.cyr` limb source called out (`:130`–`:186`, `:162`), `### Authenticode PE signing + verification` (`:394`, Microsoft Authenticode v1.0 + RFC 5652 CMS) and `### UEFI Secure Boot enrollment artifacts — src/efi_sigdb.cyr` (`:447`, UEFI §32.4.1 `EFI_SIGNATURE_LIST` / `EFI_VARIABLE_AUTHENTICATION_2`). |
 
 ---
 

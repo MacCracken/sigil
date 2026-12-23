@@ -18,8 +18,9 @@ their specs inline; this file is the cross-module overview.
   Defines SHA-1, SHA-256, SHA-384, SHA-512, SHA-512/224,
   SHA-512/256.
   - https://csrc.nist.gov/publications/detail/fips/180/4/final
-- **NIST CAVP test vectors** — used for the `tests/tcyr/sha256.tcyr`,
-  `sha384.tcyr`, `sha512.tcyr` known-answer vectors.
+- **NIST CAVP test vectors** — used for the known-answer vectors in
+  `tests/tcyr/crypto.tcyr` and `sha_ni.tcyr` (SHA-256),
+  `sha384.tcyr` and `sha512.tcyr`.
   - https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/secure-hashing
 
 ### BLAKE2b — `src/blake2b.cyr`
@@ -398,17 +399,30 @@ their specs inline; this file is the cross-module overview.
   from the issuer SPKI, *independently*, so off-diagonal links verify
   (a digest longer than the curve's order gives its leftmost bits,
   FIPS 186-4 §6.4);
-  RSA PKCS#1 v1.5 SHA-256 / SHA-384 against an RSA issuer (3.6.5 —
-  real AMD ARK/ASK links are RSA-4096 + SHA-384); Ed25519 (3.7.9).
+  against an RSA issuer, PKCS#1 v1.5 with SHA-256 / SHA-384 (3.6.5)
+  or SHA-512 (3.13.6), and RSASSA-PSS with SHA-256 / SHA-384 (3.14.1 —
+  AMD's KDS signs the ARK, ASK and VCEK with RSA-4096, PSS and
+  SHA-384); Ed25519 (3.7.9).
   Standalone RSA verify lives in `rsa.cyr` (3.6.2).
 - Scope cuts deliberately taken: no policy mapping (name
-  constraints came in 3.13.14); no CRL fetching. The root is a trust anchor — its
-  self-signature and basicConstraints are not re-checked; trust
+  constraints came in 3.13.14); no CRL fetching. The root is a trust anchor: only
+  its self-signature is not checked. Its validity window, CA bit, keyUsage (keyCertSign,
+  when it carries one; 3.14.1), pathLenConstraint and nameConstraints are. Trust
   establishment belongs to sigil's caller.
 - **RFC 4055 §3.1** (RSASSA-PSS-params and its defaults), **X.690 §10.1** (DER minimal lengths),
   **RFC 5280 §4.2** (one instance per extension), **§4.2.1.10** (nameConstraints) and **§6.1.4(n)**
   (keyCertSign), and the **CA/B Forum Baseline Requirements §7.1.3.2** (the RSASSA-PSS
   AlgorithmIdentifier encodings) — 3.14.1.
+- **RFC 4055 §5** (the SHA-2 OIDs) and **RFC 5754 §3.2** (the same, for a CMS SignerInfo) — an RSA
+  PKCS#1 v1.5 AlgorithmIdentifier carries a NULL parameter, and a reader must also accept one
+  without parameters. Sigil accepts both since 3.15.3 (`_xp_parse_sig_algid`); until then it
+  required the NULL.
+  - https://www.rfc-editor.org/rfc/rfc4055.txt
+  - https://www.rfc-editor.org/rfc/rfc5754.txt
+- **RFC 5280 §4.2.1.6** — a certificate with an empty subject must mark its subjectAltName critical —
+  and **§4.2** — a critical extension that cannot be processed refuses the certificate. Since 3.15.3
+  a critical subjectAltName is accepted when it is well formed and holds an e-mail address, DNS name,
+  URI or IP address (`_xp_san_valid`); until then it refused the certificate.
 
 ### PEM decoder — `src/pem.cyr`
 

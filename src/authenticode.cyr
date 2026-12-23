@@ -348,7 +348,9 @@ fn _ac_pe_sections_ok(pe, end_off): i64 {
 # 3.14.1 (AUTH-6): the span is hashed flat, which equals the specification's
 # section-by-section hash only when the section table and every section's raw
 # data lie inside it. `_ac_pe_sections_ok` refuses any other image, on the sign
-# path as on the verify path.
+# path as on the verify path. It lets sections overlap or leave a gap: the flat
+# hash covers those bytes too, but it is not the one EDK2 computes, so firmware
+# refuses such an image after sigil has signed it.
 fn _ac_pe_hash_range(pe, pe_len, end_off, out32): i64 {
     var cks = 0;
     var sec = 0;
@@ -822,7 +824,8 @@ enum AcP7Layout {
 
 # Parse and validate the WIN_CERTIFICATE header at `tab_off`, yielding the
 # embedded PKCS#7 span. Mirror image of what `authenticode_pe_sign` emits.
-# Returns 0, or -1.
+# `_ac_cert_table` has already bounded the table (tab_off + tab_size ==
+# pe_len), so `pe_len` is not checked again here. Returns 0, or -1.
 fn _ac_win_cert(pe, pe_len, tab_off, tab_size, out_p7_off, out_p7_len): i64 {
     if (tab_size < 8) { return 0 - 1; }            # dwLength(4) + rev(2) + type(2)
     var dwlen = _pe_rd32(pe, tab_off);
@@ -833,8 +836,9 @@ fn _ac_win_cert(pe, pe_len, tab_off, tab_size, out_p7_off, out_p7_len): i64 {
     # The table holds exactly ONE entry. Windows iterates every 8-byte-aligned
     # entry and accepts if any verifies; that is a strictly larger attack
     # surface, and it lets an attacker append entries that are never inspected
-    # yet sit inside a file that verifies. Requiring the single entry to fill
-    # the table means nothing in the signature region escapes examination.
+    # yet sit inside a file that verifies. The single entry must fill the table,
+    # so only its alignment padding is left over: at most 7 bytes that nothing
+    # signs or reads. A file changed there still verifies.
     if (((dwlen + 7) & (0 - 8)) != tab_size) { return 0 - 1; }
     var p7_len = dwlen - 8;
     if (p7_len > AC_MAX_P7) { return 0 - 1; }
@@ -1530,7 +1534,8 @@ fn authenticode_pe_verify_chain_ex(pe, pe_len, root_der, root_len, now_unix, out
 # entropy source is consulted and the output is reproducible.
 #
 # NOTE ON FIRMWARE SUPPORT: UEFI Secure Boot implementations overwhelmingly
-# expect RSA. This variant exists because the issue scopes it and because
+# expect RSA, and EDK2 enrolls no other certificate in PK, KEK or db (its
+# CheckSignatureListFormat wants an RSA key in each). This variant exists because the issue scopes it and because
 # AGNOS-internal verification (gnoboot verifying a kernel with sigil on both
 # ends) is not bound by firmware's algorithm set. Use the RSA path for
 # anything a third-party firmware must accept.

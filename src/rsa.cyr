@@ -43,7 +43,7 @@
 # Reported by agnosai (100 sandhi pool workers over 63 lanes). Measured there:
 # **888 of 400,000 forged signatures ACCEPTED** (~1 in 450) and 281,965 of
 # 400,000 valid ones rejected, reproduced three times independently. See
-# docs/development/issues/.
+# docs/development/issues/archive/2026-08-08-rsa-verify-shared-lane-accepts-forged-signature.md.
 #
 # The premise that forced banking was **quirk #1 — "function-scope `var X[N]`
 # arrays are static globals" — and it is STALE.** Verified under cyrius 6.3.5;
@@ -58,12 +58,13 @@
 # which is the signal that a local really did become shared. **Re-verify that probe before relying on quirk #1 anywhere
 # else in this tree.**
 #
-# Now function-scope (per-call, therefore per-thread, no lane, no ceiling):
-#   `_rsa_recover_em`      n/s/m       3x512 = 1,536 B   (1.3% of budget)
-#   `_rsa_pkcs1v15_check`  em/expected 2x512 = 1,024 B   (0.8%)
+# Now function-scope (per-call, therefore per-thread, no lane, no ceiling;
+# sizes since 3.14.0, when verify grew to RSA-8192):
+#   `_rsa_recover_em`      n/s/m      3x1024 = 3,072 B   (2.5% of budget)
+#   `_rsa_pkcs1v15_check`  em/expected 2x1024 = 2,048 B  (1.7%)
 #   `rsa_pkcs1v15_verify_sha256/384`   64+24 =    88 B   (0.07%)
-#   `rsa_pkcs1v15_sign_sha256/384`     64+24 =    88 B   (0.07%)   [3.12.6]
-#   the ENTIRE PSS workspace (14 buffers)   4,664 B      (3.8%)    [3.12.6]
+#   `_rsa_pkcs1v15_sign_msg`           64+24 =    88 B   (0.07%)   [3.12.6]
+#   the ENTIRE PSS workspace (14 buffers)   6,640 B      (5.4%)    [3.12.6]
 #
 # ⚠ **3.12.6 IS A SECURITY FIX, NOT A CLEANUP — PSS VERIFY HAD THE SAME
 # AUTHENTICATION BYPASS 3.12.3 FIXED FOR v1.5.** With the workspace banked and
@@ -94,9 +95,10 @@
 # the same defect as the v1.5 verify bypass above, and it would have waved
 # through the faulty signature the guard exists to catch.
 #
-# Now function-scope, adding to the list above (sizes as of 3.14.1):
+# Now function-scope, adding to the list above (sizes as of 3.15.0):
 #   `_rsa_raw_sign`        10 buffers  5,120 B   (4.2% of budget)
-#   `_rsa_crt_modexp`      12 buffers  3,584 B   (2.9%)
+#   `_rsa_crt_modexp`      13 buffers  3,840 B   (3.1%)
+#   `_rsa_full_modexp`     d             512 B   (0.4%)
 #   `_rsa_gen_blind`        6 buffers  3,072 B   (2.5%)
 #   `_rsa_pkcs1v15_sign`   em            512 B   (0.4%)
 #
@@ -1031,11 +1033,12 @@ fn _rsa_pss_hash(hid, msg, msg_len, out): i64 {
 # they need no wipe — only privacy. The SECRET residue is `_rsa_raw_sign`'s,
 # wiped in its own frames and by the sign entry points' stack burn.
 #   `_rsa_mgf1`            seedc/blk       136 B   (shared by sign + verify)
-#   `_rsa_emsa_pss_verify` dbmask/db/M'/H  1,688 B
-#   `_rsa_pss_verify`      EM + mHash        576 B
+#   `_rsa_emsa_pss_verify` dbmask/db/M'/H  3,152 B
+#   `_rsa_pss_verify`      EM + mHash      1,088 B
 #   `_rsa_pss_sign`        6 buffers       2,264 B
 # 12 banked globals deleted = 196,096 B (191.5 KiB) of .bss, replaced by 14
-# function-scope buffers totalling 4,664 B per call.
+# function-scope buffers totalling 6,640 B per call (4,664 B until 3.14.0
+# sized verify for RSA-8192).
 
 # MGF1 (RFC 8017 §B.2.1) with the id-`hid` hash. Writes `mask_len` bytes
 # of mask to `mask_out`. seed is `seed_len` bytes.

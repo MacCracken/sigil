@@ -35,7 +35,7 @@ data **10,779,648 → 785,408 bytes**, a reduction of **9,994,240**.
 
 ## Why it mattered
 
-Sigil's banked scratch is declared as `var X[N * SIGIL_CRYPTO_BANKS]` with a
+Sigil's banked scratch was declared as `var X[N * SIGIL_CRYPTO_BANKS]` with a
 comment stating the intended footprint — e.g.:
 
 ```
@@ -43,7 +43,7 @@ var _bn_mont_r2src[66560];  # 1040 * SIGIL_CRYPTO_BANKS  (2^(128*limbs) src)
 ```
 
 That buffer did not occupy 66,560 bytes. It occupied **532,480**. Every such
-comment in the tree understates its global by 8×, which is how the library
+comment in the tree understated its global by 8×, which is how the library
 accumulated **9.53 MiB** of `.bss` that nobody had costed. The 3.9.6 decision to
 widen `SIGIL_CRYPTO_BANKS` from 8 to 64 was recorded as growing static scratch
 "~14 MB (lazy zero-pages; informational)" — that figure was right, but it was
@@ -63,13 +63,15 @@ right for a reason nobody had identified.
   AES-NI / SHA-NI self-test buffers), or localise it. (The banked code this
   warning was written for, `&X + cbank() * N`, was retired at 3.14.0.)
 
-## Remaining exposure
+## Remaining exposure — closed at 3.14.0
 
-The symmetric and EC scratch (`sha256`, `sha512`, `hmac`, `hkdf`, `aes_gcm`,
-`chacha20`, `poly1305`, `ecdsa_p256`, `ecdsa_p384`, `ed25519`, `x25519`,
-`argon2`, `blake2b`, `tls12_prf`) is still banked and therefore still paying
-the 8× multiplier. That is the bulk of the 785,408 bytes that remain, and
-localising it is the natural follow-on to 3.12.9 — tracked in the roadmap.
+After 3.12.9 the symmetric and EC scratch (`sha256`, `sha512`, `hmac`, `hkdf`,
+`aes_gcm`, `chacha20`, `poly1305`, `ecdsa_p256`, `ecdsa_p384`, `ed25519`,
+`x25519`, `argon2`, `blake2b`, `tls12_prf`) was still banked and therefore still
+paid the 8× multiplier. That was the bulk of the 785,408 bytes that remained.
+3.12.10 moved Argon2's working lane to the caller's arena, and 3.14.0 retired the
+banking itself ([ADR 0010](../adr/0010-retire-the-crypto-lanes.md)). The rule
+above still holds for every file-scope `var X[N]` that is left.
 
 ## See also
 

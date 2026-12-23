@@ -44,16 +44,17 @@ fn _nmul64(a, b, out_lo, out_hi): i64   // both halves, through pointers
 fn _nmul64_hi(a, b): i64                // high half only, returned in rax
 ```
 
-`_nmul64` suits `bignum.cyr`, whose CIOS loop already owns a banked 16-byte
-`lo||hi` slot (`_bn_m64`).
+`_nmul64` suits `bignum.cyr`, whose CIOS loop already owns a 16-byte `lo||hi`
+slot: a stack local since 3.12.9, the banked `_bn_m64` before.
 
 `_nmul64_hi` exists because of **note 001**. `u256_mul_full` /
 `_u256_mul_full_schoolbook` (`bigint_ext.cyr`) and `u384_mul_full`'s callers
 run on the **Ed25519 parallel batch-verify path**, and are documented
-thread-safe by having *no static scratch at all*. Receiving a pointer-form
-result would need a `var lo[8]` — which is a function-scope STATIC GLOBAL
-(note 001), reintroducing exactly the race 3.9.7 spent a cycle removing.
-Returning a scalar sidesteps it: scalar `var x = …` locals ARE per-call.
+thread-safe by having *no static scratch at all*. When it was written, receiving
+a pointer-form result was taken to need a `var lo[8]` that is a function-scope
+STATIC GLOBAL, reintroducing exactly the race 3.9.7 spent a cycle removing. Under
+today's compiler such an array is per call (note 001). Returning a scalar needs
+no buffer either way.
 
 Its callers pair it with a plain `a * b` for the low half. That is exact, not
 an approximation: cyrius's `*` on `i64` is a wrapping multiply, and the low
@@ -121,8 +122,10 @@ So on the secret-operand paths — RSA's secret-exponent ladder, ECDSA P-384's
 signing nonce — the native path both removes two data-dependent branches and
 runs faster. There is no side-channel cost to weigh against the speed-up.
 
-The aarch64 fallback (`_nmul64_hi_sw`) keeps the old branchy shape; on that
-target the posture is unchanged from 3.12.1, not worsened.
+The aarch64 fallback (`_nmul64_hi_sw`) kept the old branchy shape until 3.13.8.
+It has been branch-free since then, because the constant-time EC engine
+(`src/ec_ct.cyr`) multiplies secret operands through it on that target
+([note 004](004-secret-ec-scalars-run-on-ec-ct.md)).
 
 ## Measured effect (3.12.2, x86-64)
 

@@ -100,6 +100,10 @@ implementation follows the referenced standard:
 - **HKDF-SHA256** — RFC 5869, `src/hkdf.cyr`
 - **ECDSA P-256 / P-384 deterministic signing** — RFC 6979,
   `src/ecdsa_sign.cyr`
+- **ECDH P-256 / P-384** (key generation + shared secret) —
+  SEC 1, NIST SP 800-56A rev. 3, FIPS 186-5 A.2.1,
+  `src/ecdh.cyr`, on the constant-time engine `src/ec_ct.cyr`
+  that ECDSA signing also runs on (3.13.8)
 - **HMAC-SHA384 / HKDF-SHA384** — RFC 2104 / RFC 5869,
   `src/hmac_sha384.cyr`, `src/hkdf_sha384.cyr`
 - **TLS 1.2 PRF** (P_SHA256 / P_SHA384) — RFC 5246 §5,
@@ -130,10 +134,15 @@ implementation follows the referenced standard:
   back-compat no-op; needs `lib/keccak.cyr`)
 - **X.509 parser + chain walker** — minimal subset (P-256 /
   P-384 / Ed25519 / RSA SPKIs, an RSA key of at least 2,048 bits
-  since 3.15.0; chain links dispatch to
-  ECDSA-SHA256/384/512, Ed25519, or `rsa_pkcs1v15_verify_sha256/384`
-  per the issuer key), `src/x509.cyr`
+  since 3.15.0; chain links verify ECDSA-SHA256/384/512, Ed25519,
+  RSA PKCS#1 v1.5 with SHA-256/384/512, or RSASSA-PSS with
+  SHA-256/384, each only under an issuer key of that type),
+  `src/x509.cyr`
 - **PEM decoder** — RFC 4648 base64, `src/pem.cyr`
+- **CMS / PKCS#7 SignedData** (verify) — RFC 5652, `src/cms.cyr`
+  (3.14.3): RFC 3161 timestamp tokens and detached signatures, one
+  signer. Revocation is not checked, and what the signed content
+  means is the caller's to check
 - **Authenticode PE signing and verification** —
   `src/authenticode.cyr`: the Authenticode SHA-256 image digest,
   a bottom-up definite-length DER encoder, PKCS#7 / CMS
@@ -141,7 +150,11 @@ implementation follows the referenced standard:
   `authenticode_pe_verify` / `_verify_ex` / `_verify_chain` /
   `_verify_chain_ex`, which accept both sigil's own output and
   third-party binaries (CMS signedAttrs with the `0xA0` → `0x31`
-  re-tag, `sha256WithRSAEncryption`). Signing is RSA PKCS#1 v1.5
+  re-tag, `sha256WithRSAEncryption`). A file with several
+  signatures, or with padding counted in `dwLength`, is refused;
+  Microsoft-signed shims have one or the other. The `_chain` forms
+  use no intermediate certificate: the given root must have issued
+  the signer itself. Signing is RSA PKCS#1 v1.5
   or, via `authenticode_pkcs7_sign_p256` /
   `authenticode_pe_sign_p256`, ECDSA P-256 with RFC 6979
   deterministic nonces
@@ -194,11 +207,20 @@ of cryptographic and parsing code at **0 CRITICAL / 0 HIGH /
 0 MEDIUM** findings. The LOW findings of the bump-allocator
 per-call-lifetime shape were **resolved at 3.7.3** via the
 caller-scratch `_into` API — the **audit floor cleared 8 → 0**
-and has held empty through **3.12.2**. Every audit since has
-resolved its findings in-cycle, so nothing is carried forward:
+and was empty again at **3.12.2**. Between those two releases the
+audits resolved their findings in-cycle, except that 3.9.6 left
+three for 3.9.7, which closed them:
 3.9.6 (the concurrent-TLS-handshake crash), 3.9.7 (F1 MEDIUM
 latent DER-wrapper race, F2 LOW RSA-sign secret-residue), and
 3.12.2 (below).
+
+That no longer holds: the 3.14.1 audit left some findings open by
+the maintainer's decision. Work that others still need is in the
+[roadmap](docs/development/roadmap.md), with the finding's ID in
+brackets. The accepted ones are listed under
+[Known timing exceptions](#known-timing-exceptions) and in the
+roadmap's
+[Accepted residuals](docs/development/roadmap.md#accepted-residuals).
 
 **3.10.1** fixed a memory-safety defect in the same module the
 3.12.2 findings touch: `authenticode_pe_hash` read the 2-byte PE

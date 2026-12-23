@@ -80,12 +80,9 @@ free number when written (the numbers they carried here were claimed by 003,
 
 - `preprocessor-output-cap` — quirk #8, the cap that
   motivated ADR 0002.
-- `stdlib-thread-safety-floor` — quirk #7, the
-  alloc/hashmap/vec thread-safety floor that motivates 3.5's
-  caller-scratch architecture.
-- `fixup-cap-and-init-block-sizes` — quirk #5, the
-  16384-entry cap that explains the AES-GCM S-box decode-from-
-  hex pattern.
+- `stdlib-thread-safety-floor` — quirk #7: `vec` and `hashmap`
+  take no lock, so one that threads share must not be changed
+  concurrently. (The allocators are thread-safe now.)
 
 When a reader hits one of these from a grep result without
 CLAUDE.md context, promote it to a numbered note in this dir.

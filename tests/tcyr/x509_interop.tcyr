@@ -1,0 +1,176 @@
+# x509_interop.tcyr — sigil 3.15.3: certificates real CAs issue that sigil refused.
+#   subjectAltName, critical   RFC 5280 §4.2.1.6 requires it to be critical when the subject is
+#                              empty, and Let's Encrypt's short-lived certificates have no subject.
+#                              Until 3.15.3 x509_parse counted it as an unknown critical extension.
+#   RSA with no parameters     sha256 / 384 / 512WithRSAEncryption without the NULL. RFC 4055 §5:
+#                              "Implementations MUST accept the parameters being absent as well as
+#                              present". Five Izenpe CAs valid to 2037 are signed so. (SHA-1, which
+#                              that sentence does not cover, is parsed the same way, never verified.)
+#
+# Fixtures: tests/data/x509_interop/ — gen.py makes them (OpenSSL signs, sigil has no part in it),
+# README.md holds OpenSSL 4.1.1's verdict on each and where the real_* ones come from.
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/string.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "src/sha512.cyr"
+include "src/sha384.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/bignum.cyr"
+include "src/ed25519.cyr"
+include "src/ecdsa_p256.cyr"
+include "src/ecdsa_p384.cyr"
+include "src/x509.cyr"
+include "src/rsa.cyr"
+
+var NOW = 1800000000;       # 2027-01-15, inside every made fixture's window
+var LE_NOW = 1798200000;    # 2026-12-25 12:00:00 UTC, inside the Let's Encrypt leaf's 160 hours
+
+# Parse tests/data/x509_interop/<name>.hex into a fresh cert; 0 when it does not parse. A file that
+# cannot be read stops the run, so a missing fixture never counts as a refused one.
+fn _load(name): i64 {
+    var dir = "tests/data/x509_interop/";
+    var dl = strlen(dir);
+    var nl = strlen(name);
+    var path = alloc(dl + nl + 5);
+    memcpy(path, dir, dl);
+    memcpy(path + dl, name, nl);
+    memcpy(path + dl + nl, ".hex", 5);
+    var hl = 0;
+    var hex = file_read_whole(path, &hl);
+    if (hex == 0) {
+        assert(0, name);
+        sys_exit(assert_summary());
+    }
+    while (hl > 0) {
+        var c = load8(hex + hl - 1) & 0xFF;
+        if (c != 10) {
+            if (c != 13) { break; }
+        }
+        hl = hl - 1;
+    }
+    var der = hex_decode(hex, hl);
+    var cert = x509_cert_alloc();
+    if (x509_parse(der, hl / 2, cert) != 1) { return 0; }
+    return cert;
+}
+
+# x509_verify_chain(leaf, mids[0 .. n), root, now), root side first; -1 when the leaf did not parse.
+fn _chain(leaf, mids, n, root, now): i64 {
+    if (leaf == 0) { return 0 - 1; }
+    return x509_verify_chain(leaf, mids, n, root, now);
+}
+
+# The same for a leaf directly under its root, by fixture name.
+fn _under(leaf, root): i64 {
+    return _chain(_load(leaf), 0, 0, _load(root), NOW);
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+
+    test_group("a real Let's Encrypt chain: empty subject, critical subjectAltName");
+    var leaf = _load("real_le_leaf");
+    var ye1 = _load("real_le_ye1");
+    var ye = _load("real_le_root_ye");
+    var x2 = _load("real_isrg_root_x2");
+    assert(leaf != 0, "valid.x2.test-certs.letsencrypt.org's certificate parses");
+    assert(ye1 != 0, "its issuer, YE1, parses");
+    assert(ye != 0, "Root YE parses");
+    assert(x2 != 0, "ISRG Root X2 parses");
+    var mids[16];
+    store64(&mids, ye);
+    store64(&mids + 8, ye1);
+    assert_eq(_chain(leaf, &mids, 2, x2, LE_NOW), 1, "ISRG Root X2 -> Root YE -> YE1 -> leaf verifies");
+    assert_eq(_chain(leaf, &mids, 2, x2, LE_NOW + 604800), 0, "  ...and not a week later");
+
+    test_group("critical subjectAltName");
+    assert_eq(_under("san_crit_empty_dn", "ec_root"), 1, "empty subject, critical subjectAltName: verifies");
+    assert_eq(_under("san_crit_cn", "ec_root"), 1, "a subject too: verifies");
+    assert_eq(_under("san_crit_forms", "ec_root"), 1, "one name of each of seven forms: verifies");
+
+    assert_eq(_under("san_crit_only_email", "ec_root"), 1, "a Windows logon name and an e-mail address: verifies");
+    assert_eq(_under("san_crit_only_uri", "ec_root"), 1, "  ...and a URI");
+    assert_eq(_under("san_crit_only_ip4", "ec_root"), 1, "  ...and an IPv4 address");
+    assert_eq(_under("san_crit_only_ip6", "ec_root"), 1, "  ...and an IPv6 address");
+
+    test_group("critical subjectAltName: no name that can be processed (RFC 5280 §4.2)");
+    assert_eq(_load("san_crit_unread"), 0, "only the five forms nothing here reads: REFUSED (OpenSSL accepts it)");
+    assert_eq(_load("san_crit_no_address"), 0, "three empty names and a 5-byte iPAddress: REFUSED (OpenSSL accepts it)");
+    assert_eq(_under("san_plain_unread", "ec_root"), 1, "a logon name alone, not critical: verifies, as before");
+
+    test_group("critical subjectAltName: understood means well formed (RFC 5280 §4.2.1.6)");
+    assert_eq(_load("san_crit_empty_list"), 0, "no name in the list: REFUSED (OpenSSL accepts it)");
+    assert_eq(_load("san_crit_not_seq"), 0, "a NULL for a value: REFUSED");
+    assert_eq(_load("san_crit_no_value"), 0, "an empty value: REFUSED");
+    assert_eq(_load("san_crit_trailing"), 0, "bytes after the list: REFUSED (OpenSSL accepts it)");
+    assert_eq(_load("san_crit_bad_tag"), 0, "a second name that is no GeneralName: REFUSED");
+    assert_eq(_load("san_crit_overrun"), 0, "a second name longer than the list: REFUSED");
+    assert_eq(_load("san_crit_set"), 0, "a SET where the SEQUENCE belongs: REFUSED");
+    assert_eq(_load("san_crit_name_constructed"), 0, "a dNSName marked constructed: REFUSED");
+    assert_eq(_load("san_crit_name_form9"), 0, "a name of form [9]: REFUSED");
+    assert_eq(_load("san_crit_name_class"), 0, "a name whose tag is not context-specific: REFUSED");
+    assert_eq(_load("san_crit_two_values"), 0, "a second value in the same extension: REFUSED");
+    assert_eq(_load("san_crit_then_null"), 0, "a NULL after the value: REFUSED");
+    assert_eq(_load("san_crit_twice"), 0, "two of them: REFUSED");
+    assert_eq(_load("san_crit_and_unknown"), 0, "an unknown critical extension beside it: still REFUSED");
+    assert_eq(_under("san_plain_bad_tag", "ec_root"), 1, "a malformed one that is not critical: ignored, as before");
+
+    test_group("critical subjectAltName: an issuer's nameConstraints still bind its names");
+    var mid = _load("nc_ca");
+    var arr[8];
+    store64(&arr, mid);
+    assert_eq(_chain(_load("nc_leaf_in"), &arr, 1, _load("ec_root"), NOW), 1, "host.example under example: verifies");
+    assert_eq(_chain(_load("nc_leaf_out"), &arr, 1, _load("ec_root"), NOW), 0, "host.test under example: REFUSED");
+
+    test_group("a real Izenpe CA: sha256WithRSAEncryption with no parameters");
+    var ca = _load("real_izenpe_tecnica");
+    var iz = _load("real_izenpe_root");
+    assert(ca != 0, "CA Tecnica (valid to 2037) parses");
+    assert(iz != 0, "Izenpe.com parses");
+    if (ca != 0) {
+        assert_eq(x509_cert_sig_algo(ca), X509_SIG_RSA_SHA256, "  ...as RSA with SHA-256");
+        assert_eq(_x509_verify_link(ca, iz), 1, "  ...and its signature verifies under Izenpe.com");
+        assert_eq(_x509_verify_link(ca, x2), 0, "  ...and not under another root");
+    }
+
+    test_group("RSA PKCS#1 v1.5 signature algorithm: absent or NULL, the same in both copies");
+    assert_eq(_under("rsa_sha256_null", "rsa_root"), 1, "SHA-256, NULL: verifies");
+    assert_eq(_under("rsa_sha256_absent", "rsa_root"), 1, "SHA-256, absent: verifies");
+    assert_eq(_under("rsa_sha384_absent", "rsa_root"), 1, "SHA-384, absent: verifies");
+    assert_eq(_under("rsa_sha512_absent", "rsa_root"), 1, "SHA-512, absent: verifies");
+    assert_eq(_under("rsa_absent_badsig", "rsa_root"), 0, "absent, one signature bit changed: REFUSED");
+    assert_eq(_under("rsa_sha1_absent", "rsa_root"), 0, "SHA-1, absent: parses and never verifies, as with a NULL");
+    assert_eq(_load("rsa_absent_inner"), 0, "absent in the signed copy, NULL outside: REFUSED");
+    assert_eq(_load("rsa_absent_outer"), 0, "NULL in the signed copy, absent outside: REFUSED");
+    assert_eq(_load("rsa_absent_outer_longform"), 0, "  ...and with both copies of one length: REFUSED");
+    assert_eq(_load("rsa_null_len1"), 0, "a NULL whose length says 1: REFUSED");
+    assert_eq(_load("rsa_octets"), 0, "an OCTET STRING for a parameter: REFUSED (OpenSSL accepts it)");
+
+    test_group("Ed25519: no parameters, ever (RFC 8410 §3)");
+    assert_eq(_under("ed25519_absent", "ed25519_root"), 1, "absent: verifies");
+    assert_eq(_load("ed25519_null"), 0, "a NULL: REFUSED (OpenSSL accepts it)");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

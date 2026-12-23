@@ -14,7 +14,7 @@
 #     scratch (GHASH/CTR state, Poly1305 blocks, one-time keys);
 #   - the per-worker BANKS existed but no TLS consumer ever called
 #     crypto_bank_set, so every concurrent handshake collided on bank 0.
-# See docs/development/issues/2026-06-28-concurrent-tls-handshake-global-
+# See docs/development/issues/archive/2026-06-28-concurrent-tls-handshake-global-
 # scratch-race.md and ADR 0007.
 #
 # 3.9.6 makes cbank() AUTO-ASSIGN a private lane to each thread on first use
@@ -24,9 +24,10 @@
 # each recompute a deterministic slice of the handshake + record crypto
 # (ed25519_sign, HKDF-SHA384, HKDF-SHA256, SHA-384 transcript, AES-256-GCM
 # round-trip, ChaCha20 stream + Poly1305 MAC) in a tight loop. The
-# chacha20poly1305 AEAD *wrapper* is intentionally excluded — its `_cp_tag`
-# `fl_alloc` mac_data buffer is deferred to 3.9.7 (the underlying ChaCha20 +
-# Poly1305 primitives it composes ARE banked + tested here). If any two threads
+# chacha20poly1305 AEAD *wrapper* is not run here: at 3.9.6 its `_cp_tag`
+# still had an `fl_alloc` mac_data buffer, which 3.9.7 removed.
+# chacha20poly1305_lane_race.tcyr runs the wrapper from several threads (the
+# ChaCha20 + Poly1305 primitives it composes are tested here). If any two threads
 # aliased a lane (a banking bug, or the old bank-0 collision) the concurrent
 # results would be corrupted and differ from the serial reference. The
 # byte-for-byte equality check is the race detector. (3.14.0 retired the lanes:
@@ -101,8 +102,7 @@ var _e_cct    = 0;
 var _e_ctag   = 0;
 
 # Recompute one slot's handshake + record crypto slice into the supplied
-# buffers. No `var X[N]` locals here (those would be shared statics, quirk #1)
-# — only the banked primitives + distinct caller buffers are touched.
+# buffers: only sigil's primitives and buffers distinct per slot are touched.
 fn _h_compute(idx, sig, okm384, okm256, th, gct, gtag, cct, ctag): i64 {
     ed25519_sign(_h_sks + idx * 64, _h_msgs + idx * 32, 32, sig);
     hkdf_sha384(_h_salt, 16, _h_ikm + idx * 32, 32, _h_info, 8, okm384, 48);
@@ -113,9 +113,8 @@ fn _h_compute(idx, sig, okm384, okm256, th, gct, gtag, cct, ctag): i64 {
       0, 0, _h_apt + idx * 32, 32, gct, gtag);
     # ChaCha20 stream (banked 3.8.0) + Poly1305 MAC (banked 3.9.6) — the
     # fixed primitives. NOTE: the chacha20poly1305_encrypt AEAD *wrapper* is
-    # deliberately NOT exercised here — its `_cp_tag` `fl_alloc` mac_data
-    # buffer is the one remaining concurrent-path allocator, deferred to
-    # 3.9.7 (see ADR 0007 / roadmap). Driving these two primitives directly
+    # NOT exercised here; chacha20poly1305_lane_race.tcyr runs it from
+    # several threads (see the header). Driving these two primitives directly
     # race-tests everything 3.9.6 fixed on the ChaCha path.
     chacha20_xor(_h_akey + idx * 32, _h_anonce + idx * 12, 1,
       _h_apt + idx * 32, 32, cct);

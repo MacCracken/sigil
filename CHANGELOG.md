@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.3] - 2026-12-22
+
+Two kinds of certificate that real CAs issue and sigil refused now parse, and the closeout of 3.15.x. No certificate that 3.15.2
+accepts is refused, no public function changes, and the pin stays cyrius 6.8.0. A cyrius program gets this when cyrius next folds
+sigil; the copy in 6.8.0 is 3.14.10.
+
+### Fixed
+
+- **A critical subjectAltName no longer refuses a certificate.** RFC 5280 §4.2.1.6 requires it to be critical when the subject is
+  empty, and Let's Encrypt's short-lived certificates (160 hours) have no subject. sigil counted it as an unknown critical extension,
+  so a cyrius HTTPS client could not connect to a server that has one. With this version in cyrius 6.8.0's library, its client
+  connects to both of Let's Encrypt's test servers for such certificates, over TLS 1.2 and 1.3.
+  - A critical one must be well formed: one list, nothing after it, every name's tag and length valid.
+  - It must also hold at least one non-empty e-mail address, DNS name or URI, or an IPv4 or IPv6 address. RFC 5280 §4.2 says to
+    refuse critical data that cannot be processed, and neither sigil nor cyrius reads the other forms. Go draws the same line;
+    OpenSSL accepts any form.
+  - An issuer's nameConstraints bind its names as before. Whether one of them is the host a program wanted is still the program's
+    check, and `cms_verify` does not look at the signer's names.
+  - One that is not critical is treated as before.
+- **RSA signature algorithms without parameters are accepted.** sha256, sha384 and sha512WithRSAEncryption may come with a NULL or
+  with nothing, and RFC 4055 §5 says a verifier MUST take both. sigil insisted on the NULL. That refused 14 of 10,472 published CA
+  certificates, among them five Izenpe CAs valid to 2037.
+  - The certificate's two copies must still be the same bytes, so no certificate gains a second encoding.
+  - It holds for a CMS SignerInfo too, as RFC 5754 §3.2 requires: such a message was refused at parse and verifies now.
+  - SHA-1 without parameters is parsed as SHA-1 with them is, and never verified. Ed25519 still takes none (RFC 8410 §3).
+- **`alog_load` no longer crashes when memory runs out** (LOW). It wrote an event through address 0 when the allocation for it was
+  refused. It skips that line now. Found by the closeout's security scan; older than 3.15.
+
+⚠ A program that skips certificates it cannot parse can take a different path now. `cms_verify` uses the first certificate that
+matches the signer, and cyrius's TLS client follows the first intermediate that signs the leaf. If that one was skipped until now,
+and is expired or leads to an untrusted root, the message or chain is refused. The same certificate with a NULL, or with a
+subjectAltName that is not critical, was already refused in that place, and OpenSSL refuses the CMS messages too. None of the
+published CA certificates is such a case.
+
+### Added
+
+- `tests/tcyr/x509_interop.tcyr`, on certificates from Let's Encrypt and Izenpe and on 44 made by `tests/data/x509_interop/gen.py`
+  with Python's standard library and OpenSSL. OpenSSL's verdict on each is in the README beside them. `fuzz_x509` starts from four
+  of them too.
+- `tests/tcyr/unreached_api.tcyr` runs 38 public functions that nothing in the repository had executed, among them
+  `luks_generate_key`, `luks_zeroize_key`, `authenticode_pkcs7_sign_p256` and accessors of SEV-SNP reports and TDX quotes. No
+  fault was found in them.
+
+### Closeout of 3.15.x
+
+[The audit](docs/audit/2026-12-22-3.15.3-audit.md) has the details.
+
+- **Consumers:** the 16 that compile sigil in give the same test results with 3.15.2 and with this version, but for a few timing and
+  thread rows in bote that fail now and then with any version. The 92 of cyrius's own tests that use sigil pass with both.
+- **Other machines:** the whole suite ran on aarch64 Linux, arm64 and x86_64 macOS and Windows. Three timing rows failed beside other
+  tests and passed alone.
+- **Speed**, against 3.14.11 on the same machine and compiler, the best of six runs each: none of 55 benchmarks is more than 1.4%
+  slower, which is noise. Hex-encoding 32 bytes takes 26% less time, the schoolbook RSA-2048 verify 18% less and a batch of 64
+  verifications 9.5% less. All 110 numbers are in `benches/history.csv`.
+- **Unused code:** 19 functions have no caller in sigil or in any consumer looked at. They stay in this release and are removed in
+  3.16.0, by decision of the maintainer; [the roadmap](docs/development/roadmap.md) names them.
+- **Documentation:** SECURITY.md said nothing was carried forward from earlier audits, and now points to the accepted residuals and
+  timing exceptions. It also lists ECDH and CMS. `overview.md` names every module. README and SECURITY.md say which
+  signed images the Authenticode verifier refuses. More than 30 comments in `src/` and the tests that were wrong or described
+  earlier versions are corrected.
+- **[The roadmap](docs/development/roadmap.md)** has 3.16.x sized against the code, with the maintainer's decisions for 3.16.0.
+
 ## [3.15.2] - 2026-12-22
 
 The constant-time check now starts at the public functions that take a secret for every algorithm, not only for RSA signing.

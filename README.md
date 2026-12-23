@@ -133,7 +133,7 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 ### Trust engine
 
 - **`types.cyr`** — TrustLevel, TrustPolicy, TrustedArtifact, etc.
-- **`error.cyr`** — SigilError codes, Result pattern
+- **`error.cyr`** — SigilError codes, error objects
 - **`trust.cyr`** — PublisherKeyring, signing, key management
 - **`integrity.cyr`** — file hash measurement and verification
 - **`policy.cyr`** — revocation lists and CRL
@@ -145,8 +145,8 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 ### TEE remote attestation (3.2.x + 3.4 cycles)
 
 - **`x509.cyr`** — minimal X.509 cert parser + chain walker (P-256, P-384,
-  RSA and Ed25519 SPKIs; ECDSA-SHA256/384/512, RSA-PKCS#1-SHA256/384 and
-  Ed25519 chain-link signatures)
+  RSA and Ed25519 SPKIs; ECDSA-SHA256/384/512, RSA-PKCS#1-SHA256/384/512,
+  RSASSA-PSS-SHA256/384 and Ed25519 chain-link signatures)
 - **`pem.cyr`** — RFC 4648 base64 + PEM block decoder: `pem_decode_certs_into` (all-or-nothing,
   for attestation chains and any caller that wants a specific certificate) and, since 3.13.7,
   `pem_decode_certs_lenient_into` for trust bundles (a malformed block is skipped and counted,
@@ -180,8 +180,12 @@ All cryptography implemented in Cyrius — no external crypto libraries:
   `SignedData`, the `SpcIndirectDataContent`, the Authenticode PE hash, and
   the attribute-certificate-table embed. **3.12.2** added PE *verification*
   (`authenticode_pe_verify` / `_ex` / `_chain` / `_chain_ex`, which also accept
-  third-party CMS `signedAttrs` binaries) and an ECDSA P-256 signer
-  (`authenticode_pkcs7_sign_p256` / `authenticode_pe_sign_p256`, RFC 6979)
+  CMS `signedAttrs` binaries of other signers, but not every one: a file with
+  several signatures or with padding counted in `dwLength` is refused, and
+  Microsoft-signed shims have one or the other. With `_chain`, the given root
+  must have issued the signer itself: no intermediate is used) and an ECDSA P-256 signer
+  (`authenticode_pkcs7_sign_p256` / `authenticode_pe_sign_p256`, RFC 6979), whose
+  certificate EDK2 firmware does not enroll
 - **`efi_sigdb.cyr`** — the enrollment half: `EFI_SIGNATURE_LIST` (`.esl`) from
   an X.509 cert (byte-identical to efitools' `cert-to-efi-sig-list`) and
   `EFI_VARIABLE_AUTHENTICATION_2` (`.auth`) signed enrollment variables for the
@@ -190,8 +194,10 @@ All cryptography implemented in Cyrius — no external crypto libraries:
 ### System integration
 
 - **`tpm.cyr`** — TPM interface (runtime detection, PCR measurement)
-- **`ima.cyr`** — Linux IMA log verification
-- **`secureboot.cyr`** — Secure Boot chain verification
+- **`ima.cyr`** — Linux IMA state: active, measurement count, policy (over `ima_core.cyr`,
+  which reads the measurement lists)
+- **`secureboot.cyr`** — Secure Boot state (over `secureboot_core.cyr`: EFI variables, enrolled
+  keys, module signatures)
 
 ## Architecture overview
 
@@ -422,7 +428,7 @@ against Intel's root, a real AMD Milan report with its KDS chain).
 as the parallel-verify race detector — run mutex-off since 3.6. Tests and
 fuzz harnesses write only inside a private per-run directory under
 `$TMPDIR` (`tests/scratch.cyr`). The whole suite ran on aarch64 Linux, arm64
-and x86_64 macOS and Windows at 3.13.8, 3.13.9 and 3.15.1; other releases ran
+and x86_64 macOS and Windows at 3.13.8, 3.13.9, 3.15.1 and 3.15.3; other releases ran
 at most single tests there (state.md, "Bootstrap / verification hosts"); `sh scripts/cass-rooted-paths.sh` is the planted
 Windows run of `rooted_paths.tcyr`.
 
@@ -479,8 +485,8 @@ PE optional-header magic on a truncated image.
 **v3.11.x — per-primitive distlib profiles + Secure Boot enrollment, CLOSED at
 3.11.1.** 3.11.0 added twelve `[lib.<type>]` profiles so a downstream that only
 needs SHA-256 or ChaCha20-Poly1305 stops dragging the whole crypto suite (CI
-regenerates them all and fails on drift); `[lib.argon2]` joined at 3.12.0, for
-thirteen today. 3.11.1 added `src/efi_sigdb.cyr` — `.esl` signature lists and
+regenerates them all and fails on drift); `[lib.argon2]` joined at 3.12.0 and
+`[lib.cms]` at 3.14.3, for fourteen today. 3.11.1 added `src/efi_sigdb.cyr` — `.esl` signature lists and
 `.auth` signed enrollment variables — so sigil now covers **both halves** of the
 UEFI Secure Boot arc, signing binaries *and* enrolling keys.
 
