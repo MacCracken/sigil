@@ -98,9 +98,13 @@ fn _sigil_fsgsbase(): i64 {
     return 0;
 }
 
-# The calling thread's thread pointer on Linux — %fs's base (x86_64) or TPIDR_EL0 (aarch64), where
-# cyrius keeps a thread's thread-local block: > 0 = the thread has a block, 0 = it has none, -1 =
-# it cannot be read here (x86 without FSGSBASE, another architecture, or not Linux).
+# The calling thread's thread pointer on Linux — %fs's base (x86_64), TPIDR_EL0 (aarch64) or tp
+# (riscv64), where cyrius keeps a thread's thread-local block: > 0 = the thread has a block, 0 = it
+# has none, -1 = it cannot be read here (x86 without FSGSBASE, another architecture, or not Linux).
+#
+# ⚠ riscv64: "it has none" is true at a program's start only if the program cleared tp. Linux leaves
+# tp as the process that called execve had it, an address of that process; it clears the other two
+# registers. cyrius's landing clears it since 6.8.2. qemu-riscv64 starts with 0, so it hides this.
 fn _sigil_tp_base(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     #ifdef CYRIUS_ARCH_X86
@@ -113,7 +117,7 @@ fn _sigil_tp_base(): i64 {
         0x48; 0x89; 0x45; 0xF8;        # mov [rbp-8], rax   ; ret
     }
     return ret;
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     var ret = 0;
     asm {
@@ -121,6 +125,18 @@ fn _sigil_tp_base(): i64 {
         0xA0; 0x83; 0x1F; 0xF8;        # stur x0, [x29, #-8]  ; ret
     }
     return ret;
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    var ret = 0;
+    asm {
+        0x13; 0x05; 0x02; 0x00;        # mv a0, tp
+        0x23; 0x3C; 0xA4; 0xFE;        # sd a0, -8(s0)        ; ret
+    }
+    return ret;
+    #else
+    # No arm for this architecture: -1, below, and the caller asks whether it is the main thread.
+    #endif
+    #endif
     #endif
     #endif
     return 0 - 1;

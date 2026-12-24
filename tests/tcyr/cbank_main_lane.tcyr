@@ -3,7 +3,7 @@
 #
 # Sigil keeps one thread-local slot — since 3.14.0 the handle-less Poly1305 stream's state, before
 # that the thread's crypto lane. On Linux a thread reaches that slot through its thread-pointer
-# register (%fs / TPIDR_EL0). A worker made by thread_create has a block from CLONE_SETTLS, but the
+# register (%fs / TPIDR_EL0 / tp). A worker made by thread_create has a block from CLONE_SETTLS, but the
 # MAIN thread has none until one is installed, and sigil installed it in crypto_tls_main_init —
 # which ran on whichever thread made the FIRST crypto call. When that was a worker:
 #   - the worker's own block was replaced (every other library's slots on it were wiped) and the
@@ -115,7 +115,7 @@ fn _cl_main_block_kept(): i64 {
 }
 
 # Group 3 child: `_sigil_tp_base` must read the register cyrius really keeps the block in — it is
-# hand-encoded (rdfsbase / mrs TPIDR_EL0 into the first local's frame slot), so pin it: 0 on a cold
+# hand-encoded (rdfsbase / mrs TPIDR_EL0 / mv a0, tp into the first local's frame slot), so pin it: 0 on a cold
 # main thread, then the block that holds main's slots, and a worker's own, different block.
 var _cl_s = 0;
 var _cl_w_tp = 0;
@@ -176,11 +176,17 @@ fn main() {
     #endif
 
     # The two groups below test the Linux mechanism: a thread reaches its thread-local block
-    # through the thread pointer, and only the main thread can lack one.
+    # through the thread pointer, and only the main thread can lack one. x86 alone may be unable to read
+    # it; on any other Linux 77 means `_sigil_tp_base` has no arm for the architecture, and is red
+    # (3.16.1: riscv64 had none, and both groups skipped there).
+    var may_skip = 0;
+    #ifdef CYRIUS_ARCH_X86
+    may_skip = 1;
+    #endif
     test_group("a thread-local block the program installed on main survives sigil's first use");
     #ifdef CYRIUS_TARGET_LINUX
     var r2 = _cl_fork(2);
-    if (r2 == 77) {
+    if (r2 == 77 && may_skip == 1) {
         println("  SKIP: the thread pointer cannot be read on this host (x86 without FSGSBASE)");
     } else {
         assert_eq(r2, 0, "main's own slot keeps its value and sigil still works on main");
@@ -193,7 +199,7 @@ fn main() {
     test_group("the thread-pointer probe reads the block cyrius uses");
     #ifdef CYRIUS_TARGET_LINUX
     var r3 = _cl_fork(3);
-    if (r3 == 77) {
+    if (r3 == 77 && may_skip == 1) {
         println("  SKIP: the thread pointer cannot be read on this host (x86 without FSGSBASE)");
     } else {
         assert_eq(r3, 0, "0 on a cold main, then main's block, then a worker's own block");
