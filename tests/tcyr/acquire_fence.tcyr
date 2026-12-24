@@ -1,0 +1,84 @@
+# acquire_fence.tcyr — the fast path of a table built on first use holds its load-acquire barrier on
+# every architecture that needs one (3.16.1).
+#
+# A thread that finds a table published reads the flag and then the table. x86_64 never does two
+# loads out of order; aarch64 and riscv64 may, and then a thread could see the flag set and read a
+# table that is not finished: a wrong hash, a refused good signature. So a barrier stands between the
+# two. Through 3.16.0 it was compiled for aarch64 alone, and an architecture sigil did not name lost
+# it without a word (cyrius's issue 2026-12-23-five-folds-leave-a-third-architecture-out-of-38-ladders).
+#
+# No test on one machine can be relied on to show the reordering, and an emulator does none. So this
+# one counts the barrier's calls: it defines `atomic_fence` again, and the last definition is the one
+# every caller gets (the compiler warns of the second one, here on purpose). The flags are set by
+# hand: only the path of a table that is already published is under test. One thread, so nothing here
+# needs the barrier itself.
+#
+# x86_64 must take none, any other architecture one a call. CI runs it on x86_64 and, as bytecode for
+# cxvm, on a target that is neither x86_64 nor aarch64.
+
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/sakshi.cyr"
+include "lib/chrono.cyr"
+include "lib/thread_local.cyr"
+include "src/crypto_scratch.cyr"
+include "src/mul64.cyr"
+include "src/types.cyr"
+include "src/error.cyr"
+include "lib/random.cyr"
+include "src/random.cyr"
+include "src/sha256.cyr"
+include "src/hex.cyr"
+include "lib/ct.cyr"
+include "src/sha512.cyr"
+include "src/u256.cyr"
+include "src/bigint_ext.cyr"
+include "src/ed25519.cyr"
+
+var _af_calls = 0;
+fn atomic_fence(): i64 {
+    _af_calls = _af_calls + 1;
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var want = 1;
+    #ifdef CYRIUS_ARCH_X86
+    want = 0;
+    #endif
+
+    test_group("the count sees a barrier (anti-vacuous)");
+    var flag = 1;
+    _af_calls = 0;
+    _sigil_once_publish(&flag);
+    assert_eq(_af_calls, 1, "publishing a table takes one, on every architecture");
+    assert_eq(flag, 2, "and the table is published");
+
+    test_group("a published table is read behind a barrier, but on x86_64");
+    _af_calls = 0;
+    assert_eq(_sigil_once_acquired(), 0, "_sigil_once_acquired answers 0");
+    assert_eq(_af_calls, want, "_sigil_once_acquired: the barrier of every table built through _sigil_once_*");
+
+    _sha512_inited = 2;
+    _af_calls = 0;
+    assert_eq(sha512_global_init(), 0, "sha512_global_init answers 0");
+    assert_eq(_af_calls, want, "sha512_global_init: the barrier in front of K[0..79]");
+
+    _ed25519_inited = 2;
+    _af_calls = 0;
+    assert_eq(ed25519_init(), 0, "ed25519_init answers 0");
+    assert_eq(_af_calls, want, "ed25519_init: the barrier in front of the curve constants and the comb");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);
