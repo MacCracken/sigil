@@ -327,7 +327,7 @@ The exceptions:
 
 - **AES in software** looks up its S-box by key and state bytes.
   The key schedule does so on every machine. The cipher itself does
-  so wherever AES-NI is not used: every aarch64 machine, an x86-64
+  so wherever AES-NI is not used: every aarch64 and riscv64 machine, an x86-64
   one without AES-NI, and a direct call to `aes256_encrypt_block` /
   `aes128_encrypt_block` with a key schedule that is not 16-byte
   aligned. Where a co-located attacker matters, use

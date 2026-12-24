@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.1] - 2026-12-23
+
+The parts of sigil written for one processor are complete for a third one, 64-bit RISC-V (riscv64). It had lost three memory
+barriers without a word. The pin moves to cyrius 6.8.1. No public function changes, and on x86_64, aarch64, Windows, macOS and agnos
+every bundle compiles to the same bytes as 3.16.0's (cyrius's own bytecode gains three calls that do nothing there). For cyrius
+6.8.2, which is planned to ship the riscv64 compiler in its archive.
+
+### Fixed
+
+- **A thread on riscv64 could have read a table that another thread was still building.** The first call of SHA-512, Ed25519 or an
+  elliptic-curve function builds a table and marks it ready. Later calls look at the mark and then use the table, and a barrier keeps
+  the processor from reading the table first. That barrier was compiled for aarch64 alone. riscv64 may reorder those reads too, so a
+  wrong hash or a refused good signature was possible. Three places had it: `_sigil_once_acquired`, which stands in front of
+  most of sigil's tables, `sha512_global_init` and `ed25519_init`. The barrier is there now on every architecture but x86_64, which never
+  reorders two reads. This was read in the code and never seen: the one riscv64 machine here runs in order. No released cyrius
+  compiles sigil for riscv64: sakshi 2.7.2 does not build there.
+- **On riscv64 sigil finds out whether a thread already has its thread-local block.** It could not read the thread pointer there, so
+  the first use of a Poly1305 stream without a handle on the main thread replaced a block that the program had installed itself, and
+  with it the values in it.
+  - ⚠ This is right only in a program that starts with that register at 0. Linux leaves it on riscv64 as the calling process had it, and
+    cyrius clears it from 6.8.2 on. A riscv64 program from a compiler without that can crash on its first such stream, and did on the
+    board. qemu starts a program with 0 and shows nothing.
+
+### Changed
+
+- Pin: cyrius **6.8.1** (6.8.0 before), with sakshi 2.7.2 from its library. `cyrius.lock` has 43 files, one of them new.
+- The seven functions that hold x86_64's SHA, AES and carry-less multiply instructions say what runs on another processor: the
+  software versions, as before. Comments only.
+- The constant-time census takes one more branch in the stdlib's `ct_eq_bytes`, which answers 0 for a negative length since cyrius
+  6.8.1. It is on the length, and every length sigil passes is public.
+- Four comments say that agnos runs threads at the same time, which it does since cyrius 6.8.1 on agnos 1.58.0 and later.
+- In the roadmap, "CMS and private keys" is 3.16.2 now and "Authenticode and the firmware boot" 3.16.3. Their items are the same, and
+  none is started.
+
+### Tests
+
+- New `acquire_fence.tcyr` counts the barriers: none on x86_64 and one on each of the three paths everywhere else. CI also runs it as
+  bytecode on cyrius's own virtual machine, which is neither x86_64 nor aarch64. There and on riscv64 its three rows fail with 3.16.0.
+- `cbank_main_lane.tcyr` skipped two of its three groups wherever the thread pointer could not be read. Only x86 may skip them now, on a
+  kernel that does not let a program read it. With 3.16.0's source both fail on riscv64.
+- `tests/regdump.cyr` writes the processor's registers to the stack, so that the tests for leftover key material see them. It wrote
+  nothing on riscv64, and those tests passed without looking at a register. It has riscv64's fourteen now, an unknown architecture does
+  not compile, and the new `regdump.tcyr` checks it.
+- `c25519_zeroise`, `ecdh`, `ecdsa_sign` and `mldsa_kat` counted two of the stack wipe's own variables on riscv64 as something the call had
+  left behind. A large stack frame is rounded up to 4 KB there, so they lie lower. The tests allow for that on riscv64 alone.
+- `runtime_log_trust.tcyr` declared one pair of names twice in the same function, which cyrius 6.8.2 refuses.
+
+### Checked
+
+[The audit](docs/audit/2026-12-23-3.16.1-audit.md) has the details.
+
+- **Every program is the same:** one that takes the address of each function of a bundle, for each of the 15 bundles, on x86_64 and aarch64
+  Linux, Windows, both macOS and agnos: 90 of 90 are byte for byte what 3.16.0's bundle gives, with cyrius 6.8.1. So no benchmark was run.
+- **riscv64:** 165 of the 166 test files pass, on an Orange Pi RV2 and under qemu, and the nine fuzz harnesses under qemu. That is with
+  sakshi 2.7.3 (2.7.2 does not compile there) and a compiler that clears the thread pointer at the start. `secret_epilogue.tcyr` has
+  no code for riscv64 yet (roadmap).
+- **The stack wipes on riscv64:** each covers what its calls write. RSA signing has less room there, 24.7 KB of the 32 KB wiped (18 KB on
+  x86_64), because riscv64 rounds a large stack frame up to 4 KB.
+- **Other machines:** the changed tests pass on aarch64 Linux, arm64 and x86_64 macOS and Windows.
+- ⚠ CI builds nothing for riscv64 yet, and nobody has counted the branches of the code compiled for it. Do not take the
+  constant-time census, which reads x86_64 and aarch64 code, as a statement about riscv64.
+
 ## [3.16.0] - 2026-12-22
 
 X.509 is stricter about malformed certificates and wider for four kinds of good ones. A time of 0 no longer turns the date check

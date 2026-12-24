@@ -3,7 +3,7 @@
 What is still open, by version, and nothing else. Shipped work is in [CHANGELOG.md](../../CHANGELOG.md) (per version),
 [state.md](state.md) ("Recently shipped") and the closed-cycle documents ([3.0](3.0-scope.md), [3.2](3.2-scope.md),
 [3.2 TEE arc](3.2-tee-arc.md)). Grouped by version after 3.14.11 (2026-12-21), each item checked against the source,
-cyrius 6.8.0 and the consumers' repositories. 3.15.x and 3.16.0 are finished.
+cyrius 6.8.0 and the consumers' repositories. 3.15.x, 3.16.0 and 3.16.1 are finished.
 3.16.x was sized against the code, OpenSSL 4.1.1, EDK2 and 10,472 public CA certificates on 2026-12-22, and its entries
 below say what that corrected.
 
@@ -27,9 +27,10 @@ Not tied to a version: [waiting on cyrius](#waiting-on-cyrius), [consumers](#con
 
 ## 3.16.x — Certificates, signatures and keys
 
-Two releases are left, in this order (approved 2026-12-22); 3.16.0, X.509, is in the CHANGELOG.
+Two releases are left, in this order (approved 2026-12-22). 3.16.0, X.509, and 3.16.1, the riscv64 repairs, are in the CHANGELOG. The
+maintainer gave 3.16.1 to the repairs on 2026-12-23, so each of the two moved up by one number, its items unchanged.
 
-### 3.16.1 — CMS and private keys
+### 3.16.2 — CMS and private keys
 
 **Decide**
 
@@ -62,7 +63,7 @@ Two releases are left, in this order (approved 2026-12-22); 3.16.0, X.509, is in
 
 - [ ] **Refuse a scalar no signer takes** at parse: empty, zero, or at least the group order. Signing already refuses them.
 
-### 3.16.2 — Authenticode and the firmware boot
+### 3.16.3 — Authenticode and the firmware boot
 
 **Decide**
 
@@ -170,6 +171,9 @@ read one.
 
 Checked against 6.8.0. Each is picked up by whichever version is open when cyrius ships it.
 
+- [ ] **A riscv64 compiler in the release archive** (planned for 6.8.2). With the first pin that has it: a CI job that builds the suite for
+      riscv64 and runs it under qemu, and riscv64's code in `secret_epilogue.tcyr`, which marks the registers a function's exit saves
+      (cyrius is still changing which those are there). Until then it fails on riscv64, the only one of the 166 test files.
 - [ ] **Windows file-type query** [VT-6]. With no `sys_fstat` on PE, a named pipe at a hashed path can still block there.
 - [ ] **Wrappers:** `pipe2(O_CLOEXEC)`, `close_range`, `setrlimit`, a per-target `O_NOCTTY`, realpath, and a way to make
       `alloc()` itself fail in a test (`test_allocator` covers only code that takes an Allocator).
@@ -194,7 +198,7 @@ Checked against 6.8.0. Each is picked up by whichever version is open when cyriu
       Four findings in its TLS that do not depend on the fold are filed there as well (2026-12-22, all Low): the hostname check
       reads past a malformed subjectAltName (whether that is a ledger entry is cyrius's to judge), a key that is not the
       certificate's loads without a word, the log blames nameConstraints for a bad signature, and a DER key is parsed on every
-      accept (under a microsecond; it matters only if 3.16.1's key check is taken).
+      accept (under a microsecond; it matters only if 3.16.2's key check is taken).
 - [ ] **libro** pins `[deps.sigil]`, `[deps.sigil_tpm]` (3.13.15) and `[deps.sigil_tsa]` (3.14.8) to one tag, 3.14.11 or
       later. That gives its TPM build 3.14.1's repairs, and FreeTSA's tokens verify. `dist/sigil-cms.cyr` must replace its
       eight source modules: since 3.14.9 two of them include `src/log.cyr`, which a consumer does not have.
