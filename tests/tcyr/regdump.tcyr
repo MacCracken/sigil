@@ -1,0 +1,82 @@
+# regdump.tcyr — tests/regdump.cyr stores the general registers it lists (3.16.1).
+#
+# The zeroisation groups (ecdsa_sign, ecdh, c25519_zeroise, mldsa_kat and others) call regdump_spill()
+# so that a register still holding a key or a nonce ends up in the stack they scan. A dump that stores
+# nothing leaves them green and blind: riscv64 had no arm in it through 3.16.0. secret_epilogue.tcyr
+# holds the vector registers of x86_64 and aarch64; this holds the general ones, riscv64's all
+# fourteen, two of each of the other two's.
+
+include "lib/string.cyr"
+include "lib/assert.cyr"
+include "lib/alloc.cyr"
+include "lib/syscalls.cyr"
+include "tests/regdump.cyr"
+
+# Marks registers that no epilogue and no call of one argument touches: marker k is 0x5A0 + k.
+fn _rd_mark(): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        0xBA; 0xA0; 0x05; 0x00; 0x00;                # mov edx, 0x5A0
+        0x41; 0xB9; 0xA1; 0x05; 0x00; 0x00;          # mov r9d, 0x5A1 (a Win64 call changes r11)
+    }
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    asm {
+        0x01; 0xB4; 0x80; 0xD2;                      # mov x1, #0x5A0
+        0x30; 0xB4; 0x80; 0xD2;                      # mov x16, #0x5A1
+    }
+    #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        0x93; 0x02; 0x00; 0x5A;                      # li t0, 0x5A0
+        0x13; 0x03; 0x10; 0x5A;                      # li t1, 0x5A1
+        0x93; 0x03; 0x20; 0x5A;                      # li t2, 0x5A2
+        0x93; 0x05; 0x30; 0x5A;                      # li a1, 0x5A3
+        0x13; 0x06; 0x40; 0x5A;                      # li a2, 0x5A4
+        0x93; 0x06; 0x50; 0x5A;                      # li a3, 0x5A5
+        0x13; 0x07; 0x60; 0x5A;                      # li a4, 0x5A6
+        0x93; 0x07; 0x70; 0x5A;                      # li a5, 0x5A7
+        0x13; 0x08; 0x80; 0x5A;                      # li a6, 0x5A8
+        0x93; 0x08; 0x90; 0x5A;                      # li a7, 0x5A9
+        0x13; 0x0E; 0xA0; 0x5A;                      # li t3, 0x5AA
+        0x93; 0x0E; 0xB0; 0x5A;                      # li t4, 0x5AB
+        0x13; 0x0F; 0xC0; 0x5A;                      # li t5, 0x5AC
+        0x93; 0x0F; 0xD0; 0x5A;                      # li t6, 0x5AD
+    }
+    #endif
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf: i64[64];
+    memset(&buf, 0, 512);
+
+    # The place of marker 0, the distance to the next and how many there are.
+    var at = 0;
+    var step = 8;
+    var n = 14;
+    #ifdef CYRIUS_ARCH_X86
+    at = 256;                                        # rdx, then r9 after rcx and r8
+    step = 24;
+    n = 2;
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    at = 128;                                        # x1, and x16 the last
+    step = 120;
+    n = 2;
+    #endif
+
+    test_group("a register's value reaches the dump");
+    _rd_mark();
+    regdump_into(&buf);
+    var k = 0;
+    while (k < n) {
+        assert_eq(load64(&buf + at + k * step), 0x5A0 + k, "the register's own place holds its marker");
+        k = k + 1;
+    }
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

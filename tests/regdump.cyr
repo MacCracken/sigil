@@ -9,15 +9,18 @@
 # r8 / xmm0 / xmm1 (aarch64 x0-x3 / q0 / q1) below its frame and never cleared them (sigil quirk
 # #10, architecture note 005). cyrius 6.6.15 clears that area, so under sigil's pin such a call
 # spills nothing and the groups had stopped seeing registers at all. The spill is explicit now
-# and wider: x86_64 xmm0-xmm15 and rdx rcx r8-r11 rsi rdi; aarch64 q0-q7 and x1-x16 — every
-# register an `asm {}` block or a compiled callee could leave holding a secret.
+# and wider: x86_64 xmm0-xmm15 and rdx rcx r8-r11 rsi rdi; aarch64 q0-q7 and x1-x16; riscv64 t0-t6
+# and a1-a7 (3.16.1) — every register an `asm {}` block or a compiled callee could leave holding a
+# secret. sigil has no vector or float code on riscv64. Through 3.16.0 the dump wrote nothing there and
+# the groups looked at no register, without a word: another architecture is refused by name now.
 #
 # The dump lands at the BOTTOM of regdump_spill's 512-byte array, a few hundred bytes below the
 # caller's frame: below the locals of the small scan functions the caller runs next (which
 # would overwrite a dump near the top), and above every burn band a group checks for leftover
 # writes. No includes. CHANGELOG [3.13.11].
 
-# Stores the registers listed above at p (320 bytes on x86_64, 256 on aarch64). Returns 0.
+# Stores the registers listed above at p (320 bytes on x86_64, 256 on aarch64, 112 on riscv64; cx has
+# no registers and stores nothing). Returns 0.
 fn regdump_into(p): i64 {
     #ifdef CYRIUS_ARCH_X86
     asm {
@@ -49,7 +52,7 @@ fn regdump_into(p): i64 {
         0x48; 0x89; 0x70; 0x30;                      # mov [rax+0x30], rsi
         0x48; 0x89; 0x78; 0x38;                      # mov [rax+0x38], rdi
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         param_load(x0, 0);                           # p
@@ -66,6 +69,31 @@ fn regdump_into(p): i64 {
         0x0D; 0x38; 0x0E; 0xA9;                      # stp x13, x14, [x0, #224]
         0x0F; 0x40; 0x0F; 0xA9;                      # stp x15, x16, [x0, #240]
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        param_load(a0, 0);                           # p
+        0x23; 0x30; 0x55; 0x00;                      # sd t0, 0(a0)
+        0x23; 0x34; 0x65; 0x00;                      # sd t1, 8(a0)
+        0x23; 0x38; 0x75; 0x00;                      # sd t2, 16(a0)
+        0x23; 0x3C; 0xB5; 0x00;                      # sd a1, 24(a0)
+        0x23; 0x30; 0xC5; 0x02;                      # sd a2, 32(a0)
+        0x23; 0x34; 0xD5; 0x02;                      # sd a3, 40(a0)
+        0x23; 0x38; 0xE5; 0x02;                      # sd a4, 48(a0)
+        0x23; 0x3C; 0xF5; 0x02;                      # sd a5, 56(a0)
+        0x23; 0x30; 0x05; 0x05;                      # sd a6, 64(a0)
+        0x23; 0x34; 0x15; 0x05;                      # sd a7, 72(a0)
+        0x23; 0x38; 0xC5; 0x05;                      # sd t3, 80(a0)
+        0x23; 0x3C; 0xD5; 0x05;                      # sd t4, 88(a0)
+        0x23; 0x30; 0xE5; 0x07;                      # sd t5, 96(a0)
+        0x23; 0x34; 0xF5; 0x07;                      # sd t6, 104(a0)
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    #assert 0 == 1, "regdump_into has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return 0;
 }
