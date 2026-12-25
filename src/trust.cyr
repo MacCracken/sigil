@@ -51,12 +51,16 @@ fn key_role_name(role): i64 {
 # both stored by pointer (not copied). Starts as role Publisher, valid from now, no expiry,
 # not retired; every other field is 0 (no issuer, publisher info, secret key or type limit).
 # Returns it.
-# Returns 0 if memory for it cannot be allocated (3.14.1, audit SWEEP-11).
+# Returns 0, no key, if memory for it cannot be allocated (3.14.1, audit SWEEP-11), or if the clock
+# cannot be read (3.16.2): clock_epoch_secs answers 0 then, and the key would be valid since 1970.
+# ⚠ Test the answer for 0 before you use it: every kv_* function reads or writes through it.
 fn key_version_new(key_id, public_key_hex): i64 {
+    var now = clock_epoch_secs();
+    if (now <= 0) { return 0; }
     var kv = fl_alloc(104);
     if (kv == 0) { return 0; }
     store64(kv, key_id);
-    store64(kv + 8, clock_epoch_secs());
+    store64(kv + 8, now);
     store64(kv + 16, 0);
     store64(kv + 24, public_key_hex);
     store64(kv + 32, KEY_ROLE_PUBLISHER);
@@ -198,7 +202,10 @@ fn keyring_new(keys_dir): i64 {
 # Appends key version `kv` to the version list for its key ID (a new ID gets a new list,
 # keyed by its key-id C-string pointer, not a copy), so the last-added version is the
 # newest. No duplicate or validity checks. Returns `kr`.
+# A `kv` of 0, which is key_version_new's "no key", adds nothing (3.16.2; it ended the program). The
+# answer is `kr` then too, so a caller that has to know tests key_version_new's.
 fn keyring_add_key(kr, kv): i64 {
+    if (kv == 0) { return kr; }
     var m = load64(kr);
     var kid = kv_key_id(kv);
     var existing = map_get(m, kid);
@@ -342,6 +349,8 @@ fn keyring_find_by_publisher(kr, name): i64 {
 # The new version, valid from now, inherits its role, allowed artifact types (copied),
 # publisher info and issued_by. The new version carries NO issuer signature: re-issue it with
 # keyring_sign_issuance before keyring_validate_chain accepts it. Returns the new KeyVersion.
+# Returns 0 and leaves the keyring and the old version as they were when key_version_new makes no key:
+# no memory, or a clock that cannot be read (3.16.2; the old version was retired for one valid since 1970).
 fn keyring_rotate_key(kr, key_id, new_pk_hex, overlap_until): i64 {
     var new_kv = key_version_new(key_id, new_pk_hex);
     if (new_kv == 0) { return 0; }           # before the old version is retired
