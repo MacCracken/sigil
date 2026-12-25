@@ -428,7 +428,7 @@ against Intel's root, a real AMD Milan report with its KDS chain).
 as the parallel-verify race detector — run mutex-off since 3.6. Tests and
 fuzz harnesses write only inside a private per-run directory under
 `$TMPDIR` (`tests/scratch.cyr`). The whole suite ran on aarch64 Linux, arm64
-and x86_64 macOS and Windows at 3.13.8, 3.13.9, 3.15.1, 3.15.3 and 3.16.0; other releases ran
+and x86_64 macOS and Windows at 3.13.8, 3.13.9, 3.15.1, 3.15.3, 3.16.0 and 3.16.2; other releases ran
 at most single tests there (state.md, "Bootstrap / verification hosts"); `sh scripts/cass-rooted-paths.sh` is the planted
 Windows run of `rooted_paths.tcyr`.
 

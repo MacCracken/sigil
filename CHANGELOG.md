@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.2] - 2026-12-25
+
+Repairs for a program that cannot read the clock. A Linux host can refuse a program `clock_gettime` (a seccomp filter that does not list
+it). The stdlib's clock reads answer 0 there since cyrius 6.8.3; before, they answered what the stack held. A tool that hangs is now
+stopped at its time limit there too, and no key is made from an unknown time. These are bugs, not vulnerabilities: the filter is the
+host's own. The pin moves to cyrius 6.8.3. For cyrius 6.8.4.
+
+### Fixed
+
+- **A tool that does not end is stopped where the clock cannot be read.** sigil runs veritysetup, cryptsetup, losetup, modinfo and the
+  tpm2 tools with a time limit. Both loops behind it, the one that reads a tool's output and the one that waits for its end, went on
+  until the clock passed the limit, so a tool that hung or said nothing held its caller for ever. The pauses between two looks
+  are the clock there now. This covers `agnosys_run_checked_timeout`, `agnosys_run_capture_timeout`, `agnosys_run_checked_stdin` and
+  everything that uses them. Where the clock can be read nothing changes.
+  - One limit covers the output and the end of the tool, there too.
+  - The limit is less exact there: the time between two pauses is not counted, and a pause that a signal cuts short counts whole.
+- ⚠ **`key_version_new` answers 0, no key, when the clock cannot be read.** It made a key valid since 1970. That includes agnos while
+  its clock chip does not answer. It could answer 0 before, without memory, so a caller has to look at the answer: the `kv_*` functions
+  read and write through it. A program that sets the time itself with `kv_set_valid_from` gets no key to set it on, and has to wait
+  for the clock.
+- **`keyring_rotate_key` refuses with the keyring as it was** when the clock cannot be read, and answers 0. It retired the good key for one
+  valid since 1970.
+- **`keyring_add_key(kr, 0)` adds nothing and answers `kr`.** It read through address 0 and ended the program, and so did
+  `keyring_add_key(kr, key_version_new(..))` when no key was made. The answer does not say which it was: test the key before you add it
+  if you have to know.
+
+### Changed
+
+- Pin: cyrius **6.8.3** (6.8.1 before), with sakshi 2.7.3 from its library. `cyrius.lock` has 44 files, one of them new.
+- The constant-time census knows the two functions in the stdlib's SHAKE that are new in cyrius 6.8.3. They wipe its state and the stack its
+  calls used, and refuse a negative length. Their four branches are on lengths, which are constants in sigil, and in the wipes.
+- In the roadmap, "CMS and private keys" is 3.16.3 now and "Authenticode and the firmware boot" 3.16.4. Their items are the same, and
+  none is started.
+
+### Tests
+
+- New `clock_refused.tcyr`. Seven of its nine assertions refuse the clock to a child process and look at what it does; with 3.16.1's source six
+  of them fail. The other two are `keyring_add_key(kr, 0)`, which run on every system and end 3.16.1 in SIGSEGV. Only Linux has such
+  filters, and qemu-user has none: there the seven are reported as not run.
+
+### Checked
+
+[The audit](docs/audit/2026-12-25-3.16.2-audit.md) has the details.
+
+- **Other machines:** the whole suite passes on aarch64 Linux, arm64 and x86_64 macOS and Windows. The rows with a refused clock ran on
+  x86_64, aarch64 and riscv64 Linux, and fail there with 3.16.1's source.
+- **riscv64:** 166 of the 167 test files pass on an Orange Pi RV2, with the compiler that cyrius 6.8.3 ships. `secret_epilogue.tcyr` has no code
+  for riscv64 yet (roadmap).
+- **Every repair is held by a row:** six faults, planted one at a time, each turn the row red that names it.
+- **Constant time:** the census matches on x86_64 Linux, Windows, agnos and aarch64, and RSA signing runs the same instructions for its five
+  pairs of keys. No benchmark was run: no algorithm changed in sigil.
+- ⚠ CI builds nothing for riscv64 yet, and nobody has counted the branches of the code compiled for it.
+
 ## [3.16.1] - 2026-12-23
 
 The parts of sigil written for one processor are complete for a third one, 64-bit RISC-V (riscv64). It had lost three memory
