@@ -26,6 +26,8 @@ answer changes. CI runs the whole suite for 64-bit RISC-V (riscv64) too now. For
 - **CI runs all 167 test files for riscv64**, under qemu. cyrius ships its compiler for that processor since 6.8.2, which this waited for.
   `secret_epilogue.tcyr` had no code for riscv64, the only file that failed there; it has now. ⚠ An emulator says nothing about timing, and the
   constant-time census has no part for riscv64: do not take this job as a statement about either.
+  The files are in four jobs side by side, and a test may take 30 minutes: under Ubuntu's qemu 10.2.1 two tests with eight threads need longer
+  than the 300 s that `cyrius test` allows by default. They are slow there, not stuck: on an Orange Pi RV2 they end in 82 and 115 s.
 - The constant-time census matches the code that cyrius 6.8.6 makes. A read `s[i]` of a slice compares the index with the length where
   it stands since cyrius 6.8.5, not in a function of its own, so five functions of the private-key parsers have two or four branches more. Each
   is on a position in the file and a length, as before, and none on a byte of a key.
