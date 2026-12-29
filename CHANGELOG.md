@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.3] - 2026-12-29
+
+The pin moves to cyrius 6.8.6. sigil's own code is 3.16.2's: each of the 15 bundles differs from it in its version line only, and no
+answer changes. CI runs the whole suite for 64-bit RISC-V (riscv64) too now. For cyrius 6.8.7.
+
+### Changed
+
+- Pin: cyrius **6.8.6** (6.8.3 before), with the same sakshi, 2.7.3. `cyrius.lock` has 45 files, one of them new. Since cyrius 6.8.6
+  every program is built without the code it does not use, so a program that takes a part of sigil gets smaller unless it asked for that before; `CYRIUS_DCE=0`
+  keeps all of it.
+- The LICENSE file's notice says version 3 of the GPL only, as `cyrius.cyml` and the README do. It said "or any later version".
+- In the roadmap, "CMS and private keys" is 3.16.4 now and "Authenticode and the firmware boot" 3.16.5. Their items are the same, and
+  none is started.
+
+### Tests
+
+- **CI runs all 167 test files for riscv64**, under qemu. cyrius ships its compiler for that processor since 6.8.2, which this waited for.
+  `secret_epilogue.tcyr` had no code for riscv64, the only file that failed there; it has now. ⚠ An emulator says nothing about timing, and the
+  constant-time census has no part for riscv64: do not take this job as a statement about either.
+- The constant-time census matches the code that cyrius 6.8.6 makes. A read `s[i]` of a slice compares the index with the length where
+  it stands since cyrius 6.8.5, not in a function of its own, so five functions of the private-key parsers have two or four branches more. Each
+  is on a position in the file and a length, as before, and none on a byte of a key.
+- `secret_epilogue.tcyr` returns its marker by name in the three functions that left it to chance. It still fails with cyrius
+  6.6.14, whose fault it is there to find.
+
+### Checked
+
+[The audit](docs/audit/2026-12-29-3.16.3-audit.md) has the details.
+
+- **The whole suite passes** on x86_64 Linux, and under qemu on aarch64 and riscv64. It did not run on other machines or systems at this
+  version: 3.16.2, whose code this is, did.
+- **Constant time:** the census matches on x86_64 Linux, Windows, agnos and aarch64, and RSA signing runs the same instructions for its five
+  pairs of keys. No benchmark was run: no algorithm changed in sigil.
+
 ## [3.16.2] - 2026-12-25
 
 Repairs for a program that cannot read the clock. A Linux host can refuse a program `clock_gettime` (a seccomp filter that does not list
