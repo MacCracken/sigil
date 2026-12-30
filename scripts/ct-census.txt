@@ -26,6 +26,9 @@
 # branches, divide instructions, and why each of them depends on public values only. A reason that
 # ends in "(SECURITY.md)" is one of the known timing exceptions listed there.
 #
+# A division by a constant is no divide in the compiled code since cyrius 6.8.7, but a shift, and on x86_64
+# a multiply where the constant is no power of two. The rows count the divides that are left.
+#
 # A count that changes is a question, not an error to silence: find the new branch, show that it
 # is public, and only then edit its row. Lengths, limb counts, loop and table indices are public. So
 # is a verdict that the function returns to its caller, if it was computed without a branch. Key
@@ -216,8 +219,8 @@ public pt384_scalarmul,_pt384_ladder,p384_scalarmul_base,p384_scalarmul_var no c
 # src/aes_gcm.cyr
 _aes_sub                       both      0  0  -
 _aes_xtime                     both      0  0  -
-aes256_key_expand              both      3  1  loop over words 8 to 59; the word index mod 8 and mod 4; divide: the word index / 8 (S-box lookups by key bytes stay an accepted residual, SECURITY.md)
-aes_128_key_expand             both      2  1  loop over words 4 to 43; the word index mod 4; divide: the word index / 4 (S-box lookups by key bytes stay an accepted residual, SECURITY.md)
+aes256_key_expand              both      3  0  loop over words 8 to 59; the word index mod 8 and mod 4 (S-box lookups by key bytes stay an accepted residual, SECURITY.md)
+aes_128_key_expand             both      2  0  loop over words 4 to 43; the word index mod 4 (S-box lookups by key bytes stay an accepted residual, SECURITY.md)
 _aes_add_round_key             both      1  0  loop over 16 bytes
 _aes_sub_bytes                 both      1  0  loop over 16 bytes
 _aes_shift_rows                both      0  0  -
@@ -263,10 +266,10 @@ _argon2_g                      both      7  0  loops over 128 words, 8 rows, 8 c
 _argon2_index_alpha            both      8  1  six on the pass, slice and index; two on J2 (same lane or not) and the divide on J1, both from the password's data in Argon2d and in Argon2id after its first half pass, public in Argon2i (SECURITY.md)
 _argon2_next_addresses         both      0  0  -
 _argon2_h0                     both      4  0  whether the password, salt, secret and associated-data lengths are 0
-_argon2_fill_segment           both     17  5  16 and 4 on type, lanes, pass, slice and block index; ref_lane == lane and, with more than one lane, the divide J2 % lanes take the password's data in Argon2d and in Argon2id after its first half pass, public in Argon2i (SECURITY.md)
+_argon2_fill_segment           both     17  3  16 and 2 on type, lanes, pass, slice and block index; ref_lane == lane and, with more than one lane, the divide J2 % lanes take the password's data in Argon2d and in Argon2id after its first half pass, public in Argon2i (SECURITY.md)
 argon2_mem_blocks              both      5  1  range checks on the memory cost and the lane count; divide: the memory cost by 4 * lanes
 argon2_mem_bytes               both      0  0  -
-argon2_hash_into               both     28  2  21 checks of costs, lengths, type and a null arena; block count 0; loops over lanes (3), passes, slices and 128 words; divides: the lane and segment lengths
+argon2_hash_into               both     28  1  21 checks of costs, lengths, type and a null arena; block count 0; loops over lanes (3), passes, slices and 128 words; divide: the block count by the lanes
 argon2id_into                  both      0  0  -
 argon2id_into_n                both      1  0  the arena's length against the costs
 argon2id                       both      6  0  five range checks on the lane count and the memory cost; a refused allocation
@@ -292,16 +295,16 @@ _c25519_burn_stack             both      3  0  the burn size, a constant: capped
 bn_zero                        both      1  0  loop over the limb count
 bn_copy                        both      0  0  -
 bn_add_assign                  both      1  0  loop over the limb count
-bn_from_be                     both      2  2  loop over blen bytes, the limb index against limbs; divides: the byte index
-bn_to_be                       both      2  2  loop over the bytes, and the end of the limbs; divides: the byte index
+bn_from_be                     both      2  0  loop over blen bytes, the limb index against limbs
+bn_to_be                       both      2  0  loop over the bytes, and the end of the limbs
 bn_mul                         both      2  0  loops over the limb count
-_bn_exp_bit                    both      0  2  divides: the bit index
+_bn_exp_bit                    both      0  0  -
 _bn_mont_n0inv                 both      1  0  loop over 6 Newton steps
 _bn_mont_mul                   both      5  0  loops over the limb count
 _bn_ct_select                  both      1  0  loop over the limb count
 _bn_ct_modadd                  both      3  0  loops over the limb count
 _bn_ct_modsub                  both      2  0  loops over the limb count
-_bn_mont_r2                    both      4  2  loop over 65 * limbs - sbit doublings, two over the limb count, 6 squarings; divides: sbit, a public start bit: n's bit length - 1, or 8 * (byte length - 1) for p and q (never their top bit)
+_bn_mont_r2                    both      4  0  loop over 65 * limbs - sbit doublings, two over the limb count, 6 squarings; sbit is a public start bit: n's bit length - 1, or 8 * (byte length - 1) for p and q (never their top bit)
 _bn_mont_reduce                both      2  1  loop over chunks, the width of the last one; divide: the chunk count
 _bn_mont_ladder                both      1  0  loop over 8 * exp_blen bits: the byte length of p, q or n
 bn_mont_modexp                 both      0  0  -
@@ -312,11 +315,12 @@ _blake2b_rotr                  both      0  0  -
 _blake2b_ult                   both      1  0  the comparison itself: only the byte counter goes in (_blake2b_inc_counter is its one caller)
 _blake2b_inc_counter           both      1  0  the carry of the byte counter: the message length
 _blake2b_g                     both      0  0  -
-_blake2b_compress              both      5  1  loops over 16 words, 8 state words, 12 rounds and 8 state words; whether this is the last block; divide: the round number by 10
+_blake2b_compress              x86_64    5  0  loops over 16 words, 8 state words, 12 rounds and 8 state words; whether this is the last block
+_blake2b_compress              aarch64   5  1  loops over 16 words, 8 state words, 12 rounds and 8 state words; whether this is the last block; divide: the round number by 10
 blake2b_init_key_into          both      6  0  the digest length and the key length, out of range or key length 0 (5); loop over 8 IV words
 blake2b_init_into              both      0  0  -
 blake2b_update                 both      4  0  the length, 0 or less; loop over the input; a full buffer; the bytes that still fit
-blake2b_finalize               both      1  2  loop over the digest's bytes; divides: the byte index by 8
+blake2b_finalize               both      1  0  loop over the digest's bytes
 blake2b_key                    both      4  0  the digest length and the key length, out of range
 blake2b                        both      0  0  -
 blake2b_512                    both      0  0  -
@@ -330,7 +334,7 @@ _chacha20_xor_core             both      4  0  loop over the message's 64-byte b
 chacha20_xor                   both      0  0  -
 
 # src/chacha20poly1305.cyr
-_cp_pad16len                   both      1  1  whether the length is a multiple of 16; divide: the length mod 16 (aad_len and ct_len only)
+_cp_pad16len                   both      1  0  whether the length is a multiple of 16 (aad_len and ct_len only)
 _cp_store_le64                 both      1  0  loop over 8 bytes
 _cp_keygen                     both      0  0  -
 _cp_tag                        both      0  0  -
@@ -353,12 +357,12 @@ _ect_sub                       both      2  0  loops over limbs
 _ect_mul                       both      6  0  loops over limbs
 _ect_to_mont                   both      0  0  -
 _ect_from_mont                 both      0  0  -
-_ect_pow                       both      2  1  loop over the exponent bits and the bits themselves: the exponent is p - 2 or n - 2; divide: the bit index
+_ect_pow                       both      2  0  loop over the exponent bits and the bits themselves: the exponent is p - 2 or n - 2
 _ect_inv                       both      0  0  -
 _ect_padd                      both      0  0  -
 _ect_pdbl                      both      0  0  -
-_ect_lookup                    both      2  1  loops over all 16 entries and their limbs; divide: the entry size
-_ect_smul                      both      2  4  loops over 16 table entries and the windows; divides: the window index
+_ect_lookup                    both      2  0  loops over all 16 entries and their limbs
+_ect_smul                      both      2  0  loops over 16 table entries and the windows
 _ect_affine                    both      0  0  -
 _ect_on_curve                  both      0  0  -
 _ect_reduce_be                 both      4  0  loops over bytes, bits and limbs
@@ -412,9 +416,9 @@ ge_copy                        both      0  0  -
 ge_add                         both      0  0  -
 ge_double                      both      0  0  -
 ge_cmov                        both      1  0  loop over 128 bytes
-ge_scalarmult                  both      1  2  loop over the 256 bits of s; divides: the bit index by 8, twice
+ge_scalarmult                  both      1  0  loop over the 256 bits of s
 _ge_table_select               both      1  0  loop over all 16 entries
-ge_scalarmult_base             both      2  1  loop over the 64 digits; high / low nibble of the digit index i; divide: i / 2
+ge_scalarmult_base             both      2  0  loop over the 64 digits; high / low nibble of the digit index i
 ge_to_bytes                    both      0  0  -
 _sc_mul_trunc                  both      5  0  loops and bounds on fixed limb counts
 _sc_csub                       both      2  0  loops over 5 limbs
@@ -432,7 +436,7 @@ _hex_encode_core               both      2  0  loops over the words and over the
 hex_encode                     both      1  0  a refused allocation
 _hex_nibble                    both      0  0  -
 hex_is_valid                   both      4  0  the length, 0 or odd; loop over the characters; whether this one is a digit (always so in valid hex; else where the first bad one is)
-hex_decode                     both      4  1  the length, odd or 0; a refused allocation; whether the input was valid hex, returned as 0 anyway; divide: the length by 2
+hex_decode                     both      4  0  the length, odd or 0; a refused allocation; whether the input was valid hex, returned as 0 anyway
 hex_decode_into                both      4  0  the length, odd or 0; loop over the pairs; whether both characters are digits (always so in valid hex)
 sha256_hex                     both      0  0  -
 sha512_hex                     both      0  0  -
@@ -498,7 +502,7 @@ mldsa_poly_sub                 both      1  0  loop over 256 coefficients
 mldsa_poly_reduce              both      1  0  loop over 256 coefficients
 mldsa_poly_caddq               both      1  0  loop over 256 coefficients
 mldsa_poly_pointwise_montgomery both      1  0  loop over 256 coefficients
-mldsa_poly_chknorm             both      3  1  B against (Q - 1) / 8, never true for its constant bounds; loop over 256 coefficients; the exit at the first |c| >= B: where a candidate failed; divide: (Q - 1) / 8 of constants (SECURITY.md)
+mldsa_poly_chknorm             both      3  0  B against (Q - 1) / 8, never true for its constant bounds; loop over 256 coefficients; the exit at the first |c| >= B: where a candidate failed (SECURITY.md)
 mldsa_polyvecl_add             both      1  0  loop over L = 5 polys
 mldsa_polyvecl_reduce          both      1  0  loop over L = 5 polys
 mldsa_polyvecl_ntt             both      1  0  loop over L = 5 polys
@@ -524,7 +528,7 @@ mldsa_caddq                    both      0  0  -
 # src/mldsa_rounding.cyr
 _mldsa_p2r_hi                  both      0  0  -
 _mldsa_dec_hi                  both      0  0  -
-_mldsa_dec_lo                  both      0  1  divide: (Q - 1) / 2 of constants, computed at run time; the coefficient is not an operand (its sign bit picks Q by a multiply)
+_mldsa_dec_lo                  both      0  0  -
 mldsa_make_hint                both      0  0  -
 mldsa_poly_power2round         both      1  0  loop over 256 coefficients
 mldsa_poly_decompose           both      1  0  loop over 256 coefficients
@@ -534,7 +538,7 @@ mldsa_polyveck_decompose       both      1  0  loop over K = 6 polys
 mldsa_polyveck_make_hint       both      1  0  loop over K = 6 polys
 
 # src/mldsa_sample.cyr
-_mldsa_wipe                    both      2  1  loops over the 8-byte words and the last bytes; divide: n % 8. n is a constant size at every caller (200, 80, 272, 680, 32, 4032, the workspace prefix)
+_mldsa_wipe                    both      2  0  loops over the 8-byte words and the last bytes. n is a constant size at every caller (200, 80, 272, 680, 32, 4032, the workspace prefix)
 _mldsa_shake_stream_init       both      0  0  -
 _mldsa_shake_squeeze_blocks    both      4  0  loop over nblocks; the first block or a later one; fresh; loop over the rate bytes: nblocks, rate and fresh are constants at every caller
 mldsa_rej_eta                  both      5  0  loop until len coefficients; the end of the buffer; t0 < 9, room left, t1 < 9: which nibbles of SHAKE256(rho') key generation throws away, never the kept values (SECURITY.md)
@@ -603,10 +607,10 @@ _rsa_blind_scrub               both      0  0  -
 _rsa_gen_blind                 both      5  0  loop until an inverse is found, 16 tries at most; two failed draws; whether t = r * b has an inverse (always so in practice, and t is fresh each time)
 _rsa_right_align               both      3  0  loops over the width and its bits; the index against the step (the stored length reaches only masks)
 _rsa_crt_scrub                 both      0  0  -
-_rsa_crt_modexp                both     10  2  lengths of p and q; p and q odd, dP, dQ and qInv no longer than their primes (every valid key); divides: the lengths of p and q
+_rsa_crt_modexp                both     10  0  lengths of p and q; p and q odd, dP, dQ and qInv no longer than their primes (every valid key)
 _rsa_full_modexp               both      2  0  d no longer than n (every valid key); n's length against d's slot
 _rsa_sign_scrub                both      0  0  -
-_rsa_raw_sign                  both      7  1  n's length, too long or 0; n even; the verdicts of the blinding, the two exponentiations and the check of the finished signature; divide: n's length
+_rsa_raw_sign                  both      7  0  n's length, too long or 0; n even; the verdicts of the blinding, the two exponentiations and the check of the finished signature
 _rsa_burn_stack                both      1  0  loop over a fixed 32 KB
 _rsa_pkcs1v15_sign             both      2  0  n's length: too long, or too short for the encoding
 _rsa_pkcs1v15_sign_msg         both      1  0  which hash
@@ -617,7 +621,7 @@ _rsa_pss_hash                  both      2  0  which hash
 _rsa_mgf1                      both      2  0  loop over the mask, the length of its last chunk
 _rsa_top_mask                  both      1  0  loop over 8 bits at most: from n's bit length
 _rsa_pss_rand                  both      0  0  -
-_rsa_pss_sign                  both      6  1  n's length, too long or too short; a failed draw of the salt; loops over 8 zero bytes and, twice, the masked part; divide: n's bit length
+_rsa_pss_sign                  both      6  0  n's length, too long or too short; a failed draw of the salt; loops over 8 zero bytes and, twice, the masked part
 rsa_pss_sign_sha256            both      0  0  -
 rsa_pss_sign_sha384            both      0  0  -
 
