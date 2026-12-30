@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.4] - 2026-12-30
+
+The pin moves to cyrius 6.8.7. sigil's own code is 3.16.2's, as in 3.16.3: each of the 15 bundles differs from 3.16.3's in its version line
+only, and no answer changes. What cyrius 6.8.7 makes of it takes about a third less time, and the constant-time parts have fewer divides. Two
+tests no longer rest on where a compiler keeps a value, so they hold with the optimizer that cyrius 6.8.8 plans too. For cyrius 6.8.8.
+
+### Changed
+
+- Pin: cyrius **6.8.7** (6.8.6 before), with sakshi 2.7.4 from its library. `cyrius.lock` has the same 45 files.
+- **The functions that handle a secret have fewer divides.** cyrius 6.8.7 turns a division by a constant into shifts, and on x86_64 into a multiply
+  where the constant is no power of two. The constant-time census has fewer divides in 23 functions on x86_64 (Linux, Windows, agnos) and in 22
+  on aarch64: among them the key schedules of AES, the scalar loops of Ed25519 and of the elliptic curves, and RSA signing. No divide and no
+  branch is new. Each one that went divided a public number: a position in a loop, a bit's number, a length, a block count or two constants. So
+  this closes no leak. The divides on data made from a password in Argon2d and Argon2id are still there, as [SECURITY.md](SECURITY.md) says.
+- In the roadmap, "CMS and private keys" is 3.16.5 now and "Authenticode and the firmware boot" 3.16.6. Their items are the same, and
+  none is started.
+
+### Faster
+
+- **sigil takes 36 % less time than with cyrius 6.8.6**, over its 60 benchmarks (geometric mean). The compiler alone did this. Where the processor's own
+  SHA instructions do the work there is little left to gain. One core of an AMD Ryzen AI 9 HX PRO 370, x86_64 Linux, the best of six runs in alternation:
+
+  | | cyrius 6.8.6 | cyrius 6.8.7 | |
+  |---|--:|--:|--:|
+  | ECDSA P-256, sign / verify | 1.24 / 1.07 ms | 0.68 / 0.59 ms | -45 % |
+  | Ed25519, sign / verify | 283 / 469 µs | 182 / 302 µs | -36 % |
+  | ML-DSA-65, sign / verify | 902 / 509 µs | 549 / 304 µs | -39 / -40 % |
+  | RSA-2048, sign / verify | 12.8 ms / 289 µs | 7.1 ms / 163 µs | -45 / -43 % |
+  | A chain of four real certificates | 8.06 ms | 4.40 ms | -45 % |
+  | ChaCha20-Poly1305, 1 KB | 8.9 µs | 5.6 µs | -36 % |
+  | AES-256-GCM, 1 KB, with AES-NI | 3.5 µs | 2.8 µs | -20 % |
+  | SHA-256, 4 KB, with SHA-NI | 2.3 µs | 2.3 µs | -3 % |
+
+  All 60 are in `benches/history.csv`. aarch64 and riscv64 were not timed. The code gets smaller too: the benchmark program has 182,856 bytes,
+  211,528 before.
+
+### Tests
+
+- `mldsa_kat.tcyr` checks that signing leaves nothing of its secret mask on the stack, and first that it would see it. That control looked for
+  what one function leaves when nobody clears the stack behind it. A compiler that keeps those values in registers leaves nothing, and the
+  test fails though nothing is wrong. Two controls stand there now: signing without its last step, the clearing, must leave words behind,
+  and a mask value left on purpose must be found. The rows about signing and key generation are as strict as they were.
+- `ghash_clmul.tcyr` counts the words of a secret that an AES-GCM encryption leaves on the stack. Built with a trial version of cyrius 6.8.8's
+  optimizer it also counted one that the test's own code had left there. It clears those first now. An encryption that does not wipe the key's
+  hash value or the last sum still turns it red.
+
+### Checked
+
+[The audit](docs/audit/2026-12-30-3.16.4-audit.md) has the details.
+
+- **The whole suite passes** on x86_64 Linux, and under qemu on aarch64 and riscv64. It did not run on other machines or systems at this
+  version: 3.16.2, whose code this is, did.
+- **Constant time:** the census matches on x86_64 Linux, Windows, agnos and aarch64, and RSA signing runs the same instructions for its five
+  pairs of keys.
+
 ## [3.16.3] - 2026-12-29
 
 The pin moves to cyrius 6.8.6. sigil's own code is 3.16.2's: each of the 15 bundles differs from it in its version line only, and no
