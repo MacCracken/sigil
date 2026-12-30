@@ -27,7 +27,8 @@ tests no longer rest on where a compiler keeps a value, so they hold with the op
 ### Faster
 
 - **sigil takes 36 % less time than with cyrius 6.8.6**, over its 60 benchmarks (geometric mean). The compiler alone did this. Where the processor's own
-  SHA instructions do the work there is little left to gain. One core of an AMD Ryzen AI 9 HX PRO 370, x86_64 Linux, the best of six runs in alternation:
+  SHA instructions do the work there is little left to gain. One core of an AMD Ryzen AI 9 HX PRO 370, x86_64 Linux, the best of six runs in alternation.
+  The four `sv_verify_batch` rows ran on all cores and vary more; without them it is 36 % too.
 
   | | cyrius 6.8.6 | cyrius 6.8.7 | |
   |---|--:|--:|--:|
