@@ -589,8 +589,11 @@ fn kat_wipe_len(i) {
 #     [_MLDSA_BURN, 16384) or below the burn's 16 KB pad and its slots
 #     ([17408, KAT_DZ_SCAN), riscv64 [21504, ..)) — a call tree that outgrows the burn is caught there. (The
 #     zeroed band starts a little below the reference, so it reaches past _MLDSA_BURN.)
-# A control runs the ExpandMask driver unburned and must find its mask, so a layout in which
-# the probe sees nothing fails instead of passing.
+# Two controls run first, so a layout in which the probe sees nothing fails instead of passing:
+#   - sign's work without its burn must leave words in the band that the burn clears;
+#   - γ1 − y of a mask's last pair, put on purpose where _mldsa_polyz_unpack's c0 / c1 were, must be found.
+#     Through 3.16.3 this control called the ExpandMask driver and looked for what c0 / c1 leave. That rests
+#     on the compiler: one that keeps both in registers alone leaves nothing, and nothing is wrong then.
 
 var KAT_DZ_SCAN = 65536;
 var _kdz_map = 0;       # KAT_DZ_SCAN / 8 marks: the word held something before the call
@@ -682,12 +685,46 @@ fn _kdz_after_keygen(seed, pk, sk) {
     return 0;
 }
 
-# Control: one ExpandMask poly, called directly (no burn above it).
-fn _kdz_after_gamma1(y, rhopp, nonce) {
+# mldsa65_sign without its burn (src/mldsa.cyr).
+fn _kdz_sign_unburned(sig, msg, mlen, sk) {
+    var rc = _mldsa_sign_ws(_mldsa_ws_acquire(), sig, msg, mlen, sk);
+    return rc;
+}
+
+# Control: what sign's work leaves in the burn's band when nobody burns.
+fn _kdz_after_unburned(sig, msg, mlen, sk) {
     var ref[8];
     _kdz_paint(KAT_DZ_SCAN / 16384);
     _kdz_base(&ref);
-    mldsa_poly_uniform_gamma1(y, rhopp, nonce);
+    _kdz_sign_unburned(sig, msg, mlen, sk);
+    regdump_spill();
+    _kdz_copy(&ref);
+    _kdz_bands(&ref);
+    return 0;
+}
+
+# Leaves the 16 bytes at two in its own dead frame. An array that a call fills is in memory whatever
+# the compiler does with a scalar local.
+fn _kdz_leave(two) {
+    var c[16];
+    memcpy(&c, two, 16);
+    return 0;
+}
+
+# The same 2 KB further down, out of regdump_spill's reach.
+fn _kdz_leave_deep(two) {
+    var pad[2048];
+    memset(&pad, 0, 2048);
+    _kdz_leave(two);
+    return 0;
+}
+
+# Control: the 16 bytes at two in a dead frame below the caller.
+fn _kdz_after_leave(two) {
+    var ref[8];
+    _kdz_paint(KAT_DZ_SCAN / 16384);
+    _kdz_base(&ref);
+    _kdz_leave_deep(two);
     regdump_spill();
     _kdz_copy(&ref);
     return 0;
@@ -1045,19 +1082,20 @@ fn main() {
     var dz_rpp = alloc(64);
     var dz_ys = alloc(MLDSA65_L * 2048);
     var dz_sig = alloc(MLDSA65_SIG_BYTES);
-    # Control first: an unburned ExpandMask poly leaves its own mask in the probe's view.
+    # Controls first: signature 1 without the burn, then the last pair of its accepted mask left behind.
     var cks = load64(_kv_key + 1 * 8);
-    _kdz_rhopp(dz_rpp, _kv_sk + cks * MLDSA65_SK_BYTES, _kv_msg + 1 * KAT_MSGCAP,
-      load64(_kv_len + 1 * 8));
-    _kdz_after_gamma1(dz_ys, dz_rpp, 0);
-    var ctl = 0;
-    var ci = 0;
-    while (ci < 256) {
-        var cy = load64(dz_ys + ci * 8);
-        if (MLDSA65_GAMMA1 - cy > 4096) { ctl = ctl + _kdz_count(MLDSA65_GAMMA1 - cy); }
-        ci = ci + 1;
-    }
-    assert(ctl > 0, "control: an unburned ExpandMask call leaves gamma1 - y in the probe's view");
+    var csk = _kv_sk + cks * MLDSA65_SK_BYTES;
+    var cmsg = _kv_msg + 1 * KAT_MSGCAP;
+    var clen = load64(_kv_len + 1 * 8);
+    _kdz_after_unburned(dz_sig, cmsg, clen, csk);
+    assert(_kdz_lo > 0, "control: sign's work without the burn leaves words in [1 KB, _MLDSA_BURN)");
+    _kdz_rhopp(dz_rpp, csk, cmsg, clen);
+    _kdz_final_mask(dz_ys, dz_sig, dz_rpp);
+    var dz_two = alloc(16);
+    store64(dz_two, MLDSA65_GAMMA1 - load64(dz_ys + (MLDSA65_L * 256 - 2) * 8));
+    store64(dz_two + 8, MLDSA65_GAMMA1 - load64(dz_ys + (MLDSA65_L * 256 - 1) * 8));
+    _kdz_after_leave(dz_two);
+    assert(_kdz_mask_hits(dz_ys) >= 2, "control: gamma1 - y of the mask's last pair is found in a dead frame");
     var dz_mask = 0;
     var dz_lo = 0;
     var dz_hi = 0;
