@@ -16,9 +16,13 @@
 #     extended coordinates of [a]B and [r]B — the library's own ge_scalarmult_base, run by the
 #     test before the scan, gives the same projective representation), and
 #   - count the words the call wrote that survive below the burn (a call tree that outgrew the
-#     burn shows up here, rather than being scanned exactly as far as the burn reaches).
-# Both must be 0. The last group runs the entry points from 8 threads at once and compares
-# every result with the serial one.
+#     burn shows up here, rather than being scanned exactly as far as the burn reaches), and in
+#     [1 KB, _C25519_BURN), the band that the burn clears (3.16.5): whatever the compiler keeps in
+#     memory, a burn that does nothing leaves words there.
+# All must be 0. The first group is the control of both counts (3.16.5): the work behind an entry point,
+# run without its burn, leaves words in the band, and limbs planted in a dead frame (tests/plant.cyr) are
+# found. The last group runs the entry points from 8 threads at once and compares every result with the
+# serial one.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -48,6 +52,7 @@ include "src/bigint_ext.cyr"
 include "src/ed25519.cyr"
 include "src/x25519.cyr"
 include "tests/regdump.cyr"
+include "tests/plant.cyr"
 
 fn _h(s): i64 { return hex_decode(s, strlen(s)); }
 
@@ -128,6 +133,7 @@ fn _dz_count(sec, nlimbs): i64 {
 }
 
 var _dz_last_dirty = 0;
+var _dz_last_band = 0;   # dirty words in [1 KB, _C25519_BURN), which the burn clears
 
 # The burn's 16 KB pad sits directly below the entry point's frame and is wiped from its top
 # for _C25519_BURN bytes; its low end and its own slots just below are the burn's, not the
@@ -138,7 +144,24 @@ fn _dz_dirty_after(ref): i64 {
     #ifdef CYRIUS_ARCH_RISCV64
     slots = 1024 + 4096;
     #endif
+    _dz_last_band = _dz_dirty(ref, 1024, _C25519_BURN);
     return _dz_dirty(ref, _C25519_BURN + 512, 16384) + _dz_dirty(ref, 16384 + slots, DZ_SCAN);
+}
+
+# The controls. which = 0: x25519's work without its burn; 1: ed25519_keypair's; 2: ed25519_sign's; 3: the
+# limbs planted in a dead frame. Returns the limbs found; _dz_last_band is the words in the burn's band.
+fn _residue_control(which, a, b, out, out2, secrets, nl): i64 {
+    var ref[8];
+    _dz_base(&ref);
+    if (which == 0) { _x25519_worker(a, b, out); }
+    if (which == 1) { _ed25519_keypair_worker(a, out, out2); }
+    if (which == 2) { _ed25519_sign_worker(a, b, 2, out); }
+    if (which == 3) { plant_bytes(secrets, nl * 8); }
+    regdump_spill();
+    _dz_snapshot(&ref);
+    var found = _dz_count(secrets, nl);
+    _dz_last_dirty = _dz_dirty_after(&ref);
+    return found;
 }
 
 # x25519(k, u, out), then the limbs of the clamped k and of the result in the dead stack.
@@ -212,6 +235,25 @@ fn main() {
     ed25519_init();
 
     # ============================================================
+    test_group("controls: what the counts below see when nobody burns");
+    var cz = alloc(224);      # a key pair (64 + 32), 8 limbs to plant at 96, a signature at 160
+    var czi = 0;
+    while (czi < 8) { store64(cz + 96 + czi * 8, 0x1d2c3b4a59687700 + czi); czi = czi + 1; }
+    var czk = _h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    var czu = _h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    _dz_wipe(6);
+    _residue_control(0, czk, czu, cz, 0, cz + 96, 8);
+    assert(_dz_last_band > 0, "x25519's work without its burn leaves words in [1 KB, _C25519_BURN)");
+    _dz_wipe(6);
+    _residue_control(1, czk, 0, cz, cz + 64, cz + 96, 8);
+    assert(_dz_last_band > 0, "ed25519_keypair's does");
+    _dz_wipe(6);
+    _residue_control(2, cz, czu, cz + 160, 0, cz + 96, 8);
+    assert(_dz_last_band > 0, "ed25519_sign's does");
+    _dz_wipe(6);
+    assert(_residue_control(3, 0, 0, 0, 0, cz + 96, 8) >= 8, "8 limbs planted in a dead frame are found");
+
+    # ============================================================
     test_group("x25519 — no limb of the scalar or the shared secret left in dead stack");
     var xk = _h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");   # RFC 7748 6.1 Alice
     var xu = _h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");   # Bob's public key
@@ -224,6 +266,7 @@ fn main() {
     _dz_wipe(6);
     assert_eq(_residue_x25519(xk, xu, xo, xs, 8), 0, "x25519: no limb of k or of the shared secret in 64 KB of dead stack");
     assert_eq(_dz_last_dirty, 0, "x25519: nothing it wrote survives past its burn");
+    assert_eq(_dz_last_band, 0, "x25519: nor in the band the burn clears");
     assert_eq(memeq(xo, xs + 32, 32), 1, "x25519: the RFC 7748 6.1 shared secret");
 
     # x25519_base: the scalar only (the result is a public key)
@@ -248,6 +291,7 @@ fn main() {
     _dz_wipe(6);
     assert_eq(_residue_keypair(seed, sk, pk, kps, 24), 0, "keypair: no limb of a, prefix or [a]B in 64 KB of dead stack");
     assert_eq(_dz_last_dirty, 0, "keypair: nothing it wrote survives past its burn");
+    assert_eq(_dz_last_band, 0, "keypair: nor in the band the burn clears");
     assert_eq(memeq(pk, _h("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"), 32), 1, "keypair: the RFC 8032 TEST 1 public key");
 
     # ============================================================
@@ -270,6 +314,7 @@ fn main() {
         _dz_wipe(6);
         assert_eq(_residue_sign(sk, msg, 2, sig, sec, 52), 0, "sign: no limb of a / prefix / nonce hash / r / [r]B / [a]B in 64 KB of dead stack");
         assert_eq(_dz_last_dirty, 0, "sign: nothing it wrote survives past its burn");
+        assert_eq(_dz_last_band, 0, "sign: nor in the band the burn clears");
         ml = ml + 1;
     }
     assert_eq(ed25519_verify(pk, msg, 2, sig), 1, "sign: the signature verifies");

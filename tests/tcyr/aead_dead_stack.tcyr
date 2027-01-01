@@ -22,6 +22,12 @@
 # A register still holding one of these words is caught too: each group calls regdump_spill()
 # (tests/regdump.cyr) right after the API call, which stores the vector and scratch registers
 # inside the scanned region.
+#
+# Since 3.16.5 the burn itself is looked for as well: a call that ends with _sigil_stack_burn leaves 4 KB
+# of zeros in a row in the stack that was filled before it. What else is left rests on the compiler: with
+# cyrius 6.8.7 and 6.8.8 the ciphers leave none of the secret words above even when nobody burns, so those
+# rows alone would stay green with a burn that does nothing. The controls: words planted in a dead frame
+# (tests/plant.cyr) are found, and the same work without the burn leaves no such zeros.
 
 include "lib/assert.cyr"
 include "lib/alloc.cyr"
@@ -45,6 +51,7 @@ include "src/poly1305.cyr"
 include "src/chacha20.cyr"
 include "src/chacha20poly1305.cyr"
 include "tests/regdump.cyr"
+include "tests/plant.cyr"
 
 var DS_SCAN = 32768;
 
@@ -182,7 +189,14 @@ var g_otk = 0; var g_st = 0; var g_iv = 0;
 # own overwrites what the API call left). It runs twice: once over the memory the call left,
 # then again after regdump_spill() has stored the registers inside the scanned region. Returns
 # the larger count.
+#
+# The burn: [512, 8192) below `mark` is filled before the call, inline too, and _zeros gets the length in
+# bytes of the longest run of zeros there after it. The burn's 4 KB begin below the frame of the entry
+# point, so at least DS_BURNED of them lie in that window.
+var _zeros = 0;
+var DS_BURNED = 3072;
 fn _scan(op): i64 {
+    var run = 0;
     var c1 = 0;
     var c2 = 0;
     var i = 0;
@@ -192,6 +206,8 @@ fn _scan(op): i64 {
     var base = 0;
     var bad[16];
     var mark[8];
+    i = 512;
+    while (i < 8192) { i = i + 8; store64(&mark - i, 0x5a5a5a5a5a5a5a5a); }
     if (op == 1) { chacha20poly1305_encrypt(g_key, g_nonce, 0, 0, g_pt, 128, g_ct, g_tag); }
     if (op == 2) { chacha20poly1305_decrypt(g_key, g_nonce, 0, 0, g_ct, 128, g_tag, g_out); }
     if (op == 3) {
@@ -221,6 +237,17 @@ fn _scan(op): i64 {
     if (op == 14) {
         rc = aes_gcm_decrypt_iv(g_key, g_pt, 60, g_pt, 20, g_ct, 60, g_tag, g_out);
         if (rc != SIGIL_ERR_NONE) { return 1000; }
+    }
+    if (op == 20) { plant_bytes(_sw, 64); }                                  # the controls
+    if (op == 21) { _chacha20_xor_core(g_key, g_nonce, 1, g_pt, 128, g_ct); _cp_tag(g_otk, 0, 0, g_ct, 128, g_tag); }
+    if (op == 22) { _ghash_update(g_out, g_pt, g_pt, 64); }
+    _zeros = 0;
+    i = 512;
+    while (i < 8192) {
+        i = i + 8;
+        run = run + 8;
+        if (load64(&mark - i) != 0) { run = 0; }
+        if (run > _zeros) { _zeros = run; }
     }
     base = &mark - DS_SCAN;
     i = 0;
@@ -280,17 +307,26 @@ fn main(): i64 {
     _sw_add_ws(g_key, g_nonce, 1);
     _sw_add_ws(g_key, g_nonce, 2);
     _wipe(3);
+    assert(_scan(20) >= 8, "control: 8 of the words planted in a dead frame are found");
+    _wipe(3);
+    _scan(21);
+    assert(_zeros < DS_BURNED, "control: the same work without the burn leaves no 3 KB of zeros");
+    _wipe(3);
     var e = _scan(1);
+    var burned = (_zeros >= DS_BURNED);
     _wipe(3);
     var d = _scan(2);
+    burned = burned + (_zeros >= DS_BURNED);
     _wipe(3);
     var df = _scan(3);
+    burned = burned + (_zeros >= DS_BURNED);
     _report("chacha20poly1305_encrypt", e);
     _report("chacha20poly1305_decrypt", d);
     _report("chacha20poly1305_decrypt (forged tag)", df);
     assert_eq(e, 0, "encrypt leaves no r / 5r / s / key-recovering state word");
     assert_eq(d, 0, "decrypt leaves no r / 5r / s / key-recovering state word");
     assert_eq(df, 0, "decrypt with a forged tag leaves none either");
+    assert_eq(burned, 3, "the stack below all three is burned");
 
     test_group("ChaCha20: no final working-state word in dead stack");
     _nsw = 0;
@@ -300,20 +336,25 @@ fn main(): i64 {
     while (i < 8) { _sw_add(_u32le(g_key + i * 4)); i = i + 1; }
     _wipe(3);
     var x = _scan(4);
+    burned = (_zeros >= DS_BURNED);
     _wipe(3);
     var b = _scan(5);
+    burned = burned + (_zeros >= DS_BURNED);
     _report("chacha20_xor (128 B)", x);
     _report("chacha20_block", b);
     assert_eq(x, 0, "chacha20_xor leaves no key word and no final x4..x11");
     assert_eq(b, 0, "chacha20_block leaves no key word and no final x4..x11");
+    assert_eq(burned, 2, "the stack below both is burned");
 
     test_group("Poly1305 streaming: no one-time-key word in dead stack");
     _nsw = 0;
     _sw_add_otk(g_otk);
     _wipe(3);
     var s1 = _scan(6);
+    burned = (_zeros >= DS_BURNED);
     _wipe(3);
     var s2 = _scan(7);
+    burned = burned + (_zeros >= DS_BURNED);
     _wipe(3);
     var s3 = _scan(8);
     _report("poly1305_init_into / _update_into / _finalize_into", s1);
@@ -321,6 +362,7 @@ fn main(): i64 {
     _report("poly1305_mac", s3);
     assert_eq(s1, 0, "the *_into trio leaves no r / 5r / s word");
     assert_eq(s2, 0, "the handle-less trio leaves no r / 5r / s word");
+    assert_eq(burned, 2, "the stack below both trios is burned");
     assert_eq(s3, 0, "poly1305_mac leaves no r / 5r / s word");
 
     # ============================================================
@@ -363,13 +405,19 @@ fn main(): i64 {
     _ghash_clmul_ok = 0;
     _sw_set_ghash(0);
     _wipe(3);
+    _scan(22);
+    assert(_zeros < DS_BURNED, "control: the software GHASH without the burn leaves no 3 KB of zeros");
+    _wipe(3);
     var he = _scan(11);
+    burned = (_zeros >= DS_BURNED);
     _wipe(3);
     var hd = _scan(12);
+    burned = burned + (_zeros >= DS_BURNED);
     _report("aes_gcm_encrypt (software GHASH)", he);
     _report("aes_gcm_decrypt (software GHASH)", hd);
     assert_eq(he, 0, "encrypt leaves no H / accumulator word");
     assert_eq(hd, 0, "decrypt leaves no H / accumulator word");
+    assert_eq(burned, 2, "the stack below both is burned");
     _aes_ni_cache = saved_ni;
     _wipe(3);
     he = _scan(11);

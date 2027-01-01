@@ -32,6 +32,7 @@ include "src/types.cyr"
 include "src/error.cyr"
 include "src/aes_gcm.cyr"
 include "tests/regdump.cyr"
+include "tests/plant.cyr"
 
 var _rng = 0x243F6A8885A308D3;
 fn rng_next(): i64 {
@@ -135,8 +136,9 @@ var g_key = 0; var g_iv = 0; var g_pt = 0; var g_ct = 0; var g_tag = 0; var g_sw
 # this frame (inline scan, as aead_dead_stack.tcyr), before and after spilling the registers
 # into it. Returns the larger count. A secret word that is there before the call is the test's
 # own (main works them out, and a function's frame may save a register that still holds one), so
-# it is set to 0 first: what is counted is what the encrypt left.
-fn _scan_after_encrypt(): i64 {
+# it is set to 0 first: what is counted is what the encrypt left. The control (3.16.5): with plant = 1 it
+# leaves the words in a dead frame (tests/plant.cyr) and encrypts nothing.
+fn _scan_after_encrypt(plant): i64 {
     var c1 = 0; var c2 = 0; var i = 0; var j = 0; var v = 0; var base = 0;
     var mark[8];
     base = &mark - 32768;
@@ -146,7 +148,8 @@ fn _scan_after_encrypt(): i64 {
         while (j < g_nsw) { if (load64(g_sw + j * 8) == v) { store64(base + i, 0); } j = j + 1; }
         i = i + 8;
     }
-    aes_gcm_encrypt(g_key, g_iv, 0, 0, g_pt, 64, g_ct, g_tag);
+    if (plant == 1) { plant_bytes(g_sw, g_nsw * 8); }
+    else { aes_gcm_encrypt(g_key, g_iv, 0, 0, g_pt, 64, g_ct, g_tag); }
     i = 0;
     while (i < 32768) {
         v = load64(base + i);
@@ -328,7 +331,9 @@ fn main(): i64 {
     store64(g_sw + 48, _be64(&yy)); store64(g_sw + 56, _be64(&yy + 8));
     g_nsw = 8;
     _wipe(3);
-    var hits = _scan_after_encrypt();
+    assert(_scan_after_encrypt(1) >= 8, "control: the 8 words planted in a dead frame are found");
+    _wipe(3);
+    var hits = _scan_after_encrypt(0);
     fmt_int(hits); sys_write(1, " H / accumulator words in dead stack (CLMUL path)\n", 50);
     assert_eq(hits, 0, "no H or GHASH-accumulator word left behind");
     memset(&hh, 0, 16); memset(&s, 0, 16); memset(&yy, 0, 16);

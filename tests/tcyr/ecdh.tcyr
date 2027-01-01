@@ -52,6 +52,7 @@ include "src/ecdsa_p384.cyr"
 include "src/ec_ct.cyr"
 include "src/ecdh.cyr"
 include "tests/regdump.cyr"
+include "tests/plant.cyr"
 include "tests/timing.cyr"
 
 # Decodes a hex C-string into a fresh buffer.
@@ -521,6 +522,9 @@ fn _dz_dirty(ref, lo, hi): i64 {
 # own frame (its 16 KB pad, whose low end it does not wipe, and its slots just below that).
 # Both are given the address of one local of the helper's frame, so they agree on every offset.
 var _dz_last_dirty = 0;
+# What it left in [1 KB, _ECDH_BURN), the band that the burn clears (3.16.5): with a burn that does nothing
+# words lie there whatever the compiler keeps in memory.
+var _dz_last_band = 0;
 
 # The dirty words the call just made left, the burn's own frame skipped. Its slots get 1 KB below its
 # pad, and on riscv64 one page more: cyrius rounds a frame over 4 KB up to whole pages there, and the
@@ -530,6 +534,7 @@ fn _dz_dirty_after(ref): i64 {
     #ifdef CYRIUS_ARCH_RISCV64
     slots = 1024 + 4096;
     #endif
+    _dz_last_band = _dz_dirty(ref, 1024, _ECDH_BURN);
     return _dz_dirty(ref, _ECDH_BURN + 512, 16384) + _dz_dirty(ref, 16384 + slots, DZ_SCAN);
 }
 
@@ -543,12 +548,19 @@ fn _dz_spill(): i64 {
 
 # Derives with the private key d_be on curve c, then counts how many of d's limbs survive in
 # the DZ_SCAN bytes of dead stack below the caller, or in a register a later spill writes there.
+# Two controls (3.16.5): peer 0 makes no call and plants d as limbs in a dead frame (tests/plant.cyr), and
+# c = 1 is P-256's work without its burn.
 fn _residue_after_shared(c, d_be, peer): i64 {
+    var burns = 1;
+    if (c == 1) { c = 256; burns = 0; }
     var w = _w(c);
     var z = alloc(w);
     var ref[8];
+    if (peer == 0) { _ect_load_be(z, d_be, w / 8); }
     _dz_base(&ref);
-    _shared(c, d_be, peer, 1 + 2 * w, z);
+    if (peer == 0) { plant_bytes(z, w); }
+    elif (burns == 1) { _shared(c, d_be, peer, 1 + 2 * w, z); }
+    else { _ecdh_shared(d_be, peer, 65, z, 4, _ect_fp256, _ect_fn256, _ect_b256); }
     _dz_spill();
     var found = 0;
     var i = 0;
@@ -998,17 +1010,26 @@ fn main() {
     var dz256 = _h("1122334455667788a1b2c3d4e5f60718293a4b5c6d7e8f900fedcba987654321");
     var dz384 = _h("1122334455667788a1b2c3d4e5f60718293a4b5c6d7e8f900fedcba98765432113579bdf02468ace0f1e2d3c4b5a6978");
     _dz_wipe(6);
+    assert(_residue_after_shared(256, dz256, 0) >= 4, "control: the 4 limbs of a key planted in a dead frame are found");
+    _dz_wipe(6);
+    _residue_after_shared(1, dz256, good256);
+    assert(_dz_last_band > 0, "control: the work without its burn leaves words in [1 KB, _ECDH_BURN)");
+    _dz_wipe(6);
     assert_eq(_residue_after_shared(256, dz256, good256), 0, "P-256 shared: no private-key limb in 64 KB of dead stack");
     assert_eq(_dz_last_dirty, 0, "P-256 shared: nothing it wrote survives past its burn");
+    assert_eq(_dz_last_band, 0, "P-256 shared: nor in the band the burn clears");
     _dz_wipe(6);
     assert_eq(_residue_after_shared(384, dz384, good384), 0, "P-384 shared: no private-key limb in 64 KB of dead stack");
     assert_eq(_dz_last_dirty, 0, "P-384 shared: nothing it wrote survives past its burn");
+    assert_eq(_dz_last_band, 0, "P-384 shared: nor in the band the burn clears");
     _dz_wipe(6);
     assert_eq(_residue_after_keygen(256, rk), 0, "P-256 keygen: no private-key limb in 64 KB of dead stack");
     assert_eq(_dz_last_dirty, 0, "P-256 keygen: nothing it wrote survives past its burn");
+    assert_eq(_dz_last_band, 0, "P-256 keygen: nor in the band the burn clears");
     _dz_wipe(6);
     assert_eq(_residue_after_keygen(384, rk), 0, "P-384 keygen: no private-key limb in 64 KB of dead stack");
     assert_eq(_dz_last_dirty, 0, "P-384 keygen: nothing it wrote survives past its burn");
+    assert_eq(_dz_last_band, 0, "P-384 keygen: nor in the band the burn clears");
 
     # ============================================================
     test_group("concurrent callers — 8 threads x 3 rounds == serial results");

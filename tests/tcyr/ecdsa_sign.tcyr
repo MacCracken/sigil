@@ -56,6 +56,7 @@ include "src/ecdsa_p384.cyr"
 include "src/ec_ct.cyr"
 include "src/ecdsa_sign.cyr"
 include "tests/regdump.cyr"
+include "tests/plant.cyr"
 
 # Appends the DER INTEGER for the 32-byte big-endian value `v` to out+pos and returns the new
 # pos. mode 0 = canonical; 1 = one redundant leading 0x00 (only when v's top bit is clear);
@@ -162,6 +163,7 @@ fn _rz_dirty(ref, lo, hi): i64 {
     return c;
 }
 var _rz_last_dirty = 0;
+var _rz_last_band = 0;    # the same in [1 KB, 16 KB), which the burn clears (3.16.5)
 
 # Counts the byte offsets in the RZ_SCAN bytes of dead stack below this function's frame whose
 # 32-bit value is one of the words. Called right after the API call returns, that region holds
@@ -200,19 +202,24 @@ fn _rz_spill(): i64 {
 #
 # The dirty count starts 4 KB below the burn, past the burn's own slots. riscv64 needs one page more
 # for each 16 KB pad of the burn: cyrius rounds a frame over 4 KB up to whole pages there.
+# Two controls (3.16.5): msg 0 makes no call and plants d as limbs in a dead frame (tests/plant.cyr), and
+# c = 1 is P-256's work without its burn.
 fn _rz_sign(c, d, msg, mlen): i64 {
     var sig[96];
     var burn = _ECS_BURN_P384;
     var slots = 4096;
     var ref[8];
     _rz_base(&ref);
-    if (c == 256) { ecdsa_p256_sign(d, msg, mlen, &sig); burn = _ECS_BURN_P256; }
+    if (msg == 0) { plant_bytes(d, 32); }
+    elif (c == 1) { _ecs_sign_p256(d, msg, mlen, &sig); }
+    elif (c == 256) { ecdsa_p256_sign(d, msg, mlen, &sig); burn = _ECS_BURN_P256; }
     else { ecdsa_p384_sign(d, msg, mlen, &sig); }
     _rz_spill();
     #ifdef CYRIUS_ARCH_RISCV64
     slots = 4096 + burn / 16384 * 4096;
     #endif
     _rz_last_dirty = _rz_dirty(&ref, burn + slots, RZ_SCAN);
+    _rz_last_band = _rz_dirty(&ref, 1024, 16384);
     return _rz_scan();
 }
 
@@ -442,12 +449,19 @@ fn main() {
     var rzm = "residue probe";
     _rz_setup(256, x256, rzm, 13);
     _rz_wipe(14);
+    assert(_rz_sign(256, x256, 0, 0) >= 8, "control: the 8 words of a key planted in a dead frame are found");
+    _rz_wipe(14);
+    _rz_sign(1, x256, rzm, 13);
+    assert(_rz_last_band > 0, "control: the work without its burn leaves words in [1 KB, 16 KB)");
+    _rz_wipe(14);
     assert_eq(_rz_sign(256, x256, rzm, 13), 0, "P-256 sign: no word of k or d in 192 KB of dead stack");
     assert_eq(_rz_last_dirty, 0, "P-256 sign: the call tree fits inside its burn");
+    assert_eq(_rz_last_band, 0, "P-256 sign: nothing it wrote survives in the first 16 KB, which the burn clears");
     _rz_setup(384, x384, rzm, 13);
     _rz_wipe(14);
     assert_eq(_rz_sign(384, x384, rzm, 13), 0, "P-384 sign: no word of k or d in 192 KB of dead stack");
     assert_eq(_rz_last_dirty, 0, "P-384 sign: the call tree fits inside its burn");
+    assert_eq(_rz_last_band, 0, "P-384 sign: nothing it wrote survives in the first 16 KB, which the burn clears");
 
     test_group("HMAC leaves neither its context (the MAC) nor the inner hash in the dead stack");
     var hk = alloc(48);
