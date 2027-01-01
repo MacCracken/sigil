@@ -386,6 +386,10 @@ fn main(): i64 {
 **not** on that list: since 3.13.3 the bundle includes it itself, so a hand-written include
 list does not need it.
 
+**The optimized build** is your program's own switch, and sigil is optimized with it: build the program with
+`cyrius build --release`, or put `release = true` under `[build]` in its manifest (cyrius 6.8.8 and later; x86_64 Linux,
+Intel macOS and AGNOS).
+
 Requires **cyrius ≥ 6.7.21** since 3.14.7 (`auxv_get`), and **6.7.23** since 3.15.0 for a program
 that writes JSON: `certpin_info_to_json`, `dmverity_status_to_json` and
 `ima_status_to_json` come from `#derive(Serialize, writer)`, a line an older compiler skips as a

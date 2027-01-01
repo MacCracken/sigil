@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.5] - 2027-01-01
+
+The pin moves to cyrius 6.8.8, whose compiler can make an optimized build. No answer of sigil changes: in the bundles only the version
+line and four comments are new. The plain build takes 7 % less time than 3.16.4 on its pin, and an optimized one a third less. The
+constant-time checks and the tests that look for key material left on the stack run on both builds now. For cyrius 6.8.9.
+
+### Changed
+
+- Pin: cyrius **6.8.8** (6.8.7 before), with the same sakshi, 2.7.4. `cyrius.lock` has the same 45 files, 7 of them with new hashes.
+- **A program can have sigil optimized** (cyrius 6.8.8; x86_64 Linux, Intel macOS, AGNOS). The switch is the program's own:
+  `cyrius build --release`, or `release = true` under `[build]` in its manifest. Nothing in sigil has to be set. On aarch64, riscv64 and
+  Windows cyrius takes the switch and makes the plain build.
+- In the roadmap, "CMS and private keys" is 3.16.6 now and "Authenticode and the firmware boot" 3.16.7. Their items are the same, and
+  none is started.
+
+### Security
+
+- **The optimized build keeps sigil's secrets out of branches and divides.** The compiler writes nearly every function a second time there,
+  so the checks of the plain build say nothing about that code. All 398 functions that the constant-time census follows were
+  compared with the plain build, branch by branch. 174 of them have more branches, 270 in all. Each is the test of a loop, which that
+  build makes before the loop and again at its end. What it compares is what the plain build compares there: a position, a count or a
+  length. No divide is new, and no select by a mask became a branch. The known exceptions in [SECURITY.md](SECURITY.md#known-timing-exceptions)
+  are the same in both builds.
+- **Clearing the stack works in the optimized build.** The six functions that clear it behind a call, and eight places that clear a buffer or a
+  register, were taken out one at a time, and a test failed each time, in both builds.
+
+### Faster
+
+- User instructions and time of one call, one core of an AMD Ryzen AI 9 HX PRO 370, x86_64 Linux. The times are the best of twelve runs with the
+  three builds in turns, on a machine that did other work too.
+
+  | | 3.16.4, cyrius 6.8.7 | 3.16.5 | 3.16.5, optimized |
+  |---|--:|--:|--:|
+  | ECDSA P-256, sign | 20.2 M · 684 µs | 18.0 M · 624 µs | 11.9 M · 394 µs |
+  | ECDSA P-256, verify | 17.6 M · 591 µs | 15.8 M · 535 µs | 10.6 M · 345 µs |
+  | Ed25519, sign | 4.85 M · 184 µs | 4.45 M · 172 µs | 2.98 M · 128 µs |
+  | Ed25519, verify | 7.44 M · 304 µs | 6.75 M · 282 µs | 5.32 M · 230 µs |
+  | ML-DSA-65, sign | 17.6 M · 551 µs | 14.9 M · 503 µs | 7.60 M · 289 µs |
+  | ML-DSA-65, verify | 9.32 M · 307 µs | 7.66 M · 277 µs | 4.00 M · 155 µs |
+  | RSA-2048, sign | 212 M · 7.02 ms | 186 M · 6.35 ms | 133 M · 4.35 ms |
+  | RSA-2048, verify | 4.72 M · 163 µs | 4.12 M · 144 µs | 2.98 M · 94 µs |
+  | A chain of four real certificates | 127 M · 4.40 ms | 113 M · 3.99 ms | 77.5 M · 2.49 ms |
+  | ChaCha20-Poly1305, 1 KB | 130 k · 5.7 µs | 123 k · 5.6 µs | 111 k · 4.0 µs |
+  | AES-256-GCM, 1 KB, with AES-NI | 49 k · 2.8 µs | 45 k · 2.7 µs | 27 k · 2.2 µs |
+  | SHA-256, 4 KB, with SHA-NI | 16.9 k · 2.3 µs | 16.6 k · 2.3 µs | 15.8 k · 2.2 µs |
+
+  Over all 60 benchmarks the plain build takes 7 % less time than 3.16.4 (geometric mean) and the optimized one 33 % less. Without the four
+  `sv_verify_batch` rows, which ran on all cores and vary more, it is 7 % and 34 %. One row is slower in the plain build,
+  `rsa2048_verify_schoolbook` by 11 %: it times `bn_modexp`, which nothing in sigil calls. All rows are in `benches/history.csv`, and
+  this table is in [benches/README.md](benches/README.md#the-optimized-build) too. aarch64 and riscv64 were not timed.
+- The benchmark program has 178,760 bytes, and 129,608 as an optimized build. It had 182,856 with 3.16.4 on its pin.
+
+### Tests
+
+- **CI runs the whole suite and the fuzz harnesses in the optimized build too.** First the switch has to change the bytes of a program, so a
+  compiler that does not know it cannot pass by testing the plain build twice.
+- **The constant-time census has a second table.** `sh scripts/ct-census.sh optimized` holds the library built with the switch to
+  `scripts/ct-census.txt` and, for the 174 functions, to `scripts/ct-census-optimized.txt`, where each row names its loops. It also fails
+  when a function has more branches that close no loop than in the plain build. `sh scripts/ct-rsa-trace.sh optimized` traces RSA signing
+  there. CI runs both scripts for both builds.
+- **A test that finds no key material on the stack shows first that it would.** ECDSA signing without its clearing step leaves nothing that
+  `ecdsa_sign.tcyr` could find, and ChaCha20-Poly1305 nothing for `aead_dead_stack.tcyr`, with cyrius 6.8.7 already. What a call leaves
+  there rests on the compiler. So those rows stayed green with a clearing step that did nothing. `ecdsa_sign`, `ecdh`, `c25519_zeroise` and
+  `aead_dead_stack` look for the cleared stack itself now, and those and two more find a key that is planted for them.
+- `fd_hygiene.tcyr` holds that a `defer` runs when its function returns a Result. cyrius 6.6.0 to 6.6.6 skipped it, which is why sigil has no
+  `defer`. The code stays as it is, and a comment in `luks.cyr` that waited for the repair says so.
+
+### Checked
+
+[The audit](docs/audit/2027-01-01-3.16.5-audit.md) has the details.
+
+- **The whole suite passes** in both builds on x86_64 Linux, and plain under qemu on aarch64 and riscv64. It did not run on other machines or
+  systems at this version: 3.16.2, whose code this is, did. The optimized code for Intel macOS and AGNOS was compiled and not run.
+- **Constant time:** 22 operations with a secret, from Ed25519 signing to Argon2i, ran the same instructions for six different secrets each, in
+  both builds. The 23rd, ML-DSA key generation, does not, as SECURITY.md says.
+
 ## [3.16.4] - 2026-12-30
 
 The pin moves to cyrius 6.8.7. sigil's own code is 3.16.2's, as in 3.16.3: each of the 15 bundles differs from 3.16.3's in its version line

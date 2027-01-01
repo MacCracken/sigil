@@ -39,7 +39,14 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
     and the LUKS and TPM code that passes it to a tool. Read their diff.
   - Codegen is not contract: a toolchain bump can change a count, and the answer is to look at the
     code, not to edit the row first.
-- **RSA, by trace.** `scripts/ct-rsa-trace.sh`, in CI since 3.15.0 (the `rsa-trace` job): under qemu
+  - **The optimized build has a table of its own (3.16.5).** `cyrius build --release` writes nearly every
+    function a second time (cyrius 6.8.8, x86_64 Linux, Intel macOS, agnos), so the plain build's counts say
+    nothing about it. It tests a loop before it and again at its end: 174 of the 398 functions have one
+    branch more for each of their loops, and `scripts/ct-census-optimized.txt` names them. `sh
+    scripts/ct-census.sh optimized` also fails when a function has more branches that close no loop than
+    in the plain build: that is what a select by a mask would be, if an optimizer turned it into a branch.
+- **RSA, by trace.** `scripts/ct-rsa-trace.sh`, in CI since 3.15.0 (the `rsa-trace` job), for the plain build
+  and since 3.16.5 for the optimized one (the figures here are the plain build's of 3.15.0): under qemu
   two keys and messages execute the same sequence of 650,000 to 663,000 blocks, which are 21 to 22 M
   instructions, for PKCS#1 v1.5, for PSS and for a key without CRT values. A block is straight-line
   code up to the next branch, call or return. One key of each pair has private numbers a byte short:
@@ -59,7 +66,9 @@ measured tree 3,056 B), `RSA_SIGN_BURN` (32 KB), `_mldsa_burn_stack` (16 KB),
     has none. The census covers the single key bit and the divides. Read the diff for the rest.
 - **In the suite.** `c25519_ct.tcyr` and `bignum_ct.tcyr` check the arithmetic against the old
   code and oracles; `c25519_zeroise.tcyr`, `rsa_sign_hardening.tcyr`, `aead_dead_stack.tcyr`,
-  `sha_kdf_residue.tcyr` and `mldsa_kat.tcyr` scan the dead stack. ⚠ A branch put back into the
+  `sha_kdf_residue.tcyr` and `mldsa_kat.tcyr` scan the dead stack. ⚠ A compiler that keeps a value out of
+  memory makes such a scan pass without the burn, so each also finds a planted secret first, or asks for the
+  burn itself (3.16.5, `tests/plant.cyr`). ⚠ A branch put back into the
   field code changes no result, so only the census finds it, and only in a function it covers.
 
 ## Things that are easy to get wrong
