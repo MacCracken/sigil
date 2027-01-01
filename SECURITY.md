@@ -323,8 +323,8 @@ These are not exceptions, because sigil treats them as public:
   that is thrown away, the inverse in RSA blinding, a message digest
   compared with the curve's order.
 
-They are the same in both builds that cyrius makes, the plain one and the optimized one (`cyrius build
---release`): CI counts the branches and divides of the compiled code in both
+Neither this list nor the next changes with the build. cyrius makes two, the plain one and the optimized one
+(`cyrius build --release`), and CI counts the branches and divides of the compiled code in both
 ([how](docs/architecture/006-curve25519-and-rsa-secrets-are-branch-free.md#how-it-is-checked)).
 
 The exceptions:
