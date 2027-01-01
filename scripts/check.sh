@@ -70,13 +70,23 @@ fi
 echo ""
 
 # ── 1. Test Suite ──
-echo "── Test Suite ──"
+# Twice: the plain build, and the optimized one (3.16.5), which a program built with `cyrius build --release`
+# gets of sigil. First the switch must change the smoke's bytes, or the plain build would be tested again.
+CYRIUS_RELEASE=0 cyrius build programs/smoke.cyr "$WORK/plain" >/dev/null 2>&1 || true
+CYRIUS_RELEASE=1 cyrius build programs/smoke.cyr "$WORK/optimized" >/dev/null 2>&1 || true
+if [ -s "$WORK/optimized" ] && ! cmp -s "$WORK/plain" "$WORK/optimized"; then
+    check "CYRIUS_RELEASE=1 makes another program" 0
+else
+    check "CYRIUS_RELEASE=1 makes another program" 1
+fi
+for release in 0 1; do
+echo "── Test Suite (CYRIUS_RELEASE=$release) ──"
 for tfile in "$ROOT"/tests/tcyr/*.tcyr; do
     [ -f "$tfile" ] || continue
     name=$(basename "$tfile" .tcyr)
     tmpbin="$WORK/t"
     printf "  %-20s " "$name"
-    if cyrius build "$tfile" "$tmpbin" >/dev/null 2>&1; then
+    if CYRIUS_RELEASE=$release cyrius build "$tfile" "$tmpbin" >/dev/null 2>&1; then
         result=$(timeout 120 "$tmpbin" 2>&1 | strings | grep -E "passed.*failed" | tail -1)
         if echo "$result" | grep -q " 0 failed"; then
             echo "$result"
@@ -90,6 +100,7 @@ for tfile in "$ROOT"/tests/tcyr/*.tcyr; do
         check "$name" 1
     fi
     rm -f "$tmpbin"
+done
 done
 echo ""
 
@@ -120,13 +131,14 @@ echo ""
 # budget (fuzz_ed25519 takes ~11 s) aborted the audit with exit 124 and
 # no summary — the 124 this block accepts was unreachable. Same for a
 # failing bench above. CHANGELOG [3.13.7].
-echo "── Fuzz (5s each) ──"
+for release in 0 1; do
+echo "── Fuzz (5s each, CYRIUS_RELEASE=$release) ──"
 for ffile in "$ROOT"/fuzz/*.fcyr; do
     [ -f "$ffile" ] || continue
     name=$(basename "$ffile" .fcyr)
     tmpbin="$WORK/f"
     printf "  %-25s " "$name"
-    if cyrius build "$ffile" "$tmpbin" >/dev/null 2>&1; then
+    if CYRIUS_RELEASE=$release cyrius build "$ffile" "$tmpbin" >/dev/null 2>&1; then
         rc=0
         timeout 5 "$tmpbin" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
@@ -141,6 +153,7 @@ for ffile in "$ROOT"/fuzz/*.fcyr; do
         check "$name" 1
     fi
     rm -f "$tmpbin"
+done
 done
 echo ""
 

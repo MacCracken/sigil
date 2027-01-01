@@ -105,6 +105,30 @@ jobs:
           done
           echo "$pass passed, $fail failed"
           test $fail -eq 0
+      - name: Run .tcyr suite (optimized build)
+        # 3.16.5. What a program built with `cyrius build --release` gets of sigil: the compiler writes nearly
+        # every function a second time (x86_64), so the step above says nothing about that code. First the
+        # switch must change the smoke's bytes: a toolchain that does not know it (before cyrius 6.8.8) would
+        # test the plain build twice.
+        run: |
+          mkdir -p build
+          CYRIUS_RELEASE=0 cyrius build programs/smoke.cyr build/smoke-plain
+          CYRIUS_RELEASE=1 cyrius build programs/smoke.cyr build/smoke-optimized
+          if cmp -s build/smoke-plain build/smoke-optimized; then
+            echo "ERROR: CYRIUS_RELEASE=1 changes nothing: this would test the plain build again"; exit 1
+          fi
+          export CYRIUS_RELEASE=1
+          pass=0; fail=0
+          for t in tests/tcyr/*.tcyr; do
+            name=$(basename "$t" .tcyr)
+            if cyrius test "$t" > "$RUNNER_TEMP/t.log" 2>&1; then
+              echo "PASS: $name"; pass=$((pass+1))
+            else
+              echo "FAIL: $name"; tail -n 20 "$RUNNER_TEMP/t.log"; fail=$((fail+1))
+            fi
+          done
+          echo "optimized: $pass passed, $fail failed"
+          test $fail -eq 0
       - name: Every test builds for agnos
         # Compile only: no runner has agnos. Two tests had stopped building for it unnoticed
         # (sys_waitpid takes one argument there) until this gate (3.14.2).
@@ -331,22 +355,24 @@ jobs:
         run: |
           mkdir -p build
           pass=0; fail=0
-          for f in fuzz/*.fcyr; do
-            name=$(basename "$f" .fcyr)
-            printf "  %-25s " "$name"
-            if cyrius build "$f" "build/$name" >/dev/null 2>&1; then
-              # `|| true` then `rc=$?` read true's 0, so a crashing harness printed OK; the
-              # status is captured with `|| rc=$?` (check.sh's own loop since 3.13.7).
-              rc=0
-              timeout 30 "build/$name" >/dev/null 2>&1 || rc=$?
-              if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
-                echo "OK"; pass=$((pass+1))
+          for release in 0 1; do      # the plain build, then the optimized one (3.16.5; see the test job)
+            for f in fuzz/*.fcyr; do
+              name=$(basename "$f" .fcyr)
+              printf "  %-25s CYRIUS_RELEASE=%s " "$name" "$release"
+              if CYRIUS_RELEASE=$release cyrius build "$f" "build/$name" >/dev/null 2>&1; then
+                # `|| true` then `rc=$?` read true's 0, so a crashing harness printed OK; the
+                # status is captured with `|| rc=$?` (check.sh's own loop since 3.13.7).
+                rc=0
+                timeout 30 "build/$name" >/dev/null 2>&1 || rc=$?
+                if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+                  echo "OK"; pass=$((pass+1))
+                else
+                  echo "FAIL (exit $rc)"; fail=$((fail+1))
+                fi
               else
-                echo "FAIL (exit $rc)"; fail=$((fail+1))
+                echo "COMPILE FAIL"; fail=$((fail+1))
               fi
-            else
-              echo "COMPILE FAIL"; fail=$((fail+1))
-            fi
+            done
           done
           echo "$pass passed, $fail failed"
           test $fail -eq 0
