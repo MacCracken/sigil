@@ -47,13 +47,16 @@ echo ""
 
 # ── 0b. Constant-time census ──
 # The branches and divides of the compiled secret-handling code against the reviewed counts
-# (3.14.2). aarch64 needs aarch64-linux-gnu-objdump; a host without it fails here, as CI would.
+# (3.14.2), in the plain build and in the optimized one (3.16.5). aarch64 needs
+# aarch64-linux-gnu-objdump; a host without it fails here, as CI would.
 echo "── Constant-time census ──"
-if sh "$ROOT/scripts/ct-census.sh"; then
-    check "ct-census" 0
-else
-    check "ct-census" 1
-fi
+for build in plain optimized; do
+    if sh "$ROOT/scripts/ct-census.sh" "$build"; then
+        check "ct-census $build" 0
+    else
+        check "ct-census $build" 1
+    fi
+done
 echo ""
 
 # ── 0c. Bundle pairs ──

@@ -22,11 +22,17 @@
 # CI runs it (the rsa-trace job, 3.15.0). Run it here first when src/bignum.cyr or
 # src/rsa.cyr changes, and after a toolchain bump. The five pairs run side by side.
 #
-# Usage: sh scripts/ct-rsa-trace.sh     exit 0 = identical, 1 = different, or bn_modinv is called
-# in another way than below, 2 = cannot run
+# Usage: sh scripts/ct-rsa-trace.sh [plain|optimized]     default: plain. "optimized" (3.16.5) traces the build
+# that `cyrius build --release` and CYRIUS_RELEASE=1 make, in which nearly every function is written a second
+# time. Exit 0 = identical, 1 = different, or bn_modinv is called in another way than below, 2 = cannot run
 set -eu
 cd "$(dirname "$0")/.."
 LC_ALL=C; export LC_ALL        # gawk reads the log twice as fast as in a UTF-8 locale
+case "${1:-plain}" in
+  plain) RELEASE=0 ;;
+  optimized) RELEASE=1 ;;
+  *) echo "ct-rsa-trace: plain or optimized, not '$1'" >&2; exit 2 ;;
+esac
 for tool in qemu-x86_64 sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || { echo "ct-rsa-trace: $tool not found" >&2; exit 2; }
 done
@@ -49,8 +55,18 @@ if [ "$have" != "$want" ]; then
 fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/sigil-trace.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT
-if ! CYRIUS_SYMS="$WORK/syms" cyrius build tests/ct_rsa_trace.cyr "$WORK/probe" >"$WORK/log" 2>&1; then
-  tail -5 "$WORK/log" >&2; echo "ct-rsa-trace: the build failed" >&2; exit 2
+compile() {
+  if ! CYRIUS_RELEASE="$1" CYRIUS_SYMS="$WORK/syms" cyrius build tests/ct_rsa_trace.cyr "$2" >"$WORK/log" 2>&1; then
+    tail -5 "$WORK/log" >&2; echo "ct-rsa-trace: the build failed" >&2; exit 2
+  fi
+}
+compile 0 "$WORK/probe"
+if [ "$RELEASE" = 1 ]; then
+  mv "$WORK/probe" "$WORK/plain"; rm "$WORK/syms"
+  compile 1 "$WORK/probe"
+  if cmp -s "$WORK/plain" "$WORK/probe"; then
+    echo "ct-rsa-trace: CYRIUS_RELEASE=1 changes nothing, so this would trace the plain build twice" >&2; exit 2
+  fi
 fi
 # trace <n> <name>: pair n of the probe, its report on stdout. Returns 0, 1 or 2 as above.
 trace() {

@@ -22,17 +22,32 @@
 # under another name in a function that calls nothing listed here but core, public or leaf functions;
 # code compiled only for macOS or cx. Read the diff of any function listed here. RSA signing has a second check, scripts/ct-rsa-trace.sh.
 #
-# Usage:  sh scripts/ct-census.sh [x86_64] [windows] [agnos] [aarch64]     default: all four
-#         sh scripts/ct-census.sh --print x86_64         the measured rows, to update the table
+# TWO BUILDS (3.16.5). `cyrius build --release`, or CYRIUS_RELEASE=1, makes an optimized build: the compiler
+# writes nearly every function a second time. What a program ships can be either, so both are checked.
+# "plain" is the table above. "optimized" takes its roots, its lists and its rows, and a second table beside
+# it, scripts/ct-census-optimized.txt, with the functions that have other counts there. In the optimized
+# build a loop is tested before it and again at its end, so such a function has one branch more for each of
+# its loops, and it fails when one has more branches than the plain build's that do not close a loop. Where
+# cyrius makes no optimized code (windows, aarch64) it compares the two builds byte for byte: when they
+# differ one day, that target needs rows of its own.
+#
+# Usage:  sh scripts/ct-census.sh [plain|optimized] [x86_64] [windows] [agnos] [aarch64]
+#                                                        default: plain, all four targets
+#         sh scripts/ct-census.sh --print [plain|optimized] x86_64
+#                                                        the measured rows, to update the table
 # x86_64 and aarch64 are the Linux builds; windows and agnos are x86_64 too and share its rows.
 # Needs binutils' objdump and aarch64-linux-gnu-objdump (OBJDUMP_X86_64 / OBJDUMP_AARCH64 override
 # them). A missing tool is an error, never a skip. Exit 0 = matches, 1 = differs, 2 = cannot run.
 set -eu
 cd "$(dirname "$0")/.."
 TABLE=scripts/ct-census.txt
+TABLE2=scripts/ct-census-optimized.txt
 PRINT=0
 if [ "${1:-}" = "--print" ]; then PRINT=1; shift; fi
+BUILD=plain
+case "${1:-}" in plain|optimized) BUILD=$1; shift ;; esac
 [ $# -gt 0 ] || set -- x86_64 windows agnos aarch64
+EXTRA=/dev/null; [ "$BUILD" = plain ] || EXTRA=$TABLE2
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/sigil-census.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
@@ -75,6 +90,15 @@ awk '
 ' src/*.cyr >"$WORK/fns" || exit 2
 [ -s "$WORK/fns" ] || { echo "ct-census: no functions found in src/" >&2; exit 2; }
 
+# compile <0 or 1, optimized> <output>: the whole library for $target. No dead-code elimination, so every
+# function is in the binary whether smoke.cyr calls it or not.
+compile() {
+  # shellcheck disable=SC2086
+  if ! CYRIUS_RELEASE="$1" CYRIUS_DCE=0 CYRIUS_SYMS="$WORK/syms" cyrius build $FLAG programs/smoke.cyr "$2" >"$WORK/log" 2>&1; then
+    tail -5 "$WORK/log" >&2; echo "ct-census: the $target build failed" >&2; exit 2
+  fi
+}
+
 rc=0
 for target in "$@"; do
   arch=x86_64
@@ -87,22 +111,35 @@ for target in "$@"; do
   esac
   if [ "$arch" = aarch64 ]; then OD="${OBJDUMP_AARCH64:-aarch64-linux-gnu-objdump}"; else OD="${OBJDUMP_X86_64:-objdump}"; fi
   command -v "$OD" >/dev/null 2>&1 || { echo "ct-census: $OD not found (binutils for $arch)" >&2; exit 2; }
-  rm -f "$WORK/bin" "$WORK/syms"
-  # No dead-code elimination, so every function is in the binary whether smoke.cyr calls it or not.
-  # shellcheck disable=SC2086
-  if ! CYRIUS_DCE=0 CYRIUS_SYMS="$WORK/syms" cyrius build $FLAG programs/smoke.cyr "$WORK/bin" >"$WORK/log" 2>&1; then
-    tail -5 "$WORK/log" >&2; echo "ct-census: the $target build failed" >&2; exit 2
+  rm -f "$WORK/bin" "$WORK/plain" "$WORK/syms"
+  compile 0 "$WORK/plain"
+  if [ "$BUILD" = plain ]; then mv "$WORK/plain" "$WORK/bin"
+  else
+    rm -f "$WORK/syms"
+    compile 1 "$WORK/bin"
+    same=0; cmp -s "$WORK/plain" "$WORK/bin" && same=1
+    case "$target" in
+      windows|aarch64)
+        if [ "$same" = 1 ]; then echo "ct-census: $target: the optimized build is the plain one, byte for byte"
+        else echo "ERROR: $target: cyrius makes optimized code for it now, and $TABLE2 has no rows for that"; rc=1; fi
+        continue ;;
+    esac
+    if [ "$same" = 1 ]; then
+      echo "ERROR: $target: CYRIUS_RELEASE=1 changes nothing, so this would check the plain build twice"; rc=1; continue
+    fi
   fi
   [ -s "$WORK/syms" ] || { echo "ct-census: the compiler wrote no symbol map (CYRIUS_SYMS)" >&2; exit 2; }
   "$OD" -d "$WORK/bin" >"$WORK/dis" || { echo "ct-census: $OD failed" >&2; exit 2; }
-  awk -v arch="$arch" -v target="$target" -v doprint="$PRINT" -v secrets="$SECRETS" '
+  LC_ALL=C awk -v arch="$arch" -v target="$target" -v doprint="$PRINT" -v secrets="$SECRETS" -v build="$BUILD" '
     function norm(h) { sub(/^0x/, "", h); sub(/^0+/, "", h); return h }
     function bad_table(m) { print "ct-census: " m; badtable = 1 }
     function error(m) { print "ERROR: " target ": " m; bad = 1 }
     # "function:2" is two calls, "function" is one
     function times(w,   p) { split(w, p, ":"); word = p[1]; if (w !~ /^[A-Za-z_0-9*]+(:[1-9][0-9]*)?$/) bad_table("cannot read: " w); return (p[2] == "") ? 1 : p[2] + 0 }
+    # whether address t is a or stands before it; both as norm() leaves them
+    function upto(t, a) { return length(t) < length(a) || (length(t) == length(a) && (t "") <= (a "")) }
     BEGIN { n = split(secrets, f, " "); for (i = 1; i <= n; i++) secret[f[i]] = 1 }
-    FNR == 1 { file++ }
+    # "file" is set between the files below
     # 1: the functions of src/ and their parameters, and the names whose address is taken
     file == 1 && $1 == "&" { addr[$2] = 1; next }
     file == 1 { nfn++; name[nfn] = $1; np[$1] = NF - 1; for (i = 2; i <= NF; i++) if ($i in secret) takes[$1] = $i; next }
@@ -144,11 +181,22 @@ for target in "$@"; do
       if ($2 != "both" && $2 != arch) next
       if (NF < 5) bad_table($1 " needs a reason, or -")
       if ($1 in want) bad_table($1 " has two rows")
-      want[$1] = 1; wb[$1] = $3; wd[$1] = $4; next
+      want[$1] = 1; wb[$1] = pb[$1] = $3; wd[$1] = $4; next
     }
-    # 3: the compiler symbol map, "address name"
-    file == 3 { at[norm($1)] = $2; next }
-    # 4: the disassembly, "address:\tbytes\tinstruction"
+    # 3: the optimized table: a row replaces the count of the row that the function has above
+    file == 3 {
+      if ($0 ~ /^[ \t]*(#|$)/) next
+      if ($2 != "both" && $2 != "x86_64" && $2 != "aarch64") bad_table("cannot read: " $0)
+      if ($2 != "both" && $2 != arch) next
+      if (NF < 5) bad_table($1 " needs a reason in the optimized table")
+      if (!($1 in want)) { bad_table($1 " is in the optimized table and has no plain row"); next }
+      if ($1 in two) bad_table($1 " has two rows in the optimized table")
+      if (wb[$1] == $3 && wd[$1] == $4) bad_table($1 " has the plain counts in the optimized table: remove it")
+      two[$1] = 1; wb[$1] = $3; wd[$1] = $4; next
+    }
+    # 4: the compiler symbol map, "address name"
+    file == 4 { at[norm($1)] = $2; next }
+    # 5: the disassembly, "address:\tbytes\tinstruction"
     {
       n = split($0, f, "\t")
       if (n < 3 || f[1] !~ /^ *[0-9a-f]+:$/) next
@@ -159,7 +207,7 @@ for target in "$@"; do
       m = split(ins, w, /[ \t]+/); op = w[1]; arg = (m > 1) ? w[2] : ""
       if (arch == "x86_64") {
         if (target == "windows" && op == "jbe" && last ~ /^cmp[ \t]+%r11,%rsp/ && !probed[cur]++) { }     # the stack probe every frame there begins with
-        else if ((op ~ /^j/ && op !~ /^jmp/) || op ~ /^loop/) br[cur]++
+        else if ((op ~ /^j/ && op !~ /^jmp/) || op ~ /^loop/) { br[cur]++; if (upto(norm(arg), a)) closes[cur]++ }
         else if (op ~ /^(i?div[bwlq]?|v?(div|sqrt)[sp][sd])$/) dv[cur]++
         else if (op ~ /^(call|jmp)q?$/) goes(op, arg)
         last = ins
@@ -184,9 +232,10 @@ for target in "$@"; do
         fn = queue[head]
         if (!(fn in here)) { error(fn " is not in the binary"); continue }
         b = br[fn] + 0; d = dv[fn] + 0
-        if (doprint) { printf "%-24s %-8s %2d %2d\n", fn, arch, b, d }
+        if (doprint) { printf "%-24s %-8s %2d %2d", fn, arch, b, d; printf (build == "plain") ? "\n" : "  %d close a loop\n", closes[fn] }
         else if (!(fn in want)) error(fn " (called by " by[fn] ") is not in the table: " b " branches, " d " divides")
         else if (b != wb[fn] || d != wd[fn]) error(fn " has " b " branches and " d " divides; the table says " wb[fn] " and " wd[fn])
+        if (build == "optimized" && (fn in want) && b - closes[fn] > pb[fn]) error(fn " has " b - closes[fn] " branches that close no loop; the plain build has " pb[fn] + 0)
         if (fn in ind) error(fn " makes an indirect call or jump")
         k = split(calls[fn], c, " ")
         for (j = 1; j <= k; j++) {
@@ -237,12 +286,15 @@ for target in "$@"; do
         if (!(fn in here)) error(fn " is not in the binary")
         if (fn in addr) error("src/ takes the address of " fn ", so this check cannot see who calls it")
       }
-      if (!bad) print "ct-census: " target ": " tail " functions match the reviewed counts, from " nroots " roots"
+      if (!bad) {
+        n = 0; for (fn in two) n++
+        print "ct-census: " target ((build == "plain") ? "" : ", optimized") ": " tail " functions match the reviewed counts, from " nroots " roots" ((build == "plain") ? "" : "; " n " have branches of their own there")
+      }
       exit bad
-    }' "$WORK/fns" "$TABLE" "$WORK/syms" "$WORK/dis" || rc=1
+    }' file=1 "$WORK/fns" file=2 "$TABLE" file=3 "$EXTRA" file=4 "$WORK/syms" file=5 "$WORK/dis" || rc=1
 done
 if [ "$rc" != 0 ]; then
-  echo "ct-census: the compiled code differs from $TABLE. Check that every new branch and divide" >&2
+  echo "ct-census: the compiled code differs from $([ "$BUILD" = plain ] || echo "$TABLE2 or ")$TABLE. Check that every new branch and divide" >&2
   echo "depends on public values only, then update the row and its reason (--print shows them)." >&2
 fi
 exit $rc
