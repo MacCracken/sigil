@@ -23,6 +23,9 @@
 # unreadable source buffer (write(2) -> -EFAULT). The IMA fds are on paths that
 # need /sys/kernel/security/ima and are covered by review, not by this file.
 #
+# 3.16.5: cyrius 6.6.7 repaired the skipped `defer`. The last group holds that for the three returns
+# above, with functions of this file; sigil's own still release by hand (CLAUDE.md).
+#
 # fd accounting: `lowest_free_fd()` opens and closes /dev/null. The kernel hands
 # out the LOWEST free descriptor, so any fd a call leaked shows up as a higher
 # number here.
@@ -128,6 +131,25 @@ fn count_own_keyfiles(): i64 {
         i = i + 1;
     }
     return n;
+}
+
+# Each opens /dev/null and leaves the close to a `defer`.
+fn _fdh_pair(v): i64 { return Ok(v); }
+fn _fdh_defer_ok(): i64 {
+    var fd = file_open("/dev/null", O_RDONLY, 0);
+    defer { file_close(fd); }
+    return Ok(fd);
+}
+fn _fdh_defer_err(): i64 {
+    var fd = file_open("/dev/null", O_RDONLY, 0);
+    defer { file_close(fd); }
+    if (fd >= 0) { return Err(fd); }
+    return Ok(0);
+}
+fn _fdh_defer_tail(): i64 {
+    var fd = file_open("/dev/null", O_RDONLY, 0);
+    defer { file_close(fd); }
+    return _fdh_pair(fd);
 }
 
 fn main() {
@@ -369,6 +391,18 @@ fn main() {
     _scratch_rm_tree(sdir, 0);   # the sigil-seal-* directories of seals that completed (a TPM host)
     xrmdir(sdir);
     #endif
+
+    test_group("a `defer` runs when its function returns a Result");
+    var dbase = lowest_free_fd();
+    var d1_t, d1 = _fdh_defer_ok();
+    assert_eq(is_err_result(d1_t) * 1000 + d1, dbase, "return Ok(fd): an Ok with the fd");
+    assert_eq(lowest_free_fd(), dbase, "  ...and the fd is closed");
+    var d2_t, d2 = _fdh_defer_err();
+    assert_eq(is_err_result(d2_t) * 1000 + d2, 1000 + dbase, "return Err(fd): an Err with the fd");
+    assert_eq(lowest_free_fd(), dbase, "  ...and the fd is closed");
+    var d3_t, d3 = _fdh_defer_tail();
+    assert_eq(is_err_result(d3_t) * 1000 + d3, dbase, "a call of a function that gives a Result: what that gave");
+    assert_eq(lowest_free_fd(), dbase, "  ...and the fd is closed");
 
     assert_eq(scratch_cleanup(), 0, "the scratch directory and everything in it is removed");
     return assert_summary();
